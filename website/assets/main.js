@@ -151,4 +151,116 @@
 
 		updatePlayButton(!userPaused);
 	}
+
+	// Cardless Interactive 3-Column Architecture Tree
+	const treeStage = document.querySelector('[data-tree-stage]');
+	const treeWires = document.querySelector('[data-tree-wires]');
+	const TREE_EDGES = [
+		['cli', 'pipe'],
+		['ide', 'studio'],
+		['ide', 'radar'],
+		['browser', 'radar'],
+		['pipe', 'dockerd'],
+		['pipe', 'containers'],
+		['studio', 'dbs'],
+		['radar', 'dockerd'],
+		['radar', 'hygiene']
+	];
+	let activeNodeSet = new Set(['cli', 'pipe', 'dockerd', 'containers']);
+
+	function computeActiveSet(nodeId) {
+		const next = new Set([nodeId]);
+		// Walk downstream edges
+		let added = true;
+		while (added) {
+			added = false;
+			for (const [from, to] of TREE_EDGES) {
+				if (next.has(from) && !next.has(to)) {
+					next.add(to);
+					added = true;
+				}
+			}
+		}
+		// Walk upstream edges from the clicked node
+		const upstream = new Set([nodeId]);
+		let upAdded = true;
+		while (upAdded) {
+			upAdded = false;
+			for (const [from, to] of TREE_EDGES) {
+				if (upstream.has(to) && !upstream.has(from)) {
+					upstream.add(from);
+					next.add(from);
+					upAdded = true;
+				}
+			}
+		}
+		return next;
+	}
+
+	function drawTreeWires() {
+		if (!treeStage || !treeWires) return;
+		if (window.innerWidth <= 860) {
+			treeWires.innerHTML = '';
+			return;
+		}
+		const stageRect = treeStage.getBoundingClientRect();
+		if (stageRect.width === 0 || stageRect.height === 0) return;
+
+		treeWires.setAttribute('viewBox', `0 0 ${stageRect.width} ${stageRect.height}`);
+		treeWires.setAttribute('width', String(stageRect.width));
+		treeWires.setAttribute('height', String(stageRect.height));
+
+		const baseMarkup = [];
+		const activeMarkup = [];
+		for (const [fromId, toId] of TREE_EDGES) {
+			const fromEl = treeStage.querySelector(`[data-tree-node="${fromId}"]`);
+			const toEl = treeStage.querySelector(`[data-tree-node="${toId}"]`);
+			if (!fromEl || !toEl) continue;
+
+			const fRect = fromEl.getBoundingClientRect();
+			const tRect = toEl.getBoundingClientRect();
+			const x1 = fRect.right - stageRect.left;
+			const y1 = fRect.top - stageRect.top + fRect.height / 2;
+			const x2 = tRect.left - stageRect.left;
+			const y2 = tRect.top - stageRect.top + tRect.height / 2;
+			const dx = Math.max(24, (x2 - x1) * 0.5);
+			const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+			const isActive = activeNodeSet.has(fromId) && activeNodeSet.has(toId);
+			if (isActive) {
+				activeMarkup.push(`<path class="tree-wire is-active" d="${d}" />`);
+			} else {
+				baseMarkup.push(`<path class="tree-wire" d="${d}" />`);
+			}
+		}
+		treeWires.innerHTML = baseMarkup.join('') + activeMarkup.join('');
+	}
+
+	function setActiveTreeNode(nodeId) {
+		if (!treeStage) return;
+		activeNodeSet = computeActiveSet(nodeId);
+		treeStage.querySelectorAll('[data-tree-node]').forEach((el) => {
+			const id = el.getAttribute('data-tree-node');
+			el.classList.toggle('is-active', Boolean(id && activeNodeSet.has(id)));
+		});
+		drawTreeWires();
+	}
+
+	if (treeStage && treeWires) {
+		treeStage.querySelectorAll('[data-tree-node]').forEach((el) => {
+			const id = el.getAttribute('data-tree-node');
+			if (!id) return;
+			el.addEventListener('click', () => setActiveTreeNode(id));
+			el.addEventListener('mouseenter', () => setActiveTreeNode(id));
+		});
+
+		requestAnimationFrame(drawTreeWires);
+		window.addEventListener('resize', drawTreeWires);
+		if ('ResizeObserver' in window) {
+			const ro = new ResizeObserver(drawTreeWires);
+			ro.observe(treeStage);
+		}
+		if (document.fonts && document.fonts.ready) {
+			document.fonts.ready.then(drawTreeWires).catch(() => {});
+		}
+	}
 })();

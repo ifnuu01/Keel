@@ -167,7 +167,7 @@
 					</h1>
 
 					<p class="hero-sub">
-						Run containers, browse 7 databases, and fix port conflicts in one lightweight Windows app.
+						Run containers, manage your databases, and fix port conflicts in one lightweight Windows app.
 					</p>
 
 					<div class="hero-actions">
@@ -242,7 +242,7 @@
 				</div>
 			</section>
 
-			<!-- 3. Editorial Bento Canvas (Notion Style) -->
+			<!-- 3. Cardless Interactive 3-Column Architecture Tree -->
 			<section
 				id="architecture"
 				class="architecture-section"
@@ -254,128 +254,159 @@
 							How Keel runs on your laptop.
 						</h2>
 						<p class="section-sub">
-							An isolated Alpine WSL2 runtime, native Named Pipe CLI bridge, and built-in developer
-							tools in one quiet Windows app.
+							Click any layer below to trace how Windows tools route cleanly through Keel into your
+							isolated Alpine runtime.
 						</p>
 					</div>
 
-					<div class="bento-grid">
-						<div class="bento-row-a">
-							<!-- Bento 1: CLI -> Named Pipe -> keel-wsl -->
-							<article class="bento-card">
-								<div class="bento-copy">
-									<h3>Keep your normal Docker CLI</h3>
-									<p>
-										Standard <code>docker</code> and <code>docker compose</code> commands in
-										PowerShell route through <code>//./pipe/docker_engine</code> into an isolated
-										<code>keel-wsl</code> Alpine distro, leaving your existing WSL distros untouched.
-									</p>
-								</div>
-								<div class="bento-panel" aria-hidden="true">
-									<div class="bento-term-line bento-term-cmd">PS C:\dev&gt; docker ps</div>
-									<div class="bento-term-line">
-										<span>keel-mongo</span>
-										<span>mongo:7</span>
-										<span>:27017</span>
-									</div>
-									<div class="bento-term-line">
-										<span>keel-redis</span>
-										<span>redis:7-alpine</span>
-										<span>:6379</span>
-									</div>
-									<div class="bento-panel-foot">
-										<span>Named Pipe -&gt; keel-wsl (Alpine)</span>
-										<span class="bento-status-ok">Isolated distro</span>
-									</div>
-								</div>
-							</article>
+					<div class="tree-stage" data-tree-stage>
+						<svg class="tree-wires" data-tree-wires aria-hidden="true"></svg>
 
-							<!-- Bento 2: ~45 MB Idle + .wslconfig + VHDX -->
-							<article class="bento-card">
-								<div class="bento-copy">
-									<h3>~45 MB idle, not gigabytes</h3>
-									<p>
-										Lightweight native Windows app with hardware-tiered <code>.wslconfig</code>
-										memory limits, idle sleep, and one-click VHDX compaction.
-									</p>
-								</div>
-								<div class="bento-panel" aria-hidden="true">
-									<div class="bento-meter-row">
-										<div class="bento-meter-head">
-											<span class="bento-meter-label">Keel idle RAM</span>
-											<span class="bento-meter-val">~45 MB</span>
-										</div>
-										<div class="bento-meter-track">
-											<div class="bento-meter-fill is-keel" style="width: 10%"></div>
-										</div>
-									</div>
-									<div class="bento-meter-row">
-										<div class="bento-meter-head">
-											<span class="bento-meter-label">Electron suites</span>
-											<span class="bento-meter-val">~900 MB+</span>
-										</div>
-										<div class="bento-meter-track">
-											<div class="bento-meter-fill is-muted" style="width: 92%"></div>
-										</div>
-									</div>
-									<div class="bento-panel-foot">
-										<span>Auto .wslconfig</span>
-										<span>1-click VHDX compact</span>
-									</div>
-								</div>
-							</article>
+						<!-- Column 1: Windows Host -->
+						<div class="tree-col">
+							<button type="button" class="tree-item is-active" data-tree-node="cli">
+								<span class="tree-icon is-col-1" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<polyline points="4 17 10 11 4 5" />
+										<line x1="12" y1="19" x2="20" y2="19" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">PowerShell &amp; CMD</span>
+									<span class="tree-sub">docker ps · compose · build</span>
+								</span>
+							</button>
+
+							<button type="button" class="tree-item" data-tree-node="ide">
+								<span class="tree-icon is-col-1" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<polyline points="16 18 22 12 16 6" />
+										<polyline points="8 6 2 12 8 18" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Apps &amp; IDEs</span>
+									<span class="tree-sub">127.0.0.1 :5432 · :27017 · :6379</span>
+								</span>
+							</button>
+
+							<button type="button" class="tree-item" data-tree-node="browser">
+								<span class="tree-icon is-col-1" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<circle cx="12" cy="12" r="10" />
+										<line x1="2" y1="12" x2="22" y2="12" />
+										<path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Localhost &amp; Ports</span>
+									<span class="tree-sub">Live sockets · HTTP previews</span>
+								</span>
+							</button>
 						</div>
 
-						<div class="bento-row-b">
-							<!-- Bento 3: Dev Radar & Bounded Logs -->
-							<article class="bento-card">
-								<div class="bento-copy">
-									<h3>Catch port collisions instantly</h3>
-									<p>
-										Dev Radar scans Windows, WSL2, and Docker sockets side-by-side, while container
-										logs stay capped to a 1,000-line ring buffer at 50ms ticks.
-									</p>
-								</div>
-								<div class="bento-panel" aria-hidden="true">
-									<div class="bento-radar-row">
-										<div>
-											<div class="bento-radar-title">:5433 port conflict</div>
-											<div class="bento-radar-sub">neon (Docker) vs vite-proxy (Windows)</div>
-										</div>
-										<span class="bento-pill">Remap -&gt; :5434</span>
-									</div>
-									<div class="bento-panel-foot">
-										<span>1k log ring-buffer</span>
-										<span>50ms stream ticks</span>
-									</div>
-								</div>
-							</article>
+						<!-- Column 2: Keel Desktop -->
+						<div class="tree-col">
+							<button type="button" class="tree-item is-active" data-tree-node="pipe">
+								<span class="tree-icon is-col-2" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<path d="M12 2v6" />
+										<path d="M5 10h14" />
+										<path d="M7 10v4a5 5 0 0 0 10 0v-4" />
+										<path d="M12 19v3" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Named Pipe Bridge</span>
+									<span class="tree-sub">//./pipe/docker_engine</span>
+								</span>
+							</button>
 
-							<!-- Bento 4: 7-Engine Database Studio -->
-							<article class="bento-card">
-								<div class="bento-copy">
-									<h3>7 database engines, zero extra apps</h3>
-									<p>
-										Auto-discovers local database containers and opens SQL tables, MongoDB JSON
-										cards with <code>mongosh</code>, and Redis keys in one workspace.
-									</p>
-								</div>
-								<div class="bento-panel" aria-hidden="true">
-									<div class="bento-chip-row">
-										<span class="bento-chip">PostgreSQL</span>
-										<span class="bento-chip">MySQL</span>
-										<span class="bento-chip">MariaDB</span>
-										<span class="bento-chip">SQLite</span>
-										<span class="bento-chip">Turso</span>
-										<span class="bento-chip">MongoDB</span>
-										<span class="bento-chip">Redis</span>
-									</div>
-									<div class="bento-json-box">
-										<div><span class="bento-json-key">store_db.products</span></div>
-										<div>{ "sku": "KEEL-PRO-01", "category": "software" }</div>
-									</div>
-								</div>
-							</article>
+							<button type="button" class="tree-item" data-tree-node="studio">
+								<span class="tree-icon is-col-2" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<ellipse cx="12" cy="5" rx="9" ry="3" />
+										<path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+										<path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Database Studio</span>
+									<span class="tree-sub">SQL · MongoDB · Redis · Turso</span>
+								</span>
+							</button>
+
+							<button type="button" class="tree-item" data-tree-node="radar">
+								<span class="tree-icon is-col-2" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<circle cx="12" cy="12" r="9" />
+										<circle cx="12" cy="12" r="4" />
+										<line x1="12" y1="12" x2="17.5" y2="6.5" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Dev Radar &amp; Logs</span>
+									<span class="tree-sub">Port conflicts · 1k ring buffer</span>
+								</span>
+							</button>
+						</div>
+
+						<!-- Column 3: Isolated Alpine WSL2 (keel-wsl) -->
+						<div class="tree-col">
+							<button type="button" class="tree-item is-active" data-tree-node="dockerd">
+								<span class="tree-icon is-col-3" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+										<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+										<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+										<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Alpine dockerd</span>
+									<span class="tree-sub">Headless VM (~45 MB UI)</span>
+								</span>
+							</button>
+
+							<button type="button" class="tree-item is-active" data-tree-node="containers">
+								<span class="tree-icon is-col-3" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+										<polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+										<line x1="12" y1="22.08" x2="12" y2="12" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Containers &amp; PTY</span>
+									<span class="tree-sub">Exec shell · Compose stacks</span>
+								</span>
+							</button>
+
+							<button type="button" class="tree-item" data-tree-node="dbs">
+								<span class="tree-icon is-col-3" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<rect x="3" y="4" width="18" height="6" rx="2" />
+										<rect x="3" y="14" width="18" height="6" rx="2" />
+										<line x1="7" y1="7" x2="7.01" y2="7" />
+										<line x1="7" y1="17" x2="7.01" y2="17" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Local Databases</span>
+									<span class="tree-sub">Postgres · MySQL · Mongo · Redis</span>
+								</span>
+							</button>
+
+							<button type="button" class="tree-item" data-tree-node="hygiene">
+								<span class="tree-icon is-col-3" aria-hidden="true">
+									<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+										<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+									</svg>
+								</span>
+								<span class="tree-meta">
+									<span class="tree-title">Auto .wslconfig</span>
+									<span class="tree-sub">RAM tiers · 1-click VHDX compact</span>
+								</span>
+							</button>
 						</div>
 					</div>
 				</div>
@@ -416,29 +447,29 @@
 									<td class="compare-col-muted">500 MB - 1.5 GB+ (Electron Chromium)</td>
 								</tr>
 								<tr>
+									<td>Running Containers Overhead</td>
+									<td class="compare-col-keel">Minimal Alpine VM + gradual RAM reclaim</td>
+									<td class="compare-col-muted">Heavy background VM &amp; services</td>
+								</tr>
+								<tr>
+									<td>Idle Sleep &amp; Disk Hygiene</td>
+									<td class="compare-col-keel">Auto sleep when idle + 1-click VHDX compact</td>
+									<td class="compare-col-muted">Manual config &amp; CLI compaction</td>
+								</tr>
+								<tr>
 									<td>Windows Installer Size</td>
 									<td class="compare-col-keel">4.97 MB (.exe) / 7.18 MB (.msi)</td>
 									<td class="compare-col-muted">~500 MB+ installer</td>
 								</tr>
 								<tr>
-									<td>WSL2 RAM &amp; Disk Reclaim</td>
-									<td class="compare-col-keel">Auto-tuned .wslconfig, idle sleep &amp; 1-click VHDX compact</td>
-									<td class="compare-col-muted">Manual config &amp; CLI compaction</td>
-								</tr>
-								<tr>
 									<td>Built-in Database Studio</td>
-									<td class="compare-col-keel">7 engines included (SQL, MongoDB, Redis, Turso)</td>
+									<td class="compare-col-keel">PostgreSQL, MySQL, MariaDB, SQLite, Turso, MongoDB &amp; Redis</td>
 									<td class="compare-col-muted">None (requires separate GUI tools)</td>
 								</tr>
 								<tr>
 									<td>Port Conflict Detection</td>
 									<td class="compare-col-keel">Live Dev Radar (Windows + WSL2 + Docker) + 1-click remap</td>
 									<td class="compare-col-muted">None (manual netstat / CLI)</td>
-								</tr>
-								<tr>
-									<td>Account &amp; License</td>
-									<td class="compare-col-keel">Free, no sign-in required (100% offline)</td>
-									<td class="compare-col-muted">Account &amp; paid commercial tiers</td>
 								</tr>
 							</tbody>
 						</table>
@@ -486,7 +517,7 @@
 							<span>Keel</span>
 						</a>
 						<p class="footer-brand-desc">
-							Lightweight Alpine WSL2 container engine, Dev Radar, and 7-engine database studio for
+							Lightweight Alpine WSL2 container engine, Dev Radar, and built-in database studio for
 							Windows.
 						</p>
 					</div>
