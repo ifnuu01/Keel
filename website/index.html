@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>Keel — Lightweight Docker &amp; Multi-Database Runtime for Windows</title>
+		<meta
+			name="description"
+			content="Isolated Alpine WSL2 Docker Engine, Named Pipe CLI bridge, Dev Radar, and a 7-engine database studio built in Rust and Tauri for Windows 10/11."
+		/>
+		<link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		<link
+			href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+			rel="stylesheet"
+		/>
+		<script>
+			(function () {
+				try {
+					var saved = localStorage.getItem('keel-site-theme');
+					var dark =
+						saved === 'dark' ||
+						(!saved &&
+							window.matchMedia &&
+							window.matchMedia('(prefers-color-scheme: dark)').matches);
+					if (dark) document.documentElement.classList.add('dark');
+				} catch (e) {}
+			})();
+		</script>
+		<link rel="stylesheet" href="./assets/styles.css" />
+	</head>
+	<body id="top">
+		<!-- Notion-Style Centered-Logo Sticky Navbar -->
+		<header class="site-header" data-site-header>
+			<div class="nav-shell">
+				<nav class="nav-left" aria-label="Primary navigation">
+					<a class="nav-link" href="#showcase">Showcase</a>
+					<a class="nav-link" href="#architecture">How It Works</a>
+					<a class="nav-link" href="#databases">Databases</a>
+					<a class="nav-link" href="./docs/">
+						<span>Docs</span>
+						<span class="nav-pill-tag">Soon</span>
+					</a>
+				</nav>
+
+				<a class="nav-center" href="#top" aria-label="Keel home">
+					<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+						<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+						<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+					</svg>
+					<span>Keel</span>
+				</a>
+
+				<div class="nav-right">
+					<button
+						type="button"
+						class="theme-toggle"
+						data-theme-toggle
+						aria-label="Toggle Light or Dark color theme"
+						aria-pressed="false"
+					>
+						<svg
+							data-icon-moon
+							width="17"
+							height="17"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+						</svg>
+						<svg
+							data-icon-sun
+							style="display: none"
+							width="17"
+							height="17"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<circle cx="12" cy="12" r="4" />
+							<path d="M12 2v2" />
+							<path d="M12 20v2" />
+							<path d="m4.93 4.93 1.41 1.41" />
+							<path d="m17.66 17.66 1.41 1.41" />
+							<path d="M2 12h2" />
+							<path d="M20 12h2" />
+							<path d="m6.34 17.66-1.41 1.41" />
+							<path d="m19.07 4.93-1.41 1.41" />
+						</svg>
+					</button>
+
+					<a
+						class="nav-link desktop-only"
+						href="https://github.com/ifnuu01/Keel"
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						GitHub
+					</a>
+					<a class="btn btn-sm btn-notion-soft desktop-only" href="#download">
+						Download v0.1.0
+					</a>
+
+					<button
+						type="button"
+						class="mobile-menu-btn"
+						data-mobile-menu-btn
+						aria-label="Toggle navigation menu"
+						aria-expanded="false"
+						aria-controls="mobile-nav-drawer"
+					>
+						<svg
+							width="18"
+							height="18"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+							aria-hidden="true"
+						>
+							<line x1="4" y1="7" x2="20" y2="7" />
+							<line x1="4" y1="12" x2="20" y2="12" />
+							<line x1="4" y1="17" x2="20" y2="17" />
+						</svg>
+					</button>
+				</div>
+			</div>
+		</header>
+
+		<!-- Mobile Navigation Drawer -->
+		<div id="mobile-nav-drawer" class="mobile-drawer" data-mobile-drawer aria-hidden="true">
+			<a class="mobile-drawer-link" href="#showcase">Showcase</a>
+			<a class="mobile-drawer-link" href="#architecture">How It Works</a>
+			<a class="mobile-drawer-link" href="#databases">Databases</a>
+			<a class="mobile-drawer-link" href="#features">Dev Radar &amp; Logs</a>
+			<a class="mobile-drawer-link" href="./docs/">
+				<span>Docs</span>
+				<span class="nav-pill-tag">Coming soon</span>
+			</a>
+			<a
+				class="mobile-drawer-link"
+				href="https://github.com/ifnuu01/Keel"
+				target="_blank"
+				rel="noopener noreferrer"
+			>
+				GitHub Repository
+			</a>
+			<a class="btn btn-primary" href="#download" style="margin-top: 8px">Download v0.1.0</a>
+		</div>
+
+		<main>
+			<!-- 1. Editorial Hero -->
+			<section class="hero" aria-labelledby="hero-heading">
+				<div class="container-narrow">
+					<div class="hero-eyebrow">
+						<span class="status-dot" aria-hidden="true"></span>
+						<span>Keel v0.1.0 for Windows 10/11 x64</span>
+					</div>
+
+					<h1 id="hero-heading" class="hero-title">
+						Your local Docker &amp; databases, without the weight.
+					</h1>
+
+					<p class="hero-sub">
+						Keel pairs an isolated Alpine WSL2 Docker runtime and Named Pipe CLI bridge with a
+						native 7-engine database studio and port conflict radar, compiled in Rust.
+					</p>
+
+					<div class="hero-actions">
+						<a
+							class="btn btn-primary"
+							href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
+						>
+							Download for Windows
+						</a>
+						<a
+							class="btn btn-secondary"
+							href="https://github.com/ifnuu01/Keel"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							View on GitHub
+						</a>
+					</div>
+
+					<p class="hero-meta">
+						4.97 MB installer - Rust + Tauri WebView2 - Open source
+					</p>
+				</div>
+			</section>
+
+			<!-- 2. Tabbed App Window Video Showcase -->
+			<section id="showcase" class="showcase-section" aria-label="Interactive product showcase">
+				<div class="container">
+					<div class="showcase-controls" role="tablist" aria-label="Feature demo clips">
+						<button
+							type="button"
+							role="tab"
+							class="showcase-tab"
+							data-demo-tab="containers"
+							aria-selected="true"
+							aria-controls="demo-player-panel"
+						>
+							Containers &amp; CLI
+						</button>
+						<button
+							type="button"
+							role="tab"
+							class="showcase-tab"
+							data-demo-tab="databases"
+							aria-selected="false"
+							aria-controls="demo-player-panel"
+						>
+							Database Studio
+						</button>
+						<button
+							type="button"
+							role="tab"
+							class="showcase-tab"
+							data-demo-tab="radar"
+							aria-selected="false"
+							aria-controls="demo-player-panel"
+						>
+							Dev Radar &amp; Logs
+						</button>
+					</div>
+
+					<div id="demo-player-panel" class="app-window-frame">
+						<div class="app-window-chrome">
+							<div class="window-dots" aria-hidden="true">
+								<span class="window-dot"></span>
+								<span class="window-dot"></span>
+								<span class="window-dot"></span>
+							</div>
+							<span class="window-title-pill" data-window-title>
+								keel.exe · Containers &amp; Exec CLI
+							</span>
+							<button
+								type="button"
+								class="playback-btn"
+								data-playback-toggle
+								aria-pressed="false"
+								aria-label="Pause or play demo video"
+							>
+								Pause
+							</button>
+						</div>
+						<div class="video-stage">
+							<video
+								class="demo-video"
+								data-demo-video
+								src="./assets/media/containers-demo.webm"
+								poster="./assets/media/containers-poster.png"
+								autoplay
+								muted
+								loop
+								playsinline
+								preload="metadata"
+							></video>
+						</div>
+					</div>
+
+					<p class="showcase-caption" data-showcase-caption>
+						Inspect running Alpine WSL2 containers, open an interactive PTY terminal, and run
+						docker ps cleanly via Keel Named Pipe bridge.
+					</p>
+				</div>
+			</section>
+
+			<!-- 3. Vertical Top-to-Bottom Bridgeplay Node Graph Architecture -->
+			<section
+				id="architecture"
+				class="architecture-section"
+				aria-labelledby="architecture-heading"
+			>
+				<div class="container">
+					<div class="section-header">
+						<p class="section-eyebrow">Your entire local stack, in one runtime</p>
+						<h2 id="architecture-heading" class="section-title">
+							How Keel runs on your laptop.
+						</h2>
+						<p class="section-sub">
+							Windows tools talk to Keel over native localhost sockets and a single Named Pipe
+							bridge, while container workloads stay isolated inside an adaptive Alpine WSL2 distro.
+						</p>
+					</div>
+
+					<div class="node-graph-stage" data-node-graph>
+						<svg class="node-wires" data-node-wires aria-hidden="true"></svg>
+
+						<!-- Tier 1: Windows Workflow -->
+						<div class="graph-tier">
+							<span class="tier-label">Your Windows Workflow</span>
+							<div class="tier-row tier-row-2">
+								<article class="gnode">
+									<h3 class="gnode-title">Terminal &amp; Docker CLI</h3>
+									<p class="gnode-desc">
+										Run docker ps, docker compose, and builds straight from PowerShell or CMD.
+									</p>
+									<span class="gnode-tag">POWERSHELL - CLI SHIM</span>
+									<span class="port-dot port-bottom" data-port="cli-out" aria-hidden="true"></span>
+								</article>
+
+								<article class="gnode">
+									<h3 class="gnode-title">Apps, IDEs &amp; Browsers</h3>
+									<p class="gnode-desc">
+										Connect seamlessly over 127.0.0.1 ports (:5432, :27017, :6379, :8080).
+									</p>
+									<span class="gnode-tag">LOCALHOST - TCP</span>
+									<span class="port-dot port-bottom" data-port="ide-out" aria-hidden="true"></span>
+								</article>
+							</div>
+						</div>
+
+						<!-- Tier 2: Keel Desktop Focal Hub + Dashed BUILT ON Card -->
+						<div class="graph-tier">
+							<span class="tier-label">Keel Desktop Runtime</span>
+							<div class="tier-row tier-row-hub">
+								<article class="gnode gnode-focal">
+									<span
+										class="port-dot port-top port-focal"
+										data-port="keel-in"
+										aria-hidden="true"
+									></span>
+									<div class="gnode-focal-head">
+										<svg
+											width="22"
+											height="22"
+											viewBox="0 0 24 24"
+											fill="currentColor"
+											aria-hidden="true"
+										>
+											<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+											<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+											<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+										</svg>
+										<h3 class="gnode-title">Keel v0.1.0</h3>
+									</div>
+									<p class="gnode-desc">
+										Rust backend and Tauri WebView2 interface routing streams, DB pools, and live
+										telemetry with zero Electron overhead.
+									</p>
+									<span class="gnode-tag">RUST CORE - TAURI V2 WEBVIEW2</span>
+									<span
+										class="port-dot port-bottom-left port-focal"
+										data-port="keel-out-left"
+										aria-hidden="true"
+									></span>
+									<span
+										class="port-dot port-bottom port-focal"
+										data-port="keel-out-mid"
+										aria-hidden="true"
+									></span>
+									<span
+										class="port-dot port-bottom-right port-focal"
+										data-port="keel-out-right"
+										aria-hidden="true"
+									></span>
+								</article>
+
+								<aside class="gnode gnode-dashed" aria-label="Built on technology stack">
+									<span class="tier-label" style="text-align: left">Built On</span>
+									<ul class="built-on-list">
+										<li class="built-on-row">
+											<span class="built-on-name">Tauri v2</span>
+											<span class="built-on-meta">MIT / Apache-2.0</span>
+										</li>
+										<li class="built-on-row">
+											<span class="built-on-name">Bollard</span>
+											<span class="built-on-meta">Apache-2.0</span>
+										</li>
+										<li class="built-on-row">
+											<span class="built-on-name">SQLx + redis-rs</span>
+											<span class="built-on-meta">MIT / BSD-3</span>
+										</li>
+										<li class="built-on-row">
+											<span class="built-on-name">mongodb + Hrana v2</span>
+											<span class="built-on-meta">Apache-2.0</span>
+										</li>
+									</ul>
+								</aside>
+							</div>
+						</div>
+
+						<!-- Tier 3: Core Bridges & Tools -->
+						<div class="graph-tier">
+							<span class="tier-label">Core Bridges &amp; Native Tools</span>
+							<div class="tier-row tier-row-3">
+								<article class="gnode">
+									<span class="port-dot port-top" data-port="pipe-in" aria-hidden="true"></span>
+									<h3 class="gnode-title">Named Pipe Bridge</h3>
+									<p class="gnode-desc">
+										Forwards //./pipe/docker_engine requests directly into Alpine dockerd.
+									</p>
+									<span class="gnode-tag">NPIPE - STREAMING TOKIO</span>
+									<span class="port-dot port-bottom" data-port="pipe-out" aria-hidden="true"></span>
+								</article>
+
+								<article class="gnode">
+									<span class="port-dot port-top" data-port="studio-in" aria-hidden="true"></span>
+									<h3 class="gnode-title">7-Engine DB Studio</h3>
+									<p class="gnode-desc">
+										Auto-discovers local DBs with hybrid mongosh, JSON cards, and SQL tabs.
+									</p>
+									<span class="gnode-tag">TLS / PLAIN AUTO-PROBE</span>
+									<span class="port-dot port-bottom" data-port="studio-out" aria-hidden="true"></span>
+								</article>
+
+								<article class="gnode">
+									<span class="port-dot port-top" data-port="radar-in" aria-hidden="true"></span>
+									<h3 class="gnode-title">Dev Radar &amp; Logs</h3>
+									<p class="gnode-desc">
+										Finds host vs WSL2 port collisions and throttles logs at 50ms ticks.
+									</p>
+									<span class="gnode-tag">NET SCAN - 1K RING BUFFER</span>
+									<span class="port-dot port-bottom" data-port="radar-out" aria-hidden="true"></span>
+								</article>
+							</div>
+						</div>
+
+						<!-- Tier 4: Isolated Alpine WSL2 -->
+						<div class="graph-tier">
+							<span class="tier-label">Isolated Alpine WSL2 (keel-wsl)</span>
+							<div class="tier-row tier-row-2">
+								<article class="gnode">
+									<span class="port-dot port-top" data-port="wsl-in" aria-hidden="true"></span>
+									<h3 class="gnode-title">Alpine dockerd VM</h3>
+									<p class="gnode-desc">
+										Dedicated headless distro with hardware-tiered .wslconfig and VHDX compaction.
+									</p>
+									<span class="gnode-tag">ALPINE LINUX - KEEL-WSL</span>
+								</article>
+
+								<article class="gnode">
+									<span class="port-dot port-top" data-port="dbs-in" aria-hidden="true"></span>
+									<h3 class="gnode-title">Containers &amp; 7 DB Engines</h3>
+									<p class="gnode-desc">
+										PostgreSQL, MySQL, MariaDB, SQLite, Turso/libSQL, MongoDB, and Redis.
+									</p>
+									<span class="gnode-tag">ON-DEMAND TUNNELING</span>
+								</article>
+							</div>
+						</div>
+					</div>
+
+					<div class="pillars-row">
+						<div class="pillar-item">
+							<h3>Isolated by default</h3>
+							<p>
+								Keel provisions its own <code>keel-wsl</code> Alpine distro so your existing Ubuntu or
+								development WSL distributions remain untouched.
+							</p>
+						</div>
+						<div class="pillar-item">
+							<h3>Keep your normal CLI</h3>
+							<p>
+								Standard <code>docker</code> and <code>docker compose</code> commands talk through
+								Keel's Named Pipe bridge with no workflow rewrite.
+							</p>
+						</div>
+						<div class="pillar-item">
+							<h3>Hardware-tiered memory</h3>
+							<p>
+								Keel calculates sensible <code>.wslconfig</code> RAM and swap defaults from your
+								machine hardware and includes one-click VHDX compaction.
+							</p>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<!-- 4. Alternating Feature Deep-Dives -->
+			<section class="deep-dives" aria-label="Core capability deep-dives">
+				<div class="container">
+					<!-- 4A: 7-Engine Database Studio -->
+					<article id="databases" class="split-row">
+						<div class="split-media">
+							<img
+								src="./assets/screenshots/databases-light.png"
+								data-src-light="./assets/screenshots/databases-light.png"
+								data-src-dark="./assets/screenshots/databases-dark.png"
+								alt="Keel Database Studio displaying MongoDB store_db products in JSON document view"
+							/>
+						</div>
+						<div class="split-copy">
+							<p class="section-eyebrow">Built-in Database Studio</p>
+							<h2>Browse tables, documents, and keys without opening separate tools.</h2>
+							<p>
+								Keel discovers database containers automatically and switches active pools instantly.
+								Open MongoDB in structured JSON cards or query directly with <code>mongosh</code>
+								syntax alongside full SQL and Redis support.
+							</p>
+							<ul class="feature-checklist">
+								<li>
+									<span class="check-mark" aria-hidden="true">+</span>
+									<span>
+										MongoDB hybrid console supporting <code>db.collection.find()</code>, quick
+										templates, and default JSON document cards
+									</span>
+								</li>
+								<li>
+									<span class="check-mark" aria-hidden="true">+</span>
+									<span>
+										Instant database switching with local-first plaintext probing for Redis and
+										MongoDB containers
+									</span>
+								</li>
+								<li>
+									<span class="check-mark" aria-hidden="true">+</span>
+									<span>
+										Schema inspector, multi-tab console, query history, EXPLAIN plan viewer, and
+										streaming CSV/SQL import
+									</span>
+								</li>
+							</ul>
+							<div class="engine-strip" aria-label="Supported database engines">
+								<span class="engine-chip">PostgreSQL</span>
+								<span class="engine-chip">MySQL</span>
+								<span class="engine-chip">MariaDB</span>
+								<span class="engine-chip">SQLite</span>
+								<span class="engine-chip">Turso / libSQL</span>
+								<span class="engine-chip">MongoDB</span>
+								<span class="engine-chip">Redis</span>
+							</div>
+						</div>
+					</article>
+
+					<!-- 4B: Dev Radar & Bounded Logs -->
+					<article id="features" class="split-row is-reversed" style="margin-top: 84px">
+						<div class="split-copy">
+							<p class="section-eyebrow">Dev Radar &amp; Live Diagnostics</p>
+							<h2>Catch port conflicts and high-volume log bursts cleanly.</h2>
+							<p>
+								See every active socket across Windows processes, WSL2, and Docker side-by-side.
+								Spot which peer holds a colliding port like <code>:5433</code> and remap it with
+								one click.
+							</p>
+							<ul class="feature-checklist">
+								<li>
+									<span class="check-mark" aria-hidden="true">+</span>
+									<span>
+										Deduplicated Windows, WSL2, and Docker socket scanner with conflict peer labels
+									</span>
+								</li>
+								<li>
+									<span class="check-mark" aria-hidden="true">+</span>
+									<span>
+										Container log viewer capped to a 1,000-line ring buffer and throttled at 50ms so
+										noisy streams never stall the UI
+									</span>
+								</li>
+								<li>
+									<span class="check-mark" aria-hidden="true">+</span>
+									<span>
+										Native MongoDB JSON severity parsing (<code>"s":"I"|"W"|"E"|"F"</code>) and
+										interactive PTY container shell
+									</span>
+								</li>
+							</ul>
+						</div>
+						<div class="split-media">
+							<img
+								src="./assets/screenshots/radar-light.png"
+								data-src-light="./assets/screenshots/radar-light.png"
+								data-src-dark="./assets/screenshots/radar-dark.png"
+								alt="Keel Dev Radar showing active Docker and Windows ports with conflict detection"
+							/>
+						</div>
+					</article>
+				</div>
+			</section>
+
+			<!-- 5. Factual Comparison -->
+			<section id="compare" class="compare-section" aria-labelledby="compare-heading">
+				<div class="container-narrow">
+					<div class="section-header">
+						<p class="section-eyebrow">Factual Comparison</p>
+						<h2 id="compare-heading" class="section-title">What changes when you use Keel.</h2>
+						<p class="section-sub">
+							Built around real architectural differences verified in the v0.1.0 Windows release.
+						</p>
+					</div>
+
+					<div class="compare-table-wrap">
+						<table class="compare-table">
+							<thead>
+								<tr>
+									<th scope="col">Capability</th>
+									<th scope="col">Keel v0.1.0</th>
+									<th scope="col">Heavy Desktop Suites</th>
+								</tr>
+							</thead>
+							<tbody>
+								<tr>
+									<td>Windows Setup Installer</td>
+									<td class="compare-col-keel">4.97 MB (.exe) / 7.18 MB (.msi)</td>
+									<td class="compare-col-muted">~500 MB+ bundle</td>
+								</tr>
+								<tr>
+									<td>Desktop UI Architecture</td>
+									<td class="compare-col-keel">Rust backend + Tauri WebView2</td>
+									<td class="compare-col-muted">Bundled Electron Chromium process</td>
+								</tr>
+								<tr>
+									<td>Built-in Database Studio</td>
+									<td class="compare-col-keel">7 engines (SQL, MongoDB, Redis, Turso)</td>
+									<td class="compare-col-muted">Requires separate GUI clients</td>
+								</tr>
+								<tr>
+									<td>Port Conflict Detection</td>
+									<td class="compare-col-keel">Built-in Host + WSL2 + Docker Radar</td>
+									<td class="compare-col-muted">Manual netstat / CLI troubleshooting</td>
+								</tr>
+								<tr>
+									<td>WSL2 Disk &amp; Memory Hygiene</td>
+									<td class="compare-col-keel">Hardware-tiered .wslconfig + VHDX compact</td>
+									<td class="compare-col-muted">Manual configuration files</td>
+								</tr>
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<!-- 6. Final Download CTA -->
+			<section id="download" class="cta-section" aria-labelledby="download-heading">
+				<div class="container-narrow">
+					<div class="cta-card">
+						<p class="section-eyebrow">Release v0.1.0</p>
+						<h2 id="download-heading">Try Keel on Windows today.</h2>
+						<p>
+							Pick the installer format that fits your machine, or inspect every commit in the
+							open-source repository.
+						</p>
+
+						<div class="download-grid">
+							<a
+								class="btn btn-primary"
+								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
+							>
+								Setup Installer (.exe - 4.97 MB)
+							</a>
+							<a
+								class="btn btn-secondary"
+								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64_en-US.msi"
+							>
+								MSI Installer (.msi - 7.18 MB)
+							</a>
+							<a
+								class="btn btn-secondary"
+								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/keel.exe"
+							>
+								Portable (keel.exe)
+							</a>
+						</div>
+
+						<div class="cta-sublinks">
+							<a
+								href="https://github.com/ifnuu01/Keel/releases/tag/v0.1.0"
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								Release notes v0.1.0
+							</a>
+							<a href="./docs/">Documentation (Coming soon)</a>
+							<a
+								href="https://github.com/ifnuu01/Keel"
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								Source on GitHub
+							</a>
+						</div>
+					</div>
+				</div>
+			</section>
+		</main>
+
+		<!-- Notion-Style Multi-Column Footer -->
+		<footer class="site-footer">
+			<div class="container">
+				<div class="footer-grid">
+					<div class="footer-brand">
+						<a class="footer-brand-lockup" href="#top" aria-label="Keel back to top">
+							<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+								<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+								<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+								<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+							</svg>
+							<span>Keel</span>
+						</a>
+						<p class="footer-brand-desc">
+							Lightweight Alpine WSL2 container engine, Dev Radar, and 7-engine database studio for
+							Windows.
+						</p>
+						<div class="footer-controls">
+							<div class="footer-theme-group" role="group" aria-label="Color theme">
+								<button
+									type="button"
+									class="footer-theme-btn"
+									data-theme-choice="light"
+									aria-pressed="true"
+								>
+									Light
+								</button>
+								<button
+									type="button"
+									class="footer-theme-btn"
+									data-theme-choice="dark"
+									aria-pressed="false"
+								>
+									Dark
+								</button>
+							</div>
+						</div>
+					</div>
+
+					<div class="footer-col">
+						<h4>Product</h4>
+						<ul>
+							<li><a href="#showcase">App Showcase</a></li>
+							<li><a href="#architecture">How It Works</a></li>
+							<li><a href="#databases">Database Studio</a></li>
+							<li><a href="#features">Dev Radar &amp; Logs</a></li>
+							<li><a href="#compare">Comparison</a></li>
+						</ul>
+					</div>
+
+					<div class="footer-col">
+						<h4>Download</h4>
+						<ul>
+							<li>
+								<a
+									href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
+								>
+									Windows Setup (.exe)
+								</a>
+							</li>
+							<li>
+								<a
+									href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64_en-US.msi"
+								>
+									Windows MSI (.msi)
+								</a>
+							</li>
+							<li>
+								<a href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/keel.exe">
+									Portable Binary
+								</a>
+							</li>
+							<li>
+								<a
+									href="https://github.com/ifnuu01/Keel/releases/tag/v0.1.0"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									Release Notes
+								</a>
+							</li>
+						</ul>
+					</div>
+
+					<div class="footer-col">
+						<h4>Resources</h4>
+						<ul>
+							<li>
+								<a href="./docs/">
+									<span>Documentation</span>
+									<span class="nav-pill-tag">Soon</span>
+								</a>
+							</li>
+							<li>
+								<a
+									href="https://github.com/ifnuu01/Keel"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									GitHub Repository
+								</a>
+							</li>
+							<li>
+								<a
+									href="https://github.com/ifnuu01/Keel/issues"
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									Report an Issue
+								</a>
+							</li>
+						</ul>
+					</div>
+				</div>
+
+				<div class="footer-bottom">
+					<span>Keel Desktop Runtime · Open Source</span>
+					<span>Built for Windows 10/11 x64</span>
+				</div>
+			</div>
+		</footer>
+
+		<script src="./assets/main.js"></script>
+	</body>
+</html>
