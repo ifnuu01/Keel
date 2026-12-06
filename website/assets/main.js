@@ -34,15 +34,6 @@
 			const choice = btn.getAttribute('data-theme-choice');
 			btn.setAttribute('aria-pressed', String(choice === theme));
 		});
-
-		document.querySelectorAll('img[data-src-light][data-src-dark]').forEach((img) => {
-			const nextSrc = isDark
-				? img.getAttribute('data-src-dark')
-				: img.getAttribute('data-src-light');
-			if (nextSrc && img.getAttribute('src') !== nextSrc) {
-				img.setAttribute('src', nextSrc);
-			}
-		});
 	}
 
 	function setTheme(theme) {
@@ -112,26 +103,23 @@
 		});
 	}
 
-	// Tabbed App Window Video Showcase
+	// Notion-Style Rounded Canvas Video Showcase
 	const CLIPS = {
 		containers: {
 			src: './assets/media/containers-demo.webm',
 			poster: './assets/media/containers-poster.png',
-			label: 'keel.exe · Containers & Exec CLI',
 			caption:
-				'Inspect running Alpine WSL2 containers, open an interactive PTY terminal, and run docker ps cleanly via Keel Named Pipe bridge.'
+				"Inspect running Alpine WSL2 containers, launch an inline PTY shell, and run docker ps through Keel's Named Pipe bridge."
 		},
 		databases: {
 			src: './assets/media/databases-demo.webm',
 			poster: './assets/media/databases-poster.png',
-			label: 'keel.exe · 7-Engine Database Studio',
 			caption:
 				'Browse MongoDB store_db in default JSON cards, run mongosh queries with one-click templates, and switch to Redis db0 instantaneously.'
 		},
 		radar: {
 			src: './assets/media/radar-logs-demo.webm',
 			poster: './assets/media/radar-logs-poster.png',
-			label: 'keel.exe · Dev Radar & Bounded Logs',
 			caption:
 				'Spot port collisions between host Windows tools and Docker containers, then stream structured container logs capped cleanly at 1,000 lines.'
 		}
@@ -139,7 +127,6 @@
 
 	const videoEl = document.querySelector('[data-demo-video]');
 	const playBtn = document.querySelector('[data-playback-toggle]');
-	const windowTitleEl = document.querySelector('[data-window-title]');
 	const captionEl = document.querySelector('[data-showcase-caption]');
 	const tabButtons = Array.from(document.querySelectorAll('[data-demo-tab]'));
 	const reducedMotion =
@@ -149,7 +136,15 @@
 	function updatePlayButton(playing) {
 		if (!playBtn) return;
 		playBtn.setAttribute('aria-pressed', String(!playing));
-		playBtn.textContent = playing ? 'Pause' : 'Play';
+		const label = playing ? 'Pause demo video' : 'Play demo video';
+		playBtn.setAttribute('aria-label', label);
+		playBtn.setAttribute('title', label);
+		const pauseIcon = playBtn.querySelector('[data-icon-pause]');
+		const playIcon = playBtn.querySelector('[data-icon-play]');
+		if (pauseIcon && playIcon) {
+			pauseIcon.style.display = playing ? 'block' : 'none';
+			playIcon.style.display = playing ? 'none' : 'block';
+		}
 	}
 
 	function selectDemoTab(key) {
@@ -160,7 +155,6 @@
 			btn.setAttribute('aria-selected', String(btn.getAttribute('data-demo-tab') === key));
 		});
 
-		if (windowTitleEl) windowTitleEl.textContent = clip.label;
 		if (captionEl) captionEl.textContent = clip.caption;
 
 		videoEl.setAttribute('poster', clip.poster);
@@ -236,7 +230,7 @@
 		updatePlayButton(!userPaused);
 	}
 
-	// Dynamic SVG Cubic Bezier Wires for Top-to-Bottom Bridgeplay Node Graph
+	// Dynamic SVG Cubic Bezier Wires for Top-to-Bottom Floating Node Graph
 	const graphStage = document.querySelector('[data-node-graph]');
 	const wiresSvg = document.querySelector('[data-node-wires]');
 	const WIRE_EDGES = [
