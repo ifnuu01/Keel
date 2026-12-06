@@ -528,10 +528,10 @@ button:disabled {
 	position: relative;
 	display: grid;
 	grid-template-columns: repeat(3, minmax(0, 1fr));
-	gap: 72px;
+	gap: 64px;
 	align-items: center;
 	padding: 12px 0;
-	max-width: 1120px;
+	max-width: 1080px;
 	margin-inline: auto;
 }
 
@@ -561,7 +561,15 @@ button:disabled {
 	z-index: 2;
 	display: flex;
 	flex-direction: column;
-	gap: 14px;
+	gap: 10px;
+}
+
+.tree-col-head {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-muted);
+	padding: 0 15px 4px;
+	letter-spacing: -0.01em;
 }
 
 .tree-item {
@@ -569,9 +577,9 @@ button:disabled {
 	text-align: left;
 	display: flex;
 	align-items: center;
-	gap: 14px;
-	padding: 11px 14px;
-	border-radius: 13px;
+	gap: 12px;
+	padding: 12px 15px;
+	border-radius: 12px;
 	border: 1px solid transparent;
 	background: transparent;
 	color: inherit;
@@ -589,57 +597,20 @@ button:disabled {
 }
 
 .tree-icon {
-	width: 38px;
-	height: 38px;
-	border-radius: 10px;
+	width: 34px;
+	height: 34px;
+	border-radius: 9px;
 	flex-shrink: 0;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	border: 1px solid transparent;
-	transition: border-color 160ms ease, background-color 160ms ease;
+	background: #111111;
+	color: #ffffff;
 }
 
-.tree-icon.is-col-1 {
-	background: rgba(59, 130, 246, 0.1);
-	color: #2563eb;
-}
-
-html.dark .tree-icon.is-col-1 {
-	background: rgba(59, 130, 246, 0.14);
-	color: #60a5fa;
-}
-
-.tree-icon.is-col-2 {
-	background: rgba(13, 148, 136, 0.11);
-	color: #0d9488;
-}
-
-html.dark .tree-icon.is-col-2 {
-	background: rgba(45, 212, 191, 0.14);
-	color: #2dd4bf;
-}
-
-.tree-icon.is-col-3 {
-	background: rgba(99, 102, 241, 0.11);
-	color: #4f46e5;
-}
-
-html.dark .tree-icon.is-col-3 {
-	background: rgba(129, 140, 248, 0.15);
-	color: #a5b4fc;
-}
-
-.tree-item.is-active .tree-icon.is-col-1 {
-	border-color: rgba(37, 99, 235, 0.35);
-}
-
-.tree-item.is-active .tree-icon.is-col-2 {
-	border-color: rgba(13, 148, 136, 0.38);
-}
-
-.tree-item.is-active .tree-icon.is-col-3 {
-	border-color: rgba(79, 70, 229, 0.38);
+html.dark .tree-icon {
+	background: #eceff5;
+	color: #111111;
 }
 
 .tree-meta {
@@ -679,7 +650,7 @@ html.dark .tree-icon.is-col-3 {
    Section 4: Flat Editorial Comparison vs Docker Desktop
    ========================================================================== */
 .compare-section {
-	padding: 92px 0;
+	padding: 88px 0 44px;
 	background: var(--bg);
 }
 
@@ -737,7 +708,7 @@ html.dark .tree-icon.is-col-3 {
    Section 5: Seamless Notion-Style Final CTA
    ========================================================================== */
 .cta-section {
-	padding: 132px 0 96px;
+	padding: 108px 0 120px;
 	background: var(--bg);
 	border-top: 0;
 	text-align: center;
@@ -770,7 +741,7 @@ html.dark .tree-icon.is-col-3 {
 .site-footer {
 	border-top: 0;
 	background: var(--bg);
-	padding: 44px 0 52px;
+	padding: 56px 0 56px;
 }
 
 .footer-grid {
