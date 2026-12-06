@@ -1,0 +1,111 @@
+name: Keel CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_live_db:
+        description: "Run live PostgreSQL and MySQL integration tests"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  offline-gate:
+    name: Offline Quality Gate (Rust + Svelte + Playwright)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install chromium
+
+      - name: Run offline quality gate
+        shell: pwsh
+        run: ./scripts/quality-gate.ps1
+
+  live-db-integration:
+    name: Live DB Integration (PostgreSQL + MySQL)
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_live_db }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: keel_test
+          POSTGRES_PASSWORD: keel_test
+          POSTGRES_DB: keel_test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U keel_test -d keel_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: keel_test
+          MYSQL_DATABASE: keel_test
+          MYSQL_USER: keel_test
+          MYSQL_PASSWORD: keel_test
+        ports:
+          - 53306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u keel_test -pkeel_test --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js & minimal frontend dist for tauri::generate_context!
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Build frontend dist
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run live PostgreSQL & MySQL integration tests
+        env:
+          KEEL_TEST_PG_URL: postgres://keel_test:keel_test@127.0.0.1:55432/keel_test?sslmode=disable
+          KEEL_TEST_MYSQL_URL: mysql://keel_test:keel_test@127.0.0.1:53306/keel_test?sslmode=disable
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --test db_integration live_postgres_ -- --ignored --nocapture
+          cargo test --manifest-path src-tauri/Cargo.toml --test db_integration live_mysql_ -- --ignored --nocapture

@@ -1,0 +1,976 @@
+use crate::contracts::{EngineMode, KeelError, KeelResult};
+use crate::state::KEEL_WSL_DISTRO;
+use crate::wsl::{build_hidden_command, decode_windows_output};
+use base64::Engine as _;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+/// Fixed Windows loopback port for Keel's Docker Engine TCP-to-WSL2-stdio bridge.
+pub const WSL_BRIDGE_PORT: u16 = 23750;
+
+/// Default loopback HTTP base URL exposed by the Windows-hosted WSL2 Docker bridge.
+pub const WSL_BRIDGE_URL: &str = "http://127.0.0.1:23750";
+
+/// Default Docker daemon Unix socket path inside WSL2 distros.
+pub const WSL_DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
+
+/// Maximum concurrent client connections allowed on the loopback HTTP fallback bridge.
+pub const MAX_CONCURRENT_BRIDGE_CONNECTIONS: usize = 64;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Parsed entry from `wsl.exe -l -v`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslDistroInfo {
+    pub name: String,
+    pub state: String,
+    pub version: u32,
+    pub is_default: bool,
+}
+
+impl WslDistroInfo {
+    pub fn is_running(&self) -> bool {
+        self.state.eq_ignore_ascii_case("Running")
+    }
+
+    pub fn is_wsl2(&self) -> bool {
+        self.version == 2
+    }
+}
+
+/// Relay binary used inside WSL2 to bridge `wsl.exe` stdio to `/var/run/docker.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayBackend {
+    /// Minimal `socat STDIO UNIX-CONNECT:/var/run/docker.sock` (~400 KB, zero Python dependency).
+    Socat,
+    /// Legacy Python 3 `AF_UNIX` stdio relay (only permitted as fallback in [`EngineMode::Auto`]).
+    Python3,
+}
+
+/// Probed runtime binaries inside a WSL2 distro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DistroCapabilities {
+    pub has_dockerd: bool,
+    pub has_socat: bool,
+    pub has_python3: bool,
+}
+
+struct ActiveWslBridge {
+    distro: String,
+    port: u16,
+    url: String,
+    backend: RelayBackend,
+    cancel: CancellationToken,
+}
+
+static BRIDGE_SETUP_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+static ACTIVE_BRIDGE: OnceLock<StdMutex<Option<ActiveWslBridge>>> = OnceLock::new();
+static ACTIVE_DOCKERD_DISTRO: OnceLock<StdMutex<Option<String>>> = OnceLock::new();
+
+fn bridge_setup_lock() -> &'static AsyncMutex<()> {
+    BRIDGE_SETUP_LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+fn active_bridge_slot() -> &'static StdMutex<Option<ActiveWslBridge>> {
+    ACTIVE_BRIDGE.get_or_init(|| StdMutex::new(None))
+}
+
+fn active_dockerd_distro_slot() -> &'static StdMutex<Option<String>> {
+    ACTIVE_DOCKERD_DISTRO.get_or_init(|| StdMutex::new(None))
+}
+
+/// Decodes `wsl.exe` stdout bytes (UTF-16LE with/without BOM or UTF-8), stripping BOM and NUL bytes.
+pub fn decode_wsl_output(bytes: &[u8]) -> String {
+    decode_windows_output(bytes)
+        .trim_start_matches('\u{feff}')
+        .replace('\0', "")
+}
+
+/// Parses `wsl.exe -l -v` output into structured [`WslDistroInfo`] rows.
+pub fn parse_wsl_list_verbose_distros(stdout: &str) -> Vec<WslDistroInfo> {
+    let cleaned_all = stdout.trim_start_matches('\u{feff}').replace('\0', "");
+    let mut distros = Vec::new();
+
+    for raw_line in cleaned_all.lines() {
+        let trimmed_start = raw_line.trim_start();
+        let is_default = trimmed_start.starts_with('*');
+        let line = trimmed_start.trim_start_matches('*').trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+
+        let Some(version) = tokens.last().and_then(|v| v.parse::<u32>().ok()) else {
+            // Skips localized header lines such as "NAME STATE VERSION"
+            continue;
+        };
+
+        let state = tokens[tokens.len() - 2].to_string();
+        let name = tokens[..tokens.len() - 2].join(" ");
+        if name.is_empty() {
+            continue;
+        }
+
+        distros.push(WslDistroInfo {
+            name,
+            state,
+            version,
+            is_default,
+        });
+    }
+
+    distros
+}
+
+fn is_excluded_docker_desktop_distro(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "docker-desktop" || lower == "docker-desktop-data"
+}
+
+/// Filters to WSL2 distros (excluding `docker-desktop*`) and orders them by preference:
+/// `keel-wsl` first, then running distros before stopped ones, then `Ubuntu*`, then others.
+pub fn rank_wsl_distros(distros: &[WslDistroInfo]) -> Vec<WslDistroInfo> {
+    rank_wsl_distros_for_mode(distros, EngineMode::Auto)
+}
+
+/// Filters and orders WSL2 distros according to [`EngineMode`].
+/// In [`EngineMode::KeelIsolated`], ONLY `keel-wsl` is permitted; all other distros are excluded.
+pub fn rank_wsl_distros_for_mode(
+    distros: &[WslDistroInfo],
+    mode: EngineMode,
+) -> Vec<WslDistroInfo> {
+    match mode {
+        EngineMode::KeelIsolated => distros
+            .iter()
+            .filter(|d| d.is_wsl2() && d.name.eq_ignore_ascii_case(KEEL_WSL_DISTRO))
+            .cloned()
+            .collect(),
+        EngineMode::Auto => {
+            let mut indexed: Vec<(usize, WslDistroInfo)> = distros
+                .iter()
+                .filter(|d| d.is_wsl2() && !is_excluded_docker_desktop_distro(&d.name))
+                .cloned()
+                .enumerate()
+                .collect();
+
+            indexed.sort_by_key(|(idx, d)| {
+                let lower = d.name.to_ascii_lowercase();
+                let is_keel = lower == KEEL_WSL_DISTRO;
+                let is_running = d.is_running();
+                let is_ubuntu = lower == "ubuntu" || lower.starts_with("ubuntu-");
+                (!is_keel, !is_running, !is_ubuntu, *idx)
+            });
+
+            indexed.into_iter().map(|(_, d)| d).collect()
+        }
+    }
+}
+
+/// Parses `key=1|0` capability lines emitted by the WSL2 distro capability probe.
+pub fn parse_distro_capabilities(stdout: &str) -> DistroCapabilities {
+    let mut caps = DistroCapabilities::default();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let present = val.trim() == "1";
+            match key.trim() {
+                "dockerd" => caps.has_dockerd = present,
+                "socat" => caps.has_socat = present,
+                "python3" => caps.has_python3 = present,
+                _ => {}
+            }
+        }
+    }
+    caps
+}
+
+/// Selects the preferred [`RelayBackend`] for a distro given its capabilities and [`EngineMode`].
+/// Prioritizes `socat`; allows `python3` fallback ONLY in [`EngineMode::Auto`].
+pub fn select_relay_backend(caps: DistroCapabilities, mode: EngineMode) -> Option<RelayBackend> {
+    if !caps.has_dockerd {
+        return None;
+    }
+    match mode {
+        EngineMode::KeelIsolated => caps.has_socat.then_some(RelayBackend::Socat),
+        EngineMode::Auto => {
+            if caps.has_socat {
+                Some(RelayBackend::Socat)
+            } else if caps.has_python3 {
+                Some(RelayBackend::Python3)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Builds the WSL command argument vector for a given [`RelayBackend`].
+pub fn build_relay_command_args(
+    backend: RelayBackend,
+    socket_path: &str,
+    python_exec_expr: &str,
+) -> Vec<String> {
+    match backend {
+        RelayBackend::Socat => vec![
+            String::from("socat"),
+            String::from("STDIO"),
+            format!("UNIX-CONNECT:{socket_path}"),
+        ],
+        RelayBackend::Python3 => vec![
+            String::from("python3"),
+            String::from("-u"),
+            String::from("-c"),
+            python_exec_expr.to_string(),
+        ],
+    }
+}
+
+fn probe_distro_capabilities(distro: &str) -> DistroCapabilities {
+    let probe_script = concat!(
+        "printf 'dockerd=%s\\n' \"$( (test -x /usr/bin/dockerd || command -v dockerd >/dev/null 2>&1) && echo 1 || echo 0 )\"; ",
+        "printf 'socat=%s\\n' \"$( command -v socat >/dev/null 2>&1 && echo 1 || echo 0 )\"; ",
+        "printf 'python3=%s\\n' \"$( command -v python3 >/dev/null 2>&1 && echo 1 || echo 0 )\""
+    );
+    let mut cmd = build_hidden_command("wsl.exe");
+    cmd.args(["-d", distro, "--", "sh", "-c", probe_script]);
+    cmd.stdin(Stdio::null());
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let decoded = decode_wsl_output(&out.stdout);
+            parse_distro_capabilities(&decoded)
+        }
+        Ok(out) => {
+            debug!(
+                distro = %distro,
+                status = ?out.status.code(),
+                "Capability probe returned non-zero"
+            );
+            DistroCapabilities::default()
+        }
+        Err(err) => {
+            debug!(distro = %distro, error = %err, "Failed probing capabilities in WSL2 distro");
+            DistroCapabilities::default()
+        }
+    }
+}
+
+/// Discovers the highest-priority WSL2 distro on the host that has `dockerd` + a supported relay.
+/// Uses [`EngineMode::Auto`] compatibility discovery.
+pub fn discover_docker_wsl_distro() -> Option<String> {
+    discover_docker_wsl_distro_for_mode(EngineMode::Auto)
+}
+
+/// Discovers a Docker-capable WSL2 distro honoring [`EngineMode`].
+/// In [`EngineMode::KeelIsolated`], ONLY `keel-wsl` with `dockerd` + `socat` is accepted.
+pub fn discover_docker_wsl_distro_for_mode(mode: EngineMode) -> Option<String> {
+    let mut cmd = build_hidden_command("wsl.exe");
+    cmd.args(["-l", "-v"]);
+    cmd.stdin(Stdio::null());
+
+    let output = match cmd.output() {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let stderr = decode_wsl_output(&out.stderr);
+            debug!(status = ?out.status.code(), stderr = %stderr, "wsl.exe -l -v failed");
+            return None;
+        }
+        Err(err) => {
+            debug!(error = %err, "wsl.exe unavailable for distro discovery");
+            return None;
+        }
+    };
+
+    let decoded = decode_wsl_output(&output.stdout);
+    let parsed = parse_wsl_list_verbose_distros(&decoded);
+    let ranked = rank_wsl_distros_for_mode(&parsed, mode);
+
+    for candidate in ranked {
+        debug!(distro = %candidate.name, state = %candidate.state, ?mode, "Probing WSL2 distro");
+        let caps = probe_distro_capabilities(&candidate.name);
+        if let Some(backend) = select_relay_backend(caps, mode) {
+            info!(distro = %candidate.name, ?backend, ?mode, "Discovered Docker-capable WSL2 distro");
+            return Some(candidate.name);
+        }
+    }
+
+    None
+}
+
+/// Generates a full-duplex stdio-to-`AF_UNIX` Python 3 forwarder run inside `wsl.exe`.
+///
+/// Using raw `os.read(0, ...)` / `write_all(1, ...)` over `wsl.exe` pipes works reliably
+/// regardless of WSL2 `networkingMode=mirrored`, Windows Firewall, or VPN settings.
+pub fn build_stdio_unix_relay_script(socket_path: &str) -> String {
+    format!(
+        r#"import os, socket, threading
+
+SOCK = {socket_path:?}
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short stdout write")
+        view = view[written:]
+
+u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+u.connect(SOCK)
+
+def stdin_to_unix():
+    try:
+        while True:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                break
+            u.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            u.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+t = threading.Thread(target=stdin_to_unix, daemon=True)
+t.start()
+try:
+    while True:
+        chunk = u.recv(65536)
+        if not chunk:
+            break
+        write_all(1, chunk)
+except OSError:
+    pass
+finally:
+    try:
+        u.close()
+    except OSError:
+        pass
+"#
+    )
+}
+
+fn validate_distro_name(distro: &str) -> KeelResult<&str> {
+    let trimmed = distro.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(KeelError::new("INVALID_INPUT", "Invalid WSL2 distro name"));
+    }
+    Ok(trimmed)
+}
+
+fn build_hidden_tokio_wsl(distro: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("wsl.exe");
+    cmd.args(["-d", distro, "-u", "root", "--"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+fn run_wsl_root_sh(distro: &str, script: &str) -> KeelResult<std::process::Output> {
+    let mut cmd = build_hidden_command("wsl.exe");
+    cmd.args(["-d", distro, "-u", "root", "--", "sh", "-c", script]);
+    cmd.stdin(Stdio::null());
+    cmd.output().map_err(|err| {
+        KeelError::with_detail(
+            "WSL_BRIDGE_ERROR",
+            format!("Failed to execute wsl.exe for distro '{distro}'"),
+            err.to_string(),
+        )
+    })
+}
+
+async fn is_loopback_bridge_reachable(port: u16, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, AsyncTcpStream::connect(("127.0.0.1", port))).await,
+        Ok(Ok(_))
+    )
+}
+
+fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Ok(out) = run_wsl_root_sh(
+            distro,
+            "test -S /var/run/docker.sock && pgrep -x dockerd >/dev/null 2>&1",
+        ) {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            let log_tail = run_wsl_root_sh(
+                distro,
+                "tail -n 12 /var/log/keel-dockerd.log 2>/dev/null || true",
+            )
+            .ok()
+            .map(|o| decode_wsl_output(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+            return Err(KeelError::with_detail(
+                "WSL_BRIDGE_TIMEOUT",
+                format!(
+                    "Timed out waiting for /var/run/docker.sock inside WSL2 distro '{distro}'."
+                ),
+                log_tail
+                    .unwrap_or_else(|| "No /var/log/keel-dockerd.log output available".to_string()),
+            ));
+        }
+
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Builds the idempotent shell script used to ensure `dockerd` is running inside a WSL2 distro.
+///
+/// Prefers `service docker start` when present (Ubuntu/Debian), then falls back to `setsid` (Alpine)
+/// or `nohup` so `dockerd` detaches cleanly before the short-lived `wsl.exe` invocation exits.
+pub fn build_start_dockerd_script() -> &'static str {
+    concat!(
+        "if pgrep -x dockerd >/dev/null 2>&1 && test -S /var/run/docker.sock; then exit 0; fi; ",
+        "if command -v service >/dev/null 2>&1; then ",
+        "  service docker start </dev/null >/var/log/keel-dockerd.log 2>&1 || true; ",
+        "fi; ",
+        "if ! pgrep -x dockerd >/dev/null 2>&1; then ",
+        "  if command -v setsid >/dev/null 2>&1; then ",
+        "    setsid dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 & ",
+        "  else ",
+        "    nohup dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 & ",
+        "  fi; ",
+        "  sleep 0.2; ",
+        "fi"
+    )
+}
+
+fn ensure_dockerd_sync(distro: &str) -> KeelResult<()> {
+    let start_dockerd_script = build_start_dockerd_script();
+
+    let start_out = run_wsl_root_sh(distro, start_dockerd_script)?;
+    if !start_out.status.success() {
+        let stderr = decode_wsl_output(&start_out.stderr);
+        warn!(distro = %distro, stderr = %stderr, "dockerd startup command returned non-zero");
+    }
+
+    wait_for_docker_sock(distro, Duration::from_secs(15))
+}
+
+async fn bind_loopback_listener() -> KeelResult<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", WSL_BRIDGE_PORT)).await {
+        Ok(listener) => Ok(listener),
+        Err(first_err) => {
+            warn!(
+                port = WSL_BRIDGE_PORT,
+                error = %first_err,
+                "Preferred loopback bridge port busy; falling back to ephemeral 127.0.0.1:0"
+            );
+            TcpListener::bind(("127.0.0.1", 0)).await.map_err(|err| {
+                KeelError::with_detail(
+                    "WSL_BRIDGE_BIND_FAILED",
+                    "Failed to bind Windows loopback Docker bridge",
+                    err.to_string(),
+                )
+            })
+        }
+    }
+}
+
+async fn handle_bridge_connection(
+    tcp_stream: AsyncTcpStream,
+    distro: String,
+    relay_args: Vec<String>,
+    cancel: CancellationToken,
+    _permit: OwnedSemaphorePermit,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let _ = tcp_stream.set_nodelay(true);
+
+    let mut cmd = build_hidden_tokio_wsl(&distro);
+    cmd.args(&relay_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            warn!(distro = %distro, error = %err, "Failed spawning WSL2 Docker stdio relay");
+            return;
+        }
+    };
+
+    let Some(mut child_stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return;
+    };
+    let Some(mut child_stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return;
+    };
+
+    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+
+    let to_wsl_handle = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut tcp_read, &mut child_stdin).await;
+        let _ = child_stdin.shutdown().await;
+    });
+
+    tokio::select! {
+        () = cancel.cancelled() => {}
+        _ = tokio::io::copy(&mut child_stdout, &mut tcp_write) => {}
+    }
+    let _ = tcp_write.shutdown().await;
+    to_wsl_handle.abort();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Probes capabilities inside `distro`, ensures `dockerd` is running and `/var/run/docker.sock`
+/// is ready, and returns the selected [`RelayBackend`].
+pub async fn ensure_wsl_dockerd_ready(distro: &str, mode: EngineMode) -> KeelResult<RelayBackend> {
+    let distro = validate_distro_name(distro)?.to_string();
+    if mode == EngineMode::KeelIsolated && !distro.eq_ignore_ascii_case(KEEL_WSL_DISTRO) {
+        return Err(KeelError::new(
+            "WSL_ISOLATION_VIOLATION",
+            format!(
+                "Keel Isolated mode only permits '{KEEL_WSL_DISTRO}', refusing to bridge '{distro}'"
+            ),
+        ));
+    }
+
+    let distro_for_probe = distro.clone();
+    let caps = tokio::task::spawn_blocking(move || probe_distro_capabilities(&distro_for_probe))
+        .await
+        .map_err(|err| {
+            KeelError::with_detail(
+                "WSL_BRIDGE_ERROR",
+                "WSL2 capability probe task failed",
+                err.to_string(),
+            )
+        })?;
+
+    let backend = select_relay_backend(caps, mode).ok_or_else(|| {
+        let hint = match mode {
+            EngineMode::KeelIsolated => {
+                "keel-wsl requires dockerd and socat. Re-run Setup Wizard to bootstrap Alpine packages."
+            }
+            EngineMode::Auto => {
+                "Distro requires dockerd and either socat or python3 to bridge /var/run/docker.sock."
+            }
+        };
+        KeelError::with_detail(
+            "WSL_RELAY_UNAVAILABLE",
+            format!("No supported Docker socket relay available inside '{distro}'"),
+            hint,
+        )
+    })?;
+
+    let distro_for_dockerd = distro.clone();
+    tokio::task::spawn_blocking(move || ensure_dockerd_sync(&distro_for_dockerd))
+        .await
+        .map_err(|err| {
+            KeelError::with_detail(
+                "WSL_BRIDGE_ERROR",
+                "WSL2 dockerd startup task failed",
+                err.to_string(),
+            )
+        })??;
+
+    if let Ok(mut guard) = active_dockerd_distro_slot().lock() {
+        *guard = Some(distro);
+    }
+
+    Ok(backend)
+}
+
+/// Ensures `dockerd` is active inside `distro` and exposes a Windows-hosted loopback TCP listener
+/// (`http://127.0.0.1:23750`) using [`EngineMode::Auto`].
+pub async fn ensure_wsl_docker_bridge(distro: &str) -> KeelResult<String> {
+    ensure_wsl_docker_bridge_for_mode(distro, EngineMode::Auto).await
+}
+
+/// Ensures `dockerd` is active inside `distro` and exposes a Windows-hosted loopback TCP listener
+/// (`http://127.0.0.1:23750`) preferring `socat` (and allowing `python3` fallback only in [`EngineMode::Auto`]).
+pub async fn ensure_wsl_docker_bridge_for_mode(
+    distro: &str,
+    mode: EngineMode,
+) -> KeelResult<String> {
+    let distro = validate_distro_name(distro)?.to_string();
+    if mode == EngineMode::KeelIsolated && !distro.eq_ignore_ascii_case(KEEL_WSL_DISTRO) {
+        return Err(KeelError::new(
+            "WSL_ISOLATION_VIOLATION",
+            format!(
+                "Keel Isolated mode only permits '{KEEL_WSL_DISTRO}', refusing to bridge '{distro}'"
+            ),
+        ));
+    }
+
+    let _setup_guard = bridge_setup_lock().lock().await;
+
+    let existing_candidate = {
+        let guard = active_bridge_slot().lock().ok();
+        guard
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|existing| {
+                if existing.distro.eq_ignore_ascii_case(&distro)
+                    && !existing.cancel.is_cancelled()
+                    && (mode == EngineMode::Auto || existing.backend == RelayBackend::Socat)
+                {
+                    Some((existing.port, existing.url.clone()))
+                } else {
+                    None
+                }
+            })
+    };
+
+    if let Some((port, url)) = existing_candidate {
+        if is_loopback_bridge_reachable(port, Duration::from_millis(200)).await {
+            return Ok(url);
+        }
+    }
+
+    stop_wsl_docker_bridge();
+
+    let backend = ensure_wsl_dockerd_ready(&distro, mode).await?;
+
+    let listener = bind_loopback_listener().await?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| {
+            KeelError::with_detail(
+                "WSL_BRIDGE_BIND_FAILED",
+                "Failed reading loopback bridge address",
+                err.to_string(),
+            )
+        })?
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+
+    let python_exec_expr = if backend == RelayBackend::Python3 {
+        let py_script = build_stdio_unix_relay_script(WSL_DOCKER_SOCKET_PATH);
+        let py_b64 = base64::engine::general_purpose::STANDARD.encode(py_script.as_bytes());
+        format!("import base64;exec(base64.b64decode('{py_b64}'))")
+    } else {
+        String::new()
+    };
+    let relay_args = build_relay_command_args(backend, WSL_DOCKER_SOCKET_PATH, &python_exec_expr);
+
+    let cancel = CancellationToken::new();
+    let loop_cancel = cancel.clone();
+    let loop_distro = distro.clone();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNECTIONS));
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = loop_cancel.cancelled() => {
+                    debug!(distro = %loop_distro, "Stopping Windows-hosted WSL2 Docker bridge");
+                    break;
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let permit = tokio::select! {
+                                () = loop_cancel.cancelled() => break,
+                                acquired = Arc::clone(&semaphore).acquire_owned() => {
+                                    match acquired {
+                                        Ok(p) => p,
+                                        Err(_) => break,
+                                    }
+                                }
+                            };
+                            let conn_distro = loop_distro.clone();
+                            let conn_args = relay_args.clone();
+                            let conn_cancel = loop_cancel.clone();
+                            tokio::spawn(handle_bridge_connection(
+                                stream,
+                                conn_distro,
+                                conn_args,
+                                conn_cancel,
+                                permit,
+                            ));
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "WSL2 Docker bridge accept error");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    if let Ok(mut guard) = active_bridge_slot().lock() {
+        *guard = Some(ActiveWslBridge {
+            distro: distro.clone(),
+            port,
+            url: url.clone(),
+            backend,
+            cancel,
+        });
+    }
+
+    info!(distro = %distro, url = %url, ?backend, "Windows-hosted WSL2 loopback Docker bridge ready");
+    Ok(url)
+}
+
+/// Cancels any active Windows-hosted WSL2 loopback bridge and its keepalive child cleanly.
+pub fn stop_wsl_docker_bridge() {
+    if let Ok(mut guard) = active_bridge_slot().lock() {
+        if let Some(prev) = guard.take() {
+            prev.cancel.cancel();
+        }
+    }
+}
+
+/// Returns the active loopback HTTP bridge URL, if the TCP fallback bridge is currently running.
+pub fn active_wsl_bridge_url() -> Option<String> {
+    let guard = active_bridge_slot().lock().ok()?;
+    let active = guard.as_ref()?;
+    if active.cancel.is_cancelled() {
+        return None;
+    }
+    Some(active.url.clone())
+}
+
+/// Returns the active WSL2 distro backing the Docker bridge (HTTP or Named Pipe), if running.
+pub fn active_wsl_bridge_distro() -> Option<String> {
+    if let Ok(guard) = active_bridge_slot().lock() {
+        if let Some(active) = guard.as_ref() {
+            if !active.cancel.is_cancelled() {
+                return Some(active.distro.clone());
+            }
+        }
+    }
+    if crate::docker::named_pipe_bridge::is_named_pipe_bridge_running() {
+        if let Ok(guard) = active_dockerd_distro_slot().lock() {
+            return guard.clone();
+        }
+    }
+    None
+}
+
+/// Checks whether Docker Desktop for Windows is installed on the host.
+pub fn docker_desktop_exe_exists() -> bool {
+    let mut candidates = vec![std::path::PathBuf::from(
+        r"C:\Program Files\Docker\Docker\Docker Desktop.exe",
+    )];
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(
+            std::path::PathBuf::from(pf)
+                .join("Docker")
+                .join("Docker")
+                .join("Docker Desktop.exe"),
+        );
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Docker")
+                .join("Docker")
+                .join("Docker Desktop.exe"),
+        );
+    }
+    candidates.into_iter().any(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn decodes_utf16le_wsl_list_output_and_strips_bom_and_nulls() {
+        let raw_text = "  NAME                   STATE           VERSION\r\n* Ubuntu                 Running         2\r\n  docker-desktop         Stopped         2\r\n  keel-wsl               Stopped         2\r\n";
+        let utf16_bytes = encode_utf16le_with_bom(raw_text);
+        let decoded = decode_wsl_output(&utf16_bytes);
+        assert!(!decoded.contains('\0'));
+        assert!(!decoded.starts_with('\u{feff}'));
+
+        let parsed = parse_wsl_list_verbose_distros(&decoded);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "Ubuntu");
+        assert!(parsed[0].is_default);
+        assert!(parsed[0].is_running());
+        assert_eq!(parsed[0].version, 2);
+        assert_eq!(parsed[1].name, "docker-desktop");
+        assert_eq!(parsed[2].name, "keel-wsl");
+    }
+
+    #[test]
+    fn ranks_distros_keel_wsl_then_running_then_ubuntu_skipping_docker_desktop_and_wsl1() {
+        let sample = "\
+  NAME                   STATE           VERSION
+  docker-desktop         Running         2
+  docker-desktop-data    Stopped         2
+  LegacyDistro           Running         1
+  Debian                 Stopped         2
+  Ubuntu-24.04           Stopped         2
+  Alpine                 Running         2
+  keel-wsl               Stopped         2
+";
+        let parsed = parse_wsl_list_verbose_distros(sample);
+        let ranked = rank_wsl_distros(&parsed);
+        let names: Vec<&str> = ranked.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["keel-wsl", "Alpine", "Ubuntu-24.04", "Debian"]);
+    }
+
+    #[test]
+    fn ranks_ubuntu_before_other_distros_when_same_running_state() {
+        let sample = "\
+  NAME                   STATE           VERSION
+  Debian                 Stopped         2
+  Ubuntu                 Stopped         2
+  Fedora                 Stopped         2
+";
+        let parsed = parse_wsl_list_verbose_distros(sample);
+        let ranked = rank_wsl_distros(&parsed);
+        let names: Vec<&str> = ranked.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["Ubuntu", "Debian", "Fedora"]);
+    }
+
+    #[test]
+    fn stdio_unix_relay_script_targets_docker_sock_with_full_duplex_write_all() {
+        let script = build_stdio_unix_relay_script(WSL_DOCKER_SOCKET_PATH);
+        assert!(script.contains("/var/run/docker.sock"));
+        assert!(script.contains("AF_UNIX"));
+        assert!(script.contains("write_all"));
+        assert!(script.contains("SHUT_WR"));
+        assert!(!script.contains("0.0.0.0"));
+    }
+
+    #[test]
+    fn keel_isolated_mode_only_accepts_keel_wsl_and_rejects_ubuntu() {
+        let sample = "\
+  NAME                   STATE           VERSION
+* Ubuntu                 Running         2
+  Debian                 Running         2
+  docker-desktop         Running         2
+  keel-wsl               Stopped         2
+";
+        let parsed = parse_wsl_list_verbose_distros(sample);
+        let isolated = rank_wsl_distros_for_mode(&parsed, EngineMode::KeelIsolated);
+        let names: Vec<&str> = isolated.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["keel-wsl"]);
+
+        let without_keel = parse_wsl_list_verbose_distros(
+            "  NAME STATE VERSION\n* Ubuntu Running 2\n  Debian Running 2\n",
+        );
+        assert_eq!(
+            rank_wsl_distros_for_mode(&without_keel, EngineMode::KeelIsolated),
+            Vec::<WslDistroInfo>::new()
+        );
+    }
+
+    #[test]
+    fn relay_backend_prefers_socat_and_restricts_python3_to_auto_mode() {
+        let alpine_caps = parse_distro_capabilities("dockerd=1\nsocat=1\npython3=0\n");
+        assert_eq!(
+            select_relay_backend(alpine_caps, EngineMode::KeelIsolated),
+            Some(RelayBackend::Socat)
+        );
+        assert_eq!(
+            select_relay_backend(alpine_caps, EngineMode::Auto),
+            Some(RelayBackend::Socat)
+        );
+
+        let legacy_ubuntu_caps = parse_distro_capabilities("dockerd=1\nsocat=0\npython3=1\n");
+        assert_eq!(
+            select_relay_backend(legacy_ubuntu_caps, EngineMode::KeelIsolated),
+            None
+        );
+        assert_eq!(
+            select_relay_backend(legacy_ubuntu_caps, EngineMode::Auto),
+            Some(RelayBackend::Python3)
+        );
+
+        let both_caps = parse_distro_capabilities("dockerd=1\nsocat=1\npython3=1\n");
+        assert_eq!(
+            select_relay_backend(both_caps, EngineMode::Auto),
+            Some(RelayBackend::Socat)
+        );
+
+        let no_dockerd = parse_distro_capabilities("dockerd=0\nsocat=1\npython3=1\n");
+        assert_eq!(select_relay_backend(no_dockerd, EngineMode::Auto), None);
+    }
+
+    #[test]
+    fn relay_command_args_build_socat_and_python3_cleanly() {
+        let socat_args = build_relay_command_args(RelayBackend::Socat, WSL_DOCKER_SOCKET_PATH, "");
+        assert_eq!(
+            socat_args,
+            vec!["socat", "STDIO", "UNIX-CONNECT:/var/run/docker.sock"]
+        );
+
+        let py_args =
+            build_relay_command_args(RelayBackend::Python3, WSL_DOCKER_SOCKET_PATH, "print(1)");
+        assert_eq!(py_args, vec!["python3", "-u", "-c", "print(1)"]);
+    }
+
+    #[test]
+    fn start_dockerd_script_detaches_with_setsid_and_logs() {
+        let script = build_start_dockerd_script();
+        assert!(script.contains("setsid dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 &"));
+        assert!(script.contains("nohup dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 &"));
+        assert!(script.contains("sleep 0.2"));
+    }
+
+    #[tokio::test]
+    async fn bridge_connection_respects_pre_cancelled_token_and_semaphore_cap() {
+        assert_eq!(MAX_CONCURRENT_BRIDGE_CONNECTIONS, 64);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let client_fut = AsyncTcpStream::connect(addr);
+        let (accept_res, connect_res) = tokio::join!(listener.accept(), client_fut);
+        let (server_stream, _) = accept_res.expect("accept stream");
+        let _client_stream = connect_res.expect("connect stream");
+
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNECTIONS));
+        let permit = semaphore.acquire_owned().await.expect("acquire permit");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_bridge_connection(
+                server_stream,
+                "keel-wsl".to_string(),
+                vec!["socat".to_string()],
+                cancel,
+                permit,
+            ),
+        )
+        .await
+        .expect("cancelled bridge handler must exit immediately");
+    }
+}

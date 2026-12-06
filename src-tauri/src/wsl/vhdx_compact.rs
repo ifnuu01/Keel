@@ -1,0 +1,410 @@
+use crate::contracts::{KeelError, KeelResult, VhdxCompactResult};
+use crate::state::KEEL_WSL_DISTRO;
+use crate::wsl::provision;
+use crate::wsl::{resolve_vhdx_path, CommandRunner};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Escape a Windows path for single-quoted PowerShell literals (`'` -> `''`).
+pub fn escape_powershell_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Build the `diskpart.exe` script contents for compacting `ext4.vhdx`, safely quoting paths.
+pub fn build_diskpart_compact_script(vhdx_path: &Path) -> String {
+    let raw = vhdx_path.to_string_lossy();
+    let sanitized = raw.replace(['"', '\r', '\n'], "");
+    format!(
+        "select vdisk file=\"{sanitized}\"\r\nattach vdisk readonly\r\ncompact vdisk\r\ndetach vdisk\r\nexit\r\n"
+    )
+}
+
+/// Safely compact `keel-wsl`'s `ext4.vhdx`:
+/// 1. Verify `keel-wsl` exists and `ext4.vhdx` is present on disk.
+/// 2. Measure `before_bytes`.
+/// 3. Run `wsl.exe --shutdown` to release VHDX file locks safely.
+/// 4. Attempt `Optimize-VHD -Mode Full` via PowerShell; if unavailable, automatically fall back
+///    to a temporary `diskpart.exe` script (`compact vdisk`).
+/// 5. Measure `after_bytes` and compute `reclaimed_bytes`.
+/// 6. Restart `keel-wsl` and `dockerd`.
+pub fn compact_keel_vhdx(
+    runner: &dyn CommandRunner,
+    data_dir: &str,
+) -> KeelResult<VhdxCompactResult> {
+    let started = Instant::now();
+
+    let distro = provision::inspect_distro(runner, KEEL_WSL_DISTRO);
+    if !distro.exists {
+        return Err(KeelError::new(
+            "WSL_DISTRO_MISSING",
+            "keel-wsl is not provisioned yet; nothing to compact",
+        ));
+    }
+
+    let vhdx_path = resolve_vhdx_path(data_dir);
+    let before_bytes = fs::metadata(&vhdx_path)
+        .map_err(|err| {
+            KeelError::with_detail(
+                "VHDX_NOT_FOUND",
+                "Could not locate keel-wsl ext4.vhdx",
+                format!("{}: {}", vhdx_path.to_string_lossy(), err),
+            )
+        })?
+        .len();
+
+    // Step 1: Safe WSL shutdown so ext4.vhdx is completely unmounted and unlocked
+    let shutdown_out = runner.run("wsl.exe", &["--shutdown"])?;
+    if !shutdown_out.success {
+        return Err(KeelError::with_detail(
+            "WSL_SHUTDOWN_FAILED",
+            "Failed to shut down WSL2 before VHDX compaction",
+            pick_error_text(&shutdown_out.stdout, &shutdown_out.stderr),
+        ));
+    }
+
+    // Step 2: Primary compaction via Optimize-VHD, with automatic diskpart fallback
+    let compact_result = run_optimize_vhd_with_fallback(runner, &vhdx_path);
+
+    // Step 3: Always attempt to bring keel-wsl & dockerd back online
+    let restart_res = provision::start_keel_engine(runner);
+
+    // Propagate compaction error if compaction failed
+    compact_result?;
+
+    // Propagate restart error if engine failed to come back
+    restart_res?;
+
+    let after_bytes = fs::metadata(&vhdx_path)
+        .map_err(|err| {
+            KeelError::with_detail(
+                "VHDX_STAT_AFTER_FAILED",
+                "Compaction completed, but ext4.vhdx size could not be read",
+                err.to_string(),
+            )
+        })?
+        .len();
+
+    let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    Ok(VhdxCompactResult {
+        before_bytes,
+        after_bytes,
+        reclaimed_bytes,
+        duration_ms,
+    })
+}
+
+fn run_optimize_vhd_with_fallback(runner: &dyn CommandRunner, vhdx_path: &Path) -> KeelResult<()> {
+    let escaped_path = escape_powershell_single_quoted(&vhdx_path.to_string_lossy());
+    let ps_cmd = format!("Optimize-VHD -Path '{escaped_path}' -Mode Full -ErrorAction Stop");
+
+    let optimize_out = runner.run(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &ps_cmd,
+        ],
+    );
+
+    let optimize_err_detail = match optimize_out {
+        Ok(out) if out.success => return Ok(()),
+        Ok(out) => pick_error_text(&out.stdout, &out.stderr),
+        Err(err) => err.to_string(),
+    };
+
+    // Fallback to diskpart.exe script
+    let script_path = create_temp_diskpart_script(vhdx_path)?;
+    let script_path_str = script_path.to_string_lossy().to_string();
+
+    let diskpart_res = runner.run("diskpart.exe", &["/s", &script_path_str]);
+
+    // Always clean up temporary diskpart script
+    let _ = fs::remove_file(&script_path);
+
+    match diskpart_res {
+        Ok(out) if out.success => Ok(()),
+        Ok(out) => {
+            let diskpart_detail = pick_error_text(&out.stdout, &out.stderr);
+            let combined =
+                format!("Optimize-VHD: {optimize_err_detail} | diskpart: {diskpart_detail}");
+            if looks_like_elevation_error(&combined) {
+                Err(KeelError::with_detail(
+                    "VHDX_ELEVATION_REQUIRED",
+                    "Administrator privileges (UAC) are required to compact ext4.vhdx on this host",
+                    combined,
+                ))
+            } else {
+                Err(KeelError::with_detail(
+                    "VHDX_COMPACT_FAILED",
+                    "Failed to compact ext4.vhdx via Optimize-VHD and diskpart fallback",
+                    combined,
+                ))
+            }
+        }
+        Err(err) => {
+            let combined = format!("Optimize-VHD: {optimize_err_detail} | diskpart: {err}");
+            Err(KeelError::with_detail(
+                "VHDX_COMPACT_FAILED",
+                "Failed to execute diskpart fallback for VHDX compaction",
+                combined,
+            ))
+        }
+    }
+}
+
+fn create_temp_diskpart_script(vhdx_path: &Path) -> KeelResult<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join(format!("keel_compact_{pid}_{nanos}.txt"));
+    let script_body = build_diskpart_compact_script(vhdx_path);
+
+    fs::write(&script_path, script_body).map_err(|err| {
+        KeelError::with_detail(
+            "VHDX_SCRIPT_WRITE_FAILED",
+            "Failed to create temporary diskpart script",
+            err.to_string(),
+        )
+    })?;
+
+    Ok(script_path)
+}
+
+fn looks_like_elevation_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("requires elevation")
+        || lower.contains("administrator")
+        || lower.contains("unauthorizedaccess")
+}
+
+fn pick_error_text(stdout: &str, stderr: &str) -> String {
+    if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        String::from("Command exited with non-zero status")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wsl::CommandOutput;
+    use std::sync::{Arc, Mutex};
+
+    type RecordedCalls = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+    type CommandResponder = Box<dyn Fn(&str, &[&str]) -> KeelResult<CommandOutput> + Send + Sync>;
+
+    struct MockRunner {
+        calls: RecordedCalls,
+        responder: CommandResponder,
+    }
+
+    impl MockRunner {
+        fn new<F>(f: F) -> Self
+        where
+            F: Fn(&str, &[&str]) -> KeelResult<CommandOutput> + Send + Sync + 'static,
+        {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                responder: Box::new(f),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().map_or_else(|_| Vec::new(), |g| g.clone())
+        }
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run(&self, program: &str, args: &[&str]) -> KeelResult<CommandOutput> {
+            if let Ok(mut guard) = self.calls.lock() {
+                guard.push((
+                    program.to_string(),
+                    args.iter().map(ToString::to_string).collect(),
+                ));
+            }
+            (self.responder)(program, args)
+        }
+    }
+
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "test helper returning MockRunner closure Result directly"
+    )]
+    fn ok_out(stdout: &str) -> KeelResult<CommandOutput> {
+        Ok(CommandOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        })
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("keel_vhdx_test_{label}_{nanos}"))
+    }
+
+    #[test]
+    fn diskpart_script_quotes_spaces_and_unicode_paths() {
+        let p = PathBuf::from(r"C:\Users\Jöhn Doe\AppData\Local\Keel\wsl\ext4.vhdx");
+        let script = build_diskpart_compact_script(&p);
+        assert!(script.contains(
+            "select vdisk file=\"C:\\Users\\Jöhn Doe\\AppData\\Local\\Keel\\wsl\\ext4.vhdx\""
+        ));
+        assert!(script.contains("attach vdisk readonly"));
+        assert!(script.contains("compact vdisk"));
+        assert!(script.contains("detach vdisk"));
+    }
+
+    #[test]
+    fn diskpart_script_strips_quotes_and_newlines_from_path() {
+        let injected = PathBuf::from("C:\\Keel\\ext4.vhdx\"\r\ncreate partition primary\nexit");
+        let script = build_diskpart_compact_script(&injected);
+        let first_line = script.lines().next().expect("select vdisk line");
+        assert_eq!(
+            first_line,
+            "select vdisk file=\"C:\\Keel\\ext4.vhdxcreate partition primaryexit\""
+        );
+        assert!(!script.contains("create partition primary\n"));
+    }
+
+    #[test]
+    fn compact_uses_optimize_vhd_and_measures_reclaimed_bytes() {
+        let dir = unique_temp_dir("optimize_ok");
+        let vhdx = resolve_vhdx_path(&dir.to_string_lossy());
+        fs::create_dir_all(vhdx.parent().expect("vhdx parent")).expect("create wsl dir");
+        fs::write(&vhdx, vec![0u8; 4096]).expect("write 4KB vhdx");
+
+        let vhdx_clone = vhdx.clone();
+        let runner = MockRunner::new(move |prog, args| {
+            if prog == "wsl.exe" && args == ["--list", "--verbose"] {
+                return ok_out("  NAME       STATE    VERSION\n  keel-wsl   Running  2\n");
+            }
+            if prog == "powershell.exe" {
+                // Simulate shrinking the file from 4096 -> 1024 bytes
+                let _ = fs::write(&vhdx_clone, vec![0u8; 1024]);
+                return ok_out("");
+            }
+            ok_out("")
+        });
+
+        let result =
+            compact_keel_vhdx(&runner, &dir.to_string_lossy()).expect("compaction should succeed");
+
+        assert_eq!(result.before_bytes, 4096);
+        assert_eq!(result.after_bytes, 1024);
+        assert_eq!(result.reclaimed_bytes, 3072);
+
+        let calls = runner.recorded_calls();
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "wsl.exe" && a == &["--shutdown"]));
+        assert!(calls.iter().any(|(p, _)| p == "powershell.exe"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "wsl.exe"
+                && a.starts_with(&["-d".to_string(), "keel-wsl".to_string()])));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_falls_back_to_diskpart_when_optimize_vhd_unavailable() {
+        let dir = unique_temp_dir("diskpart fallback");
+        let vhdx = resolve_vhdx_path(&dir.to_string_lossy());
+        fs::create_dir_all(vhdx.parent().expect("vhdx parent")).expect("create wsl dir");
+        fs::write(&vhdx, vec![0u8; 2048]).expect("write 2KB vhdx");
+
+        let vhdx_clone = vhdx.clone();
+        let captured_script = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_script);
+
+        let runner = MockRunner::new(move |prog, args| {
+            if prog == "wsl.exe" && args == ["--list", "--verbose"] {
+                return ok_out("  NAME       STATE    VERSION\n  keel-wsl   Running  2\n");
+            }
+            if prog == "powershell.exe" {
+                return Ok(CommandOutput {
+                    status_code: Some(1),
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::from(
+                        "The term 'Optimize-VHD' is not recognized as the name of a cmdlet.",
+                    ),
+                });
+            }
+            if prog == "diskpart.exe" {
+                if let Some(script_path) = args.get(1) {
+                    if let Ok(content) = fs::read_to_string(script_path) {
+                        if let Ok(mut guard) = captured_clone.lock() {
+                            *guard = content;
+                        }
+                    }
+                }
+                let _ = fs::write(&vhdx_clone, vec![0u8; 512]);
+                return ok_out("DiskPart successfully compacted the virtual disk file.");
+            }
+            ok_out("")
+        });
+
+        let result = compact_keel_vhdx(&runner, &dir.to_string_lossy())
+            .expect("diskpart fallback should succeed");
+
+        assert_eq!(result.before_bytes, 2048);
+        assert_eq!(result.after_bytes, 512);
+        assert_eq!(result.reclaimed_bytes, 1536);
+
+        let script_text = captured_script
+            .lock()
+            .map_or_else(|_| String::new(), |g| g.clone());
+        assert!(script_text.contains("compact vdisk"));
+        assert!(script_text.contains("diskpart fallback"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_surfaces_elevation_error_when_both_denied() {
+        let dir = unique_temp_dir("uac_denied");
+        let vhdx = resolve_vhdx_path(&dir.to_string_lossy());
+        fs::create_dir_all(vhdx.parent().expect("vhdx parent")).expect("create wsl dir");
+        fs::write(&vhdx, vec![0u8; 1024]).expect("write 1KB vhdx");
+
+        let runner = MockRunner::new(|prog, args| {
+            if prog == "wsl.exe" && args == ["--list", "--verbose"] {
+                return ok_out("  NAME       STATE    VERSION\n  keel-wsl   Running  2\n");
+            }
+            if prog == "powershell.exe" || prog == "diskpart.exe" {
+                return Ok(CommandOutput {
+                    status_code: Some(5),
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::from("Access is denied. (0x80070005)"),
+                });
+            }
+            ok_out("")
+        });
+
+        let err = compact_keel_vhdx(&runner, &dir.to_string_lossy())
+            .expect_err("should return elevation error");
+        assert_eq!(err.code, "VHDX_ELEVATION_REQUIRED");
+        // Verify ext4.vhdx was left intact
+        assert_eq!(fs::metadata(&vhdx).map_or(0, |m| m.len()), 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

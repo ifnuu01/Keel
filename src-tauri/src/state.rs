@@ -1,0 +1,572 @@
+use crate::config;
+use crate::contracts::{
+    AppConfig, BuildRecord, EngineMode, KeelError, KeelResult, TelemetrySnapshot, TrayCloseBehavior,
+};
+use crate::databases::DatabaseManager;
+use crate::docker::wsl_bridge::{ensure_wsl_dockerd_ready, RelayBackend};
+use crate::docker::{
+    active_wsl_bridge_distro, discover_docker_wsl_distro_for_mode, docker_desktop_exe_exists,
+    ensure_named_pipe_bridge, ensure_wsl_docker_bridge_for_mode, spawn_event_watcher,
+    stop_named_pipe_bridge, stop_wsl_docker_bridge, BackoffPolicy, DockerClient,
+    DockerClientConfig, DockerEventBus, EngineStatus, EventWatcherHandle, LogsExecManager,
+    PushCancellationRegistry,
+};
+use crate::telemetry::TelemetryController;
+use crate::wsl::idle_sleep::IdleSleepMonitor;
+use crate::wsl::supervisor::WslKeepaliveSupervisor;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{Notify, RwLock};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+pub const KEEL_APP_NAME: &str = "Keel";
+pub const KEEL_WSL_DISTRO: &str = "keel-wsl";
+pub const DOCKER_DELTA_EVENT_NAME: &str = "docker:delta-event";
+
+/// RAII guard incrementing `AppState::active_builds` on creation and decrementing on drop.
+pub struct ActiveBuildGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveBuildGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Shared runtime state managed by Tauri across IPC commands.
+pub struct AppState {
+    pub config: RwLock<AppConfig>,
+    pub telemetry: RwLock<TelemetrySnapshot>,
+    pub databases: DatabaseManager,
+    pub docker_client: RwLock<Option<DockerClient>>,
+    pub docker_events: DockerEventBus,
+    pub logs_exec: LogsExecManager,
+    pub push_cancellations: PushCancellationRegistry,
+    pub telemetry_controller: TelemetryController,
+    pub wsl_supervisor: WslKeepaliveSupervisor,
+    pub idle_sleep_monitor: IdleSleepMonitor,
+    pub window_lifecycle_lock: Mutex<()>,
+    pub build_history: RwLock<Vec<BuildRecord>>,
+    pub build_logs: RwLock<HashMap<String, Vec<String>>>,
+    pub active_builds: Arc<AtomicUsize>,
+    pub data_dir: String,
+    minimize_to_tray: AtomicBool,
+    tray_close_behavior: Mutex<TrayCloseBehavior>,
+    quitting: AtomicBool,
+    startup_in_progress: AtomicBool,
+    startup_notify: Notify,
+    event_watcher: Mutex<Option<EventWatcherHandle>>,
+    event_bridge_token: Mutex<Option<CancellationToken>>,
+}
+
+impl AppState {
+    pub fn new(data_dir: String) -> Self {
+        let loaded_config = config::load_app_config_or_default(&data_dir);
+        let minimize_to_tray = loaded_config.minimize_to_tray;
+        let tray_close_behavior = loaded_config.tray_close_behavior;
+        let initial_telemetry = TelemetrySnapshot {
+            wsl_limit_mb: f64::from(loaded_config.wsl_memory_gb.max(1)) * 1024.0,
+            ..TelemetrySnapshot::default()
+        };
+        let databases = DatabaseManager::new(data_dir.clone());
+
+        Self {
+            config: RwLock::new(loaded_config),
+            telemetry: RwLock::new(initial_telemetry),
+            databases,
+            docker_client: RwLock::new(None),
+            docker_events: DockerEventBus::default(),
+            logs_exec: LogsExecManager::new(),
+            push_cancellations: PushCancellationRegistry::default(),
+            telemetry_controller: TelemetryController::new(),
+            wsl_supervisor: WslKeepaliveSupervisor::new(),
+            idle_sleep_monitor: IdleSleepMonitor::new(),
+            window_lifecycle_lock: Mutex::new(()),
+            build_history: RwLock::new(Vec::new()),
+            build_logs: RwLock::new(HashMap::new()),
+            active_builds: Arc::new(AtomicUsize::new(0)),
+            data_dir,
+            minimize_to_tray: AtomicBool::new(minimize_to_tray),
+            tray_close_behavior: Mutex::new(tray_close_behavior),
+            quitting: AtomicBool::new(false),
+            startup_in_progress: AtomicBool::new(false),
+            startup_notify: Notify::new(),
+            event_watcher: Mutex::new(None),
+            event_bridge_token: Mutex::new(None),
+        }
+    }
+
+    pub fn resolve_default_data_dir() -> String {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            if !local_app_data.trim().is_empty() {
+                return format!(r"{}\Keel", local_app_data.trim_end_matches('\\'));
+            }
+        }
+        String::from(r"%LOCALAPPDATA%\Keel")
+    }
+
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.minimize_to_tray.load(Ordering::Acquire)
+    }
+
+    pub fn set_minimize_to_tray(&self, enabled: bool) {
+        self.minimize_to_tray.store(enabled, Ordering::Release);
+    }
+
+    pub fn tray_close_behavior(&self) -> TrayCloseBehavior {
+        self.tray_close_behavior
+            .lock()
+            .map_or(TrayCloseBehavior::DestroyWebview, |guard| *guard)
+    }
+
+    pub fn set_tray_close_behavior(&self, behavior: TrayCloseBehavior) {
+        if let Ok(mut guard) = self.tray_close_behavior.lock() {
+            *guard = behavior;
+        }
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
+    }
+
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::Release);
+    }
+
+    /// Marks an image build as in flight and returns an RAII guard that decrements on drop.
+    pub fn begin_build(&self) -> ActiveBuildGuard {
+        self.active_builds.fetch_add(1, Ordering::AcqRel);
+        ActiveBuildGuard {
+            counter: Arc::clone(&self.active_builds),
+        }
+    }
+
+    /// Returns the number of currently active in-flight image builds.
+    pub fn active_builds_count(&self) -> usize {
+        self.active_builds.load(Ordering::Acquire)
+    }
+
+    pub fn begin_startup_connect(&self) {
+        self.startup_in_progress.store(true, Ordering::Release);
+    }
+
+    pub fn finish_startup_connect(&self) {
+        self.startup_in_progress.store(false, Ordering::Release);
+        self.startup_notify.notify_waiters();
+    }
+
+    async fn wait_for_startup_if_in_progress(&self) {
+        if !self.startup_in_progress.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.startup_notify.notified();
+        if !self.startup_in_progress.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+    }
+
+    /// Returns the active [`DockerClient`], waiting briefly if initial startup discovery is in progress.
+    pub async fn get_docker_client(&self) -> KeelResult<DockerClient> {
+        if let Some(existing) = self.docker_client.read().await.clone() {
+            return Ok(existing);
+        }
+
+        self.wait_for_startup_if_in_progress().await;
+
+        if let Some(existing) = self.docker_client.read().await.clone() {
+            return Ok(existing);
+        }
+
+        self.reconnect_docker_client().await
+    }
+
+    /// Reconnects and verifies Docker Engine reachability via `_ping` across local candidate endpoints
+    /// permitted by the active [`EngineMode`].
+    pub async fn reconnect_docker_client(&self) -> KeelResult<DockerClient> {
+        let (allow_alias, engine_mode) = {
+            let cfg = self.config.read().await;
+            (cfg.cli_shim_enabled, cfg.engine_mode)
+        };
+        if engine_mode == EngineMode::KeelIsolated {
+            if let Some(active_distro) = active_wsl_bridge_distro() {
+                if !active_distro.eq_ignore_ascii_case(KEEL_WSL_DISTRO) {
+                    stop_named_pipe_bridge();
+                    stop_wsl_docker_bridge();
+                    self.wsl_supervisor.stop();
+                }
+            }
+        }
+        let cfg = DockerClientConfig::from_env()
+            .with_engine_mode(engine_mode)
+            .with_docker_engine_alias(allow_alias)
+            .with_backoff(BackoffPolicy::new(2, 100, 500));
+
+        match DockerClient::connect_and_ping(cfg).await {
+            Ok(client) => {
+                let mut guard = self.docker_client.write().await;
+                *guard = Some(client.clone());
+                Ok(client)
+            }
+            Err(err) => {
+                let mut guard = self.docker_client.write().await;
+                *guard = None;
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns a snapshot of the current cached [`EngineStatus`] without starting any daemon.
+    pub async fn current_engine_status(&self) -> EngineStatus {
+        let client_opt = self.docker_client.read().await.clone();
+        match client_opt {
+            Some(client) => {
+                let online = client.ping_once().await.is_ok();
+                client.to_engine_status(online, active_wsl_bridge_distro(), None)
+            }
+            None => EngineStatus {
+                connected: false,
+                active_pipe: String::new(),
+                endpoint: String::new(),
+                wsl_distro: self.wsl_supervisor.active_distro(),
+                message: Some("Docker Engine is offline".to_string()),
+            },
+        }
+    }
+
+    /// Probes already-live local endpoints permitted by [`EngineMode`] first; if offline, discovers a
+    /// Docker-capable WSL2 distro, starts the keepalive supervisor + `dockerd` + loopback bridge, and verifies `_ping`.
+    pub async fn start_and_connect(&self) -> KeelResult<EngineStatus> {
+        if let Ok(client) = self.reconnect_docker_client().await {
+            return Ok(client.to_engine_status(true, active_wsl_bridge_distro(), None));
+        }
+
+        let engine_mode = self.config.read().await.engine_mode;
+        let distro =
+            tokio::task::spawn_blocking(move || discover_docker_wsl_distro_for_mode(engine_mode))
+                .await
+                .map_err(|err| {
+                    KeelError::with_detail(
+                        "WSL2_DISCOVERY_FAILED",
+                        "WSL2 discovery task failed",
+                        err.to_string(),
+                    )
+                })?;
+
+        let Some(distro_name) = distro else {
+            return match engine_mode {
+                EngineMode::KeelIsolated => Err(KeelError::new(
+                    "KEEL_WSL_NOT_PROVISIONED",
+                    "Isolated Alpine keel-wsl engine is not provisioned yet. Open Settings and run the Setup Wizard to provision keel-wsl.",
+                )),
+                EngineMode::Auto => {
+                    if docker_desktop_exe_exists() {
+                        Err(KeelError::new(
+                            "DOCKER_ENGINE_OFFLINE",
+                            "Docker Desktop is installed but not running, and no WSL2 distro with dockerd was found. Launch Docker Desktop or install Docker Engine inside a WSL2 distro.",
+                        ))
+                    } else {
+                        Err(KeelError::new(
+                            "DOCKER_ENGINE_OFFLINE",
+                            "No Docker Engine found. Install Docker Engine inside a WSL2 distro (e.g. keel-wsl) or start Docker Desktop.",
+                        ))
+                    }
+                }
+            };
+        };
+
+        self.start_and_connect_with_distro(&distro_name).await
+    }
+
+    /// Starts the keepalive supervisor + `dockerd` inside a known WSL2 distro and connects via the
+    /// ACL-protected Named Pipe (`\\.\pipe\keel_docker_engine`) on Windows without leaving an
+    /// unauthenticated loopback HTTP bridge running (falling back to the HTTP bridge only if Named Pipe fails).
+    pub async fn start_and_connect_with_distro(&self, distro: &str) -> KeelResult<EngineStatus> {
+        let engine_mode = self.config.read().await.engine_mode;
+        let spawned_keepalive = self.wsl_supervisor.start(distro)?;
+
+        let relay_backend = match ensure_wsl_dockerd_ready(distro, engine_mode).await {
+            Ok(backend) => backend,
+            Err(err) => {
+                if spawned_keepalive {
+                    self.wsl_supervisor.stop();
+                }
+                return Err(err);
+            }
+        };
+
+        // Ensure no stale unauthenticated loopback HTTP bridge remains open before Named Pipe connect.
+        stop_wsl_docker_bridge();
+
+        let client = if cfg!(windows) && relay_backend == RelayBackend::Socat {
+            match ensure_named_pipe_bridge(distro, engine_mode).await {
+                Ok(pipe_endpoint) => {
+                    match DockerClient::connect_endpoint_and_ping(
+                        pipe_endpoint,
+                        BackoffPolicy::new(3, 150, 500),
+                    )
+                    .await
+                    {
+                        Ok(c) => c,
+                        Err(pipe_err) => {
+                            warn!(
+                                distro = %distro,
+                                error = %pipe_err,
+                                "Named Pipe _ping failed; falling back to loopback HTTP bridge"
+                            );
+                            stop_named_pipe_bridge();
+                            self.connect_via_loopback_bridge(distro, engine_mode, spawned_keepalive)
+                                .await?
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        distro = %distro,
+                        code = %err.code,
+                        error = %err.message,
+                        "Native Named Pipe bridge unavailable; falling back to loopback HTTP bridge"
+                    );
+                    self.connect_via_loopback_bridge(distro, engine_mode, spawned_keepalive)
+                        .await?
+                }
+            }
+        } else {
+            self.connect_via_loopback_bridge(distro, engine_mode, spawned_keepalive)
+                .await?
+        };
+
+        {
+            let mut guard = self.docker_client.write().await;
+            *guard = Some(client.clone());
+        }
+
+        Ok(client.to_engine_status(
+            true,
+            Some(distro.to_string()),
+            Some(format!("Connected via WSL2 distro '{distro}'")),
+        ))
+    }
+
+    async fn connect_via_loopback_bridge(
+        &self,
+        distro: &str,
+        engine_mode: EngineMode,
+        spawned_keepalive: bool,
+    ) -> KeelResult<DockerClient> {
+        let bridge_url = match ensure_wsl_docker_bridge_for_mode(distro, engine_mode).await {
+            Ok(url) => url,
+            Err(err) => {
+                if spawned_keepalive {
+                    self.wsl_supervisor.stop();
+                }
+                return Err(err);
+            }
+        };
+
+        DockerClient::connect_endpoint_and_ping(bridge_url, BackoffPolicy::new(5, 200, 1_000))
+            .await
+            .map_err(|err| {
+                stop_wsl_docker_bridge();
+                if spawned_keepalive {
+                    self.wsl_supervisor.stop();
+                }
+                KeelError::with_detail(
+                    "DOCKER_ENGINE_OFFLINE",
+                    format!("WSL2 bridge started in '{distro}', but Docker Engine _ping failed"),
+                    err.detail.unwrap_or(err.message),
+                )
+            })
+    }
+
+    /// Stops the active WSL2 bridge, cancels the keepalive supervisor, terminates the active WSL2 distro,
+    /// and clears the cached Docker client.
+    pub async fn stop_engine(&self) -> EngineStatus {
+        self.stop_docker_event_bridge();
+        stop_named_pipe_bridge();
+        stop_wsl_docker_bridge();
+        {
+            let mut guard = self.docker_client.write().await;
+            *guard = None;
+        }
+        let fallback_distro = if self.config.read().await.engine_mode == EngineMode::KeelIsolated {
+            Some(KEEL_WSL_DISTRO)
+        } else {
+            None
+        };
+        self.wsl_supervisor
+            .stop_and_terminate(fallback_distro)
+            .await;
+
+        EngineStatus {
+            connected: false,
+            active_pipe: String::new(),
+            endpoint: String::new(),
+            wsl_distro: None,
+            message: Some("Docker Engine stopped".to_string()),
+        }
+    }
+
+    /// Starts the Docker `/events` watcher and forwards normalized `DockerDeltaEvent`s to `"main"`.
+    pub fn start_docker_event_bridge(&self, app: AppHandle) {
+        self.stop_docker_event_bridge();
+
+        let client = match self.docker_client.try_read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => None,
+        };
+
+        let Some(client) = client else {
+            debug!("Docker client unavailable; skipping Docker event watcher startup");
+            return;
+        };
+
+        let watcher = spawn_event_watcher(
+            client,
+            self.docker_events.clone(),
+            BackoffPolicy::new(5, 500, 5_000),
+        );
+        if let Ok(mut guard) = self.event_watcher.lock() {
+            if let Some(prev) = guard.replace(watcher) {
+                prev.signal_stop();
+            }
+        }
+
+        let token = CancellationToken::new();
+        let child_token = token.clone();
+        let mut rx = self.docker_events.subscribe();
+
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = child_token.cancelled() => {
+                        debug!("Docker event bridge stopped via CancellationToken");
+                        break;
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(delta) => {
+                                if let Some(window) = app.get_webview_window("main") {
+                                    if let Err(err) = window.emit(DOCKER_DELTA_EVENT_NAME, &delta) {
+                                        warn!(error = %err, "Failed to emit DockerDeltaEvent to main window");
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                debug!(skipped, "DockerDeltaEvent receiver lagged");
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Ok(mut guard) = self.event_bridge_token.lock() {
+            if let Some(prev) = guard.replace(token) {
+                prev.cancel();
+            }
+        }
+    }
+
+    fn stop_docker_event_bridge(&self) {
+        if let Ok(mut guard) = self.event_bridge_token.lock() {
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+        }
+        if let Ok(mut guard) = self.event_watcher.lock() {
+            if let Some(prev) = guard.take() {
+                prev.signal_stop();
+            }
+        }
+    }
+
+    /// Suspends all window-bound background polling and UI event channels (used on Destroy-on-Close).
+    pub fn stop_background_ui_tasks(&self) {
+        self.telemetry_controller.stop();
+        self.stop_docker_event_bridge();
+        self.logs_exec.stop_all();
+        self.push_cancellations.cancel_all();
+    }
+
+    /// Cleanly cancels all background tasks, tunnels, bridges, and WSL keepalive on application exit.
+    pub fn shutdown_all_background_services(&self) {
+        self.stop_background_ui_tasks();
+        self.idle_sleep_monitor.stop();
+        self.databases.import_cancels.cancel_all();
+        self.databases.sql_sessions.cancel_all();
+        self.databases.stop_all_tunnels();
+        self.wsl_supervisor.stop();
+        stop_named_pipe_bridge();
+        stop_wsl_docker_bridge();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn app_state_initializes_defaults_cleanly() {
+        let unique = format!("keel_state_test_{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.to_string_lossy().to_string());
+        let config = state.config.read().await;
+        assert!(config.minimize_to_tray);
+        assert!(!config.launch_at_login);
+        assert!(state.should_minimize_to_tray());
+        assert!(!state.is_quitting());
+    }
+
+    #[tokio::test]
+    async fn startup_gate_waits_until_finished_then_resolves() {
+        let dir = std::env::temp_dir().join(format!("keel_startup_gate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = std::sync::Arc::new(AppState::new(dir.to_string_lossy().to_string()));
+        state.begin_startup_connect();
+
+        let waiter_state = state.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_state.wait_for_startup_if_in_progress().await;
+            true
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+
+        state.finish_startup_connect();
+        let completed = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should complete immediately after finish_startup_connect")
+            .expect("join ok");
+        assert!(completed);
+    }
+
+    #[test]
+    fn active_build_guard_tracks_and_decrements_on_drop() {
+        let dir = std::env::temp_dir().join(format!("keel_build_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.to_string_lossy().to_string());
+        assert_eq!(state.active_builds_count(), 0);
+
+        {
+            let _g1 = state.begin_build();
+            assert_eq!(state.active_builds_count(), 1);
+            let _g2 = state.begin_build();
+            assert_eq!(state.active_builds_count(), 2);
+        }
+
+        assert_eq!(state.active_builds_count(), 0);
+    }
+}

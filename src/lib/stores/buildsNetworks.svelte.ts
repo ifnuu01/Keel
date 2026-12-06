@@ -1,0 +1,1107 @@
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import {
+	keelClient,
+	normalizeKeelError,
+	type BuildCachePruneResult,
+	type BuildImageSpec,
+	type BuildProgressEvent,
+	type BulkNetworkRemoveResult,
+	type CreateNetworkSpec,
+	type NetworkPruneResult,
+	type RegistryLoginInput
+} from '$lib/ipc/client';
+import type {
+	BuildKitCacheEntry,
+	BuildRecord,
+	NetworkSummary,
+	RegistryProfile
+} from '$lib/ipc/contracts';
+import { engineStore } from './engine.svelte';
+import { navStore } from './navigation.svelte';
+
+function isTauriRuntime(): boolean {
+	return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+const BUILT_IN_NETWORKS = new Set(['bridge', 'host', 'none']);
+
+export function validateCidrClient(cidr: string): string | null {
+	const trimmed = cidr.trim();
+	if (!trimmed) return null;
+	const parts = trimmed.split('/');
+	if (parts.length !== 2 || !parts[0] || !parts[1]) {
+		return 'Expected CIDR format like 172.28.0.0/16 or fd00:1234::/64.';
+	}
+	const [ipPart, prefixPart] = parts;
+	if (!/^\d+$/.test(prefixPart)) {
+		return 'CIDR prefix must be a whole number.';
+	}
+	const prefix = Number(prefixPart);
+	const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ipPart);
+	if (ipv4Match) {
+		for (let i = 1; i <= 4; i += 1) {
+			const octet = Number(ipv4Match[i]);
+			if (octet < 0 || octet > 255) {
+				return `IPv4 octet '${ipv4Match[i]}' must be between 0 and 255.`;
+			}
+		}
+		if (prefix < 0 || prefix > 32) {
+			return 'IPv4 CIDR prefix must be between /0 and /32.';
+		}
+		return null;
+	}
+	if (ipPart.includes(':') && /^[0-9a-fA-F:]+$/.test(ipPart)) {
+		if (prefix < 0 || prefix > 128) {
+			return 'IPv6 CIDR prefix must be between /0 and /128.';
+		}
+		return null;
+	}
+	return 'Invalid IP address in CIDR subnet.';
+}
+
+export function validateIpClient(ip: string): string | null {
+	const trimmed = ip.trim();
+	if (!trimmed) return null;
+	const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(trimmed);
+	if (ipv4Match) {
+		for (let i = 1; i <= 4; i += 1) {
+			const octet = Number(ipv4Match[i]);
+			if (octet < 0 || octet > 255) {
+				return `IPv4 octet '${ipv4Match[i]}' must be between 0 and 255.`;
+			}
+		}
+		return null;
+	}
+	if (trimmed.includes(':') && /^[0-9a-fA-F:]+$/.test(trimmed)) {
+		return null;
+	}
+	return 'Invalid IP address.';
+}
+
+export function formatBytes(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+	const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+	let value = bytes;
+	let unitIdx = 0;
+	while (value >= 1024 && unitIdx < units.length - 1) {
+		value /= 1024;
+		unitIdx += 1;
+	}
+	return `${value >= 100 || unitIdx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIdx]}`;
+}
+
+export function formatDurationMs(ms: number): string {
+	if (!Number.isFinite(ms) || ms <= 0) return '0.0s';
+	if (ms < 1000) return `${Math.round(ms)}ms`;
+	if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`;
+	const mins = Math.floor(ms / 60_000);
+	const secs = ((ms % 60_000) / 1000).toFixed(1);
+	return `${mins}m ${secs}s`;
+}
+
+const DEMO_BUILDS: BuildRecord[] = [
+	{
+		id: 'bld-1042',
+		tag: 'keel-api:dev',
+		contextPath: 'C:\\dev\\keel-api',
+		dockerfile: 'Dockerfile',
+		status: 'succeeded',
+		startedAt: Math.floor(Date.now() / 1000) - 420,
+		durationMs: 4180,
+		errorMessage: null,
+		steps: [
+			{
+				index: 1,
+				command: '[internal] load build definition from Dockerfile',
+				cached: false,
+				durationMs: 45,
+				status: 'succeeded'
+			},
+			{
+				index: 2,
+				command: '[builder 1/4] FROM docker.io/library/node:20-alpine',
+				cached: true,
+				durationMs: 0,
+				status: 'succeeded'
+			},
+			{
+				index: 3,
+				command: '[builder 2/4] COPY package.json package-lock.json ./',
+				cached: true,
+				durationMs: 0,
+				status: 'succeeded'
+			},
+			{
+				index: 4,
+				command: '[builder 3/4] RUN --mount=type=cache,target=/root/.npm npm ci',
+				cached: false,
+				durationMs: 2840,
+				status: 'succeeded'
+			},
+			{
+				index: 5,
+				command: '[builder 4/4] RUN npm run build',
+				cached: false,
+				durationMs: 1295,
+				status: 'succeeded'
+			}
+		]
+	},
+	{
+		id: 'bld-1041',
+		tag: 'keel-worker:staging',
+		contextPath: 'C:\\dev\\keel-worker',
+		dockerfile: 'Dockerfile.prod',
+		status: 'failed',
+		startedAt: Math.floor(Date.now() / 1000) - 1960,
+		durationMs: 890,
+		errorMessage: "Dockerfile not found at 'C:\\dev\\keel-worker\\Dockerfile.prod'.",
+		steps: [
+			{
+				index: 1,
+				command: '[internal] load build definition from Dockerfile.prod',
+				cached: false,
+				durationMs: 890,
+				status: 'failed'
+			}
+		]
+	}
+];
+
+const DEMO_BUILD_LOGS: Record<string, string[]> = {
+	'bld-1042': [
+		'#0 transferring context: 42 file(s) (184320 bytes)',
+		'#1 [internal] load build definition from Dockerfile',
+		'#1 DONE 0.05s',
+		'#2 [builder 1/4] FROM docker.io/library/node:20-alpine',
+		'#2 CACHED',
+		'#3 [builder 2/4] COPY package.json package-lock.json ./',
+		'#3 CACHED',
+		'#4 [builder 3/4] RUN --mount=type=cache,target=/root/.npm npm ci',
+		'#4 added 312 packages in 2.6s',
+		'#4 DONE 2.84s',
+		'#5 [builder 4/4] RUN npm run build',
+		'#5 dist/server.js 48.2 kB | built in 1.29s',
+		'#5 DONE 1.30s',
+		'Build succeeded in 4.18s'
+	],
+	'bld-1041': [
+		"ERROR: Dockerfile not found at 'C:\\dev\\keel-worker\\Dockerfile.prod'.",
+		'Build failed.'
+	]
+};
+
+const DEMO_CACHE: BuildKitCacheEntry[] = [
+	{
+		id: 'bk-cache-01',
+		cacheType: 'exec.cachemount',
+		description: 'mount /root/.npm (npm package cache)',
+		sizeBytes: 312 * 1024 * 1024,
+		inUse: false,
+		lastUsedAt: '2026-12-02T11:45:00Z'
+	},
+	{
+		id: 'bk-cache-02',
+		cacheType: 'regular',
+		description: 'RUN npm run build (intermediate layer)',
+		sizeBytes: 148 * 1024 * 1024,
+		inUse: true,
+		lastUsedAt: '2026-12-02T12:12:00Z'
+	},
+	{
+		id: 'bk-cache-03',
+		cacheType: 'source.local',
+		description: 'local context C:\\dev\\keel-api',
+		sizeBytes: 64 * 1024 * 1024,
+		inUse: false,
+		lastUsedAt: '2026-12-02T10:20:00Z'
+	}
+];
+
+const DEMO_NETWORKS: NetworkSummary[] = [
+	{
+		id: 'net-bridge-0001',
+		name: 'bridge',
+		driver: 'bridge',
+		scope: 'local',
+		subnet: '172.17.0.0/16',
+		gateway: '172.17.0.1',
+		isBuiltIn: true,
+		endpoints: [
+			{
+				containerId: 'c-redis-01',
+				containerName: 'redis-cache',
+				ipv4Address: '172.17.0.2'
+			}
+		]
+	},
+	{
+		id: 'net-host-0002',
+		name: 'host',
+		driver: 'host',
+		scope: 'local',
+		subnet: null,
+		gateway: null,
+		isBuiltIn: true,
+		endpoints: []
+	},
+	{
+		id: 'net-none-0003',
+		name: 'none',
+		driver: 'null',
+		scope: 'local',
+		subnet: null,
+		gateway: null,
+		isBuiltIn: true,
+		endpoints: []
+	},
+	{
+		id: 'net-compose-0004',
+		name: 'keel-stack_default',
+		driver: 'bridge',
+		scope: 'local',
+		subnet: '172.24.0.0/16',
+		gateway: '172.24.0.1',
+		isBuiltIn: false,
+		endpoints: [
+			{
+				containerId: 'c-api-01',
+				containerName: 'keel-api',
+				ipv4Address: '172.24.0.2'
+			},
+			{
+				containerId: 'c-pg-01',
+				containerName: 'postgres-main',
+				ipv4Address: '172.24.0.3'
+			}
+		]
+	},
+	{
+		id: 'net-unused-0005',
+		name: 'staging-sandbox',
+		driver: 'bridge',
+		scope: 'local',
+		subnet: '172.29.0.0/16',
+		gateway: '172.29.0.1',
+		isBuiltIn: false,
+		endpoints: []
+	}
+];
+
+const DEMO_REGISTRIES: RegistryProfile[] = [
+	{
+		id: 'reg-hub',
+		serverAddress: 'docker.io',
+		username: 'rivol',
+		label: 'Docker Hub',
+		hasStoredSecret: true
+	},
+	{
+		id: 'reg-ghcr',
+		serverAddress: 'ghcr.io',
+		username: '',
+		label: 'GitHub Container Registry',
+		hasStoredSecret: false
+	}
+];
+
+class BuildsNetworksStore {
+	builds = $state<BuildRecord[]>([]);
+	buildLogs = $state<Record<string, string[]>>({});
+	selectedBuildId = $state<string | null>(null);
+	cacheEntries = $state<BuildKitCacheEntry[]>([]);
+	networks = $state<NetworkSummary[]>([]);
+	registries = $state<RegistryProfile[]>([]);
+
+	loadingBuilds = $state<boolean>(false);
+	hasLoadedBuilds = $state<boolean>(false);
+	building = $state<boolean>(false);
+	pruningCache = $state<boolean>(false);
+	loadingNetworks = $state<boolean>(false);
+	hasLoadedNetworks = $state<boolean>(false);
+	creatingNetwork = $state<boolean>(false);
+	pruningNetworks = $state<boolean>(false);
+	loadingRegistries = $state<boolean>(false);
+	hasLoadedRegistries = $state<boolean>(false);
+	savingRegistry = $state<boolean>(false);
+
+	lastBuildsError = $state<string | null>(null);
+	lastNetworksError = $state<string | null>(null);
+
+	private initializedDemo = false;
+	private pendingLogBatches = new Map<string, string[]>();
+	private logFlushHandle: ReturnType<typeof requestAnimationFrame> | ReturnType<typeof setTimeout> | null =
+		null;
+	private logFlushUsesRaf = false;
+
+	selectedBuild = $derived<BuildRecord | null>(
+		this.builds.find((b) => b.id === this.selectedBuildId) ?? this.builds[0] ?? null
+	);
+
+	selectedBuildLogs = $derived<string[]>(
+		this.selectedBuild ? (this.buildLogs[this.selectedBuild.id] ?? []) : []
+	);
+
+	totalCacheBytes = $derived<number>(
+		this.cacheEntries.reduce((acc, entry) => acc + entry.sizeBytes, 0)
+	);
+
+	reclaimableCacheBytes = $derived<number>(
+		this.cacheEntries
+			.filter((entry) => !entry.inUse)
+			.reduce((acc, entry) => acc + entry.sizeBytes, 0)
+	);
+
+	private ensureDemoSeeded(): void {
+		if (this.initializedDemo || isTauriRuntime()) return;
+		this.initializedDemo = true;
+		this.builds = structuredClone(DEMO_BUILDS);
+		this.buildLogs = structuredClone(DEMO_BUILD_LOGS);
+		this.selectedBuildId = this.builds[0]?.id ?? null;
+		this.cacheEntries = structuredClone(DEMO_CACHE);
+		this.networks = structuredClone(DEMO_NETWORKS);
+		this.registries = structuredClone(DEMO_REGISTRIES);
+		this.hasLoadedBuilds = true;
+		this.hasLoadedNetworks = true;
+		this.hasLoadedRegistries = true;
+		this.syncNetworkResources();
+	}
+
+	private syncNetworkResources(): void {
+		navStore.registerResources(
+			'networks',
+			this.networks.map((net) => ({
+				id: `net-${net.id}`,
+				group: 'network',
+				title: net.name,
+				subtitle: `${net.driver} • ${net.subnet ?? 'auto subnet'} • ${net.endpoints.length} attached`,
+				route: 'networks',
+				badge: net.isBuiltIn ? 'built-in' : net.driver,
+				keywords: [net.name, net.driver, net.subnet ?? '', ...net.endpoints.map((e) => e.containerName)]
+			}))
+		);
+	}
+
+	private mergeBuildLogSnapshot(snapshot: string[], streamed: string[]): string[] {
+		if (streamed.length === 0) return snapshot;
+		if (snapshot.length === 0) return streamed;
+
+		// Check if streamed lines are already wholly contained in the snapshot
+		if (streamed.length <= snapshot.length) {
+			for (let start = snapshot.length - streamed.length; start >= 0; start -= 1) {
+				let allMatch = true;
+				for (let j = 0; j < streamed.length; j += 1) {
+					if (snapshot[start + j] !== streamed[j]) {
+						allMatch = false;
+						break;
+					}
+				}
+				if (allMatch) {
+					return snapshot;
+				}
+			}
+		}
+
+		// Find largest suffix-of-snapshot == prefix-of-streamed overlap
+		const maxOverlap = Math.min(snapshot.length, streamed.length);
+		for (let overlap = maxOverlap; overlap >= 1; overlap -= 1) {
+			let matches = true;
+			const offset = snapshot.length - overlap;
+			for (let j = 0; j < overlap; j += 1) {
+				if (snapshot[offset + j] !== streamed[j]) {
+					matches = false;
+					break;
+				}
+			}
+			if (matches) {
+				return snapshot.concat(streamed.slice(overlap));
+			}
+		}
+
+		return snapshot.concat(streamed);
+	}
+
+	private applyBuildLogSnapshot(buildId: string, snapshot: string[]): void {
+		const queued = this.pendingLogBatches.get(buildId) ?? [];
+		this.pendingLogBatches.delete(buildId);
+		const existing = this.buildLogs[buildId] ?? [];
+		const streamed = queued.length > 0 ? existing.concat(queued) : existing;
+		this.buildLogs = {
+			...this.buildLogs,
+			[buildId]: this.mergeBuildLogSnapshot(snapshot, streamed)
+		};
+	}
+
+	private flushPendingBuildLogs = (): void => {
+		this.logFlushHandle = null;
+		this.logFlushUsesRaf = false;
+		if (this.pendingLogBatches.size === 0) return;
+
+		const nextBuildLogs = { ...this.buildLogs };
+		for (const [buildId, queued] of this.pendingLogBatches) {
+			if (queued.length === 0) continue;
+			const existing = nextBuildLogs[buildId] ?? [];
+			nextBuildLogs[buildId] = existing.concat(queued);
+		}
+		this.pendingLogBatches.clear();
+		this.buildLogs = nextBuildLogs;
+	};
+
+	private scheduleLogFlush(): void {
+		if (this.logFlushHandle !== null) return;
+		if (typeof requestAnimationFrame !== 'undefined') {
+			this.logFlushUsesRaf = true;
+			this.logFlushHandle = requestAnimationFrame(this.flushPendingBuildLogs);
+		} else {
+			this.logFlushUsesRaf = false;
+			this.logFlushHandle = setTimeout(this.flushPendingBuildLogs, 16);
+		}
+	}
+
+	private cancelScheduledLogFlush(): void {
+		if (this.logFlushHandle !== null) {
+			if (this.logFlushUsesRaf && typeof cancelAnimationFrame !== 'undefined') {
+				cancelAnimationFrame(this.logFlushHandle as number);
+			} else {
+				clearTimeout(this.logFlushHandle as ReturnType<typeof setTimeout>);
+			}
+			this.logFlushHandle = null;
+			this.logFlushUsesRaf = false;
+		}
+		this.pendingLogBatches.clear();
+	}
+
+	async loadBuildsAndCache(): Promise<void> {
+		this.ensureDemoSeeded();
+		if (!isTauriRuntime()) return;
+
+		this.loadingBuilds = true;
+		this.lastBuildsError = null;
+		try {
+			const [builds, cache] = await Promise.all([
+				keelClient.listBuilds(),
+				keelClient.listBuildkitCache()
+			]);
+			this.builds = builds;
+			this.cacheEntries = cache;
+			if (!builds.some((b) => b.id === this.selectedBuildId)) {
+				this.selectedBuildId = builds[0]?.id ?? null;
+			}
+			if (this.selectedBuildId) {
+				const targetId = this.selectedBuildId;
+				const logs = await keelClient.getBuildLogs(targetId);
+				this.applyBuildLogSnapshot(targetId, logs);
+			}
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			this.lastBuildsError = normalized.message;
+		} finally {
+			this.hasLoadedBuilds = true;
+			this.loadingBuilds = false;
+		}
+	}
+
+	async selectBuild(buildId: string): Promise<void> {
+		this.selectedBuildId = buildId;
+		if (!isTauriRuntime()) return;
+		if (this.buildLogs[buildId] && !this.pendingLogBatches.has(buildId)) return;
+		try {
+			const logs = await keelClient.getBuildLogs(buildId);
+			this.applyBuildLogSnapshot(buildId, logs);
+		} catch {
+			// Non-fatal: logs may be empty
+		}
+	}
+
+	subscribeBuildProgress(): () => void {
+		if (!isTauriRuntime()) return () => {};
+		let unlisten: UnlistenFn | null = null;
+		let disposed = false;
+
+		void listen<BuildProgressEvent>('keel://build-progress', (event) => {
+			if (disposed) return;
+			const payload = event.payload;
+			const queue = this.pendingLogBatches.get(payload.buildId);
+			if (queue) {
+				queue.push(payload.line);
+			} else {
+				this.pendingLogBatches.set(payload.buildId, [payload.line]);
+			}
+			this.scheduleLogFlush();
+
+			if (payload.step) {
+				const idx = this.builds.findIndex((b) => b.id === payload.buildId);
+				if (idx >= 0) {
+					const target = this.builds[idx]!;
+					const nextSteps = [...target.steps];
+					const stepPos = nextSteps.findIndex((s) => s.index === payload.step!.index);
+					if (stepPos >= 0) {
+						nextSteps[stepPos] = payload.step;
+					} else {
+						nextSteps.push(payload.step);
+					}
+					const updated: BuildRecord = {
+						...target,
+						status: payload.status,
+						steps: nextSteps
+					};
+					const nextBuilds = [...this.builds];
+					nextBuilds[idx] = updated;
+					this.builds = nextBuilds;
+				}
+			}
+		})
+			.then((fn) => {
+				if (disposed) {
+					fn();
+				} else {
+					unlisten = fn;
+				}
+			})
+			.catch(() => {});
+
+		return () => {
+			disposed = true;
+			this.cancelScheduledLogFlush();
+			unlisten?.();
+		};
+	}
+
+	async startBuild(spec: BuildImageSpec): Promise<BuildRecord | null> {
+		this.ensureDemoSeeded();
+		this.building = true;
+		try {
+			if (!isTauriRuntime()) {
+				const id = `bld-${Date.now().toString(36)}`;
+				const dockerfile = spec.dockerfile?.trim() || 'Dockerfile';
+				const record: BuildRecord = {
+					id,
+					tag: spec.tag.trim(),
+					contextPath: spec.contextPath.trim(),
+					dockerfile,
+					status: 'succeeded',
+					startedAt: Math.floor(Date.now() / 1000),
+					durationMs: spec.noCache ? 3420 : 1180,
+					errorMessage: null,
+					steps: [
+						{
+							index: 1,
+							command: `[internal] load build definition from ${dockerfile}`,
+							cached: false,
+							durationMs: 40,
+							status: 'succeeded'
+						},
+						{
+							index: 2,
+							command: '[builder 1/3] COPY package.json ./',
+							cached: !spec.noCache,
+							durationMs: spec.noCache ? 190 : 0,
+							status: 'succeeded'
+						},
+						{
+							index: 3,
+							command: '[builder 2/3] RUN npm ci',
+							cached: !spec.noCache,
+							durationMs: spec.noCache ? 2150 : 0,
+							status: 'succeeded'
+						},
+						{
+							index: 4,
+							command: '[builder 3/3] RUN npm run build',
+							cached: false,
+							durationMs: 1040,
+							status: 'succeeded'
+						}
+					]
+				};
+				this.builds = [record, ...this.builds];
+				this.buildLogs = {
+					...this.buildLogs,
+					[id]: [
+						`#0 transferring context from ${record.contextPath}`,
+						`#1 [internal] load build definition from ${dockerfile}`,
+						'#1 DONE 0.04s',
+						'#2 [builder 1/3] COPY package.json ./',
+						spec.noCache ? '#2 DONE 0.19s' : '#2 CACHED',
+						'#3 [builder 2/3] RUN npm ci',
+						spec.noCache ? '#3 DONE 2.15s' : '#3 CACHED',
+						'#4 [builder 3/3] RUN npm run build',
+						'#4 DONE 1.04s',
+						`Build succeeded for ${record.tag}`
+					]
+				};
+				this.selectedBuildId = id;
+				navStore.pushToast({
+					tone: 'success',
+					title: `Built ${record.tag}`,
+					detail: `Completed in ${formatDurationMs(record.durationMs)}.`
+				});
+				return record;
+			}
+
+			const record = await keelClient.startImageBuild(spec);
+			this.builds = [record, ...this.builds.filter((b) => b.id !== record.id)];
+			this.selectedBuildId = record.id;
+			const logs = await keelClient.getBuildLogs(record.id);
+			this.applyBuildLogSnapshot(record.id, logs);
+
+			if (record.status === 'succeeded') {
+				navStore.pushToast({
+					tone: 'success',
+					title: `Built ${record.tag}`,
+					detail: `Image added to local Images (${formatDurationMs(record.durationMs)}).`
+				});
+			} else {
+				const isAuthErr =
+					record.errorMessage?.toLowerCase().includes('authentication required') ||
+					record.errorMessage?.toLowerCase().includes('unauthorized');
+				navStore.pushToast({
+					tone: 'danger',
+					title: isAuthErr ? 'Registry authentication required' : `Build failed: ${record.tag}`,
+					detail: isAuthErr
+						? 'Open Settings -> Container Registries to sign in.'
+						: (record.errorMessage ?? 'Inspect build output for details.')
+				});
+			}
+
+			// Refresh cache entries after build
+			void this.refreshCacheOnly();
+			return record;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title:
+					normalized.code === 'REGISTRY_UNAUTHORIZED'
+						? 'Registry authentication required'
+						: 'Build failed to start',
+				detail: normalized.message
+			});
+			return null;
+		} finally {
+			this.building = false;
+		}
+	}
+
+	private async refreshCacheOnly(): Promise<void> {
+		if (!isTauriRuntime()) return;
+		try {
+			this.cacheEntries = await keelClient.listBuildkitCache();
+		} catch {
+			// Ignore secondary refresh error
+		}
+	}
+
+	async pruneCache(all = false): Promise<BuildCachePruneResult | null> {
+		this.ensureDemoSeeded();
+		this.pruningCache = true;
+		try {
+			let result: BuildCachePruneResult;
+			if (!isTauriRuntime()) {
+				const removed = all
+					? this.cacheEntries
+					: this.cacheEntries.filter((entry) => !entry.inUse);
+				const reclaimed = removed.reduce((sum, item) => sum + item.sizeBytes, 0);
+				this.cacheEntries = all ? [] : this.cacheEntries.filter((entry) => entry.inUse);
+				result = {
+					cachesDeleted: removed.length,
+					spaceReclaimedBytes: reclaimed
+				};
+			} else {
+				result = await keelClient.pruneBuildkitCache(all);
+				this.cacheEntries = await keelClient.listBuildkitCache();
+				await engineStore.refresh();
+			}
+
+			if (result.spaceReclaimedBytes > 0 && !isTauriRuntime()) {
+				const reclaimedMb = result.spaceReclaimedBytes / (1024 * 1024);
+				engineStore.telemetry = {
+					...engineStore.telemetry,
+					reclaimableMb: Math.max(0, engineStore.telemetry.reclaimableMb - reclaimedMb),
+					diskUsedGb: Math.max(0, engineStore.telemetry.diskUsedGb - reclaimedMb / 1024)
+				};
+			}
+
+			navStore.pushToast({
+				tone: 'success',
+				title: 'BuildKit cache pruned',
+				detail: `Removed ${result.cachesDeleted} entries and freed ${formatBytes(result.spaceReclaimedBytes)}.`
+			});
+			return result;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to prune BuildKit cache',
+				detail: normalized.message
+			});
+			return null;
+		} finally {
+			this.pruningCache = false;
+		}
+	}
+
+	async loadNetworks(): Promise<void> {
+		this.ensureDemoSeeded();
+		if (!isTauriRuntime()) {
+			this.syncNetworkResources();
+			return;
+		}
+
+		this.loadingNetworks = true;
+		this.lastNetworksError = null;
+		try {
+			this.networks = await keelClient.listNetworks();
+			this.syncNetworkResources();
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			this.lastNetworksError = normalized.message;
+		} finally {
+			this.hasLoadedNetworks = true;
+			this.loadingNetworks = false;
+		}
+	}
+
+	async createNetwork(spec: CreateNetworkSpec): Promise<NetworkSummary | null> {
+		this.ensureDemoSeeded();
+		this.creatingNetwork = true;
+		try {
+			let created: NetworkSummary;
+			if (!isTauriRuntime()) {
+				created = {
+					id: `net-${Date.now().toString(36)}`,
+					name: spec.name.trim(),
+					driver: spec.driver.trim().toLowerCase(),
+					scope: 'local',
+					subnet: spec.subnet?.trim() || '172.31.0.0/16',
+					gateway: spec.gateway?.trim() || '172.31.0.1',
+					isBuiltIn: false,
+					endpoints: []
+				};
+				this.networks = [...this.networks, created];
+				this.syncNetworkResources();
+			} else {
+				created = await keelClient.createNetwork(spec);
+				this.networks = [...this.networks, created];
+				this.syncNetworkResources();
+			}
+
+			navStore.pushToast({
+				tone: 'success',
+				title: `Created network ${created.name}`,
+				detail: `${created.driver}${created.subnet ? ` (${created.subnet})` : ''}`
+			});
+			return created;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to create network',
+				detail: normalized.message
+			});
+			return null;
+		} finally {
+			this.creatingNetwork = false;
+		}
+	}
+
+	async removeNetwork(network: NetworkSummary): Promise<boolean> {
+		this.ensureDemoSeeded();
+		if (network.isBuiltIn || BUILT_IN_NETWORKS.has(network.name.toLowerCase())) {
+			navStore.pushToast({
+				tone: 'warning',
+				title: `Built-in network '${network.name}' is protected`,
+				detail: 'Docker requires bridge, host, and none networks.'
+			});
+			return false;
+		}
+
+		if (network.endpoints.length > 0) {
+			const attached = network.endpoints.map((ep) => ep.containerName).join(', ');
+			navStore.pushToast({
+				tone: 'danger',
+				title: `Network '${network.name}' is in use (409)`,
+				detail: `Attached containers: ${attached}`
+			});
+			return false;
+		}
+
+		try {
+			if (!isTauriRuntime()) {
+				this.networks = this.networks.filter((n) => n.id !== network.id);
+				this.syncNetworkResources();
+			} else {
+				await keelClient.removeNetwork(network.id);
+				this.networks = this.networks.filter((n) => n.id !== network.id);
+				this.syncNetworkResources();
+			}
+			navStore.pushToast({
+				tone: 'success',
+				title: `Removed network ${network.name}`
+			});
+			return true;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title:
+					normalized.code === 'NETWORK_IN_USE'
+						? `Network '${network.name}' is in use`
+						: `Failed to remove '${network.name}'`,
+				detail: normalized.message
+			});
+			return false;
+		}
+	}
+
+	async removeNetworksBulk(networkIds: string[]): Promise<BulkNetworkRemoveResult> {
+		this.ensureDemoSeeded();
+		if (networkIds.length === 0) {
+			return { removedIds: [], failures: [] };
+		}
+
+		if (!isTauriRuntime()) {
+			const removedIds: string[] = [];
+			const failures: BulkNetworkRemoveResult['failures'] = [];
+			for (const id of networkIds) {
+				const target = this.networks.find((n) => n.id === id);
+				if (!target) continue;
+				if (target.isBuiltIn || BUILT_IN_NETWORKS.has(target.name.toLowerCase())) {
+					failures.push({
+						networkId: id,
+						code: 'BUILTIN_NETWORK_PROTECTED',
+						message: `Built-in network '${target.name}' cannot be deleted.`
+					});
+					continue;
+				}
+				if (target.endpoints.length > 0) {
+					const names = target.endpoints.map((e) => e.containerName).join(', ');
+					failures.push({
+						networkId: id,
+						code: 'NETWORK_IN_USE',
+						message: `Network '${target.name}' has active containers: ${names}`
+					});
+					continue;
+				}
+				removedIds.push(id);
+			}
+			const removedSet = new Set(removedIds);
+			this.networks = this.networks.filter((n) => !removedSet.has(n.id));
+			this.syncNetworkResources();
+
+			if (removedIds.length > 0) {
+				navStore.pushToast({
+					tone: failures.length > 0 ? 'warning' : 'success',
+					title: `Removed ${removedIds.length} network(s)`,
+					detail:
+						failures.length > 0
+							? `${failures.length} protected or active network(s) skipped.`
+							: undefined
+				});
+			} else if (failures[0]) {
+				navStore.pushToast({
+					tone: 'danger',
+					title: 'Unable to remove selected networks',
+					detail: failures[0].message
+				});
+			}
+			return { removedIds, failures };
+		}
+
+		try {
+			const result = await keelClient.removeNetworksBulk(networkIds);
+			const removedSet = new Set(result.removedIds);
+			this.networks = this.networks.filter((n) => !removedSet.has(n.id));
+			this.syncNetworkResources();
+			if (result.removedIds.length > 0) {
+				navStore.pushToast({
+					tone: result.failures.length > 0 ? 'warning' : 'success',
+					title: `Removed ${result.removedIds.length} network(s)`,
+					detail:
+						result.failures.length > 0
+							? `${result.failures.length} protected/active network(s) skipped.`
+							: undefined
+				});
+			} else if (result.failures[0]) {
+				navStore.pushToast({
+					tone: 'danger',
+					title: 'Protected or active networks skipped',
+					detail: result.failures[0].message
+				});
+			}
+			return result;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Bulk network removal failed',
+				detail: normalized.message
+			});
+			return { removedIds: [], failures: [] };
+		}
+	}
+
+	async pruneUnusedNetworks(): Promise<NetworkPruneResult | null> {
+		this.ensureDemoSeeded();
+		this.pruningNetworks = true;
+		try {
+			let result: NetworkPruneResult;
+			if (!isTauriRuntime()) {
+				const unused = this.networks.filter(
+					(n) => !n.isBuiltIn && n.endpoints.length === 0
+				);
+				const names = unused.map((n) => n.name);
+				const idSet = new Set(unused.map((n) => n.id));
+				this.networks = this.networks.filter((n) => !idSet.has(n.id));
+				this.syncNetworkResources();
+				result = { networksDeleted: names };
+			} else {
+				result = await keelClient.pruneUnusedNetworks();
+				this.networks = await keelClient.listNetworks();
+				this.syncNetworkResources();
+			}
+
+			navStore.pushToast({
+				tone: 'success',
+				title: 'Unused networks pruned',
+				detail:
+					result.networksDeleted.length > 0
+						? `Removed ${result.networksDeleted.length} network(s): ${result.networksDeleted.join(', ')}`
+						: 'No unused networks found.'
+			});
+			return result;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to prune networks',
+				detail: normalized.message
+			});
+			return null;
+		} finally {
+			this.pruningNetworks = false;
+		}
+	}
+
+	async loadRegistries(): Promise<void> {
+		this.ensureDemoSeeded();
+		if (!isTauriRuntime()) return;
+		this.loadingRegistries = true;
+		try {
+			this.registries = await keelClient.registryListProfiles();
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'warning',
+				title: 'Could not load registry profiles',
+				detail: normalized.message
+			});
+		} finally {
+			this.hasLoadedRegistries = true;
+			this.loadingRegistries = false;
+		}
+	}
+
+	async loginRegistry(input: RegistryLoginInput): Promise<RegistryProfile | null> {
+		this.ensureDemoSeeded();
+		this.savingRegistry = true;
+		try {
+			let profile: RegistryProfile;
+			if (!isTauriRuntime()) {
+				const normalizedServer =
+					input.serverAddress.trim().toLowerCase() === 'docker.io'
+						? 'docker.io'
+						: input.serverAddress.trim().toLowerCase();
+				const label =
+					input.label?.trim() ||
+					(normalizedServer.includes('docker.io')
+						? 'Docker Hub'
+						: normalizedServer === 'ghcr.io'
+							? 'GitHub Container Registry'
+							: normalizedServer);
+				const existing = this.registries.find(
+					(r) => r.serverAddress.toLowerCase() === normalizedServer
+				);
+				profile = {
+					id: existing?.id ?? `reg-${Date.now().toString(36)}`,
+					serverAddress: normalizedServer,
+					username: input.username.trim(),
+					label: existing?.label ?? label,
+					hasStoredSecret: true
+				};
+				this.registries = existing
+					? this.registries.map((r) => (r.id === existing.id ? profile : r))
+					: [...this.registries, profile];
+			} else {
+				profile = await keelClient.registryLogin(input);
+				const match = this.registries.find(
+					(r) =>
+						r.id === profile.id ||
+						r.serverAddress.toLowerCase() === profile.serverAddress.toLowerCase()
+				);
+				const merged =
+					match &&
+					!input.label &&
+					profile.label.toLowerCase() === profile.serverAddress.toLowerCase()
+						? { ...profile, label: match.label }
+						: profile;
+				this.registries = match
+					? this.registries.map((r) => (r.id === match.id ? merged : r))
+					: [...this.registries, merged];
+			}
+
+			// NEVER include secret/PAT in toast notifications
+			navStore.pushToast({
+				tone: 'success',
+				title: `Signed in to ${profile.label}`,
+				detail: `Credentials for ${profile.username} stored in Windows Credential Manager.`
+			});
+			return profile;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Registry sign-in failed',
+				detail: normalized.message
+			});
+			return null;
+		} finally {
+			this.savingRegistry = false;
+		}
+	}
+
+	async logoutRegistry(profile: RegistryProfile): Promise<boolean> {
+		this.ensureDemoSeeded();
+		try {
+			if (isTauriRuntime()) {
+				await keelClient.registryLogout(profile.id);
+			}
+			const serverLower = profile.serverAddress.toLowerCase();
+			const isDefaultRegistry =
+				serverLower === 'docker.io' ||
+				serverLower === 'https://index.docker.io/v1/' ||
+				serverLower === 'ghcr.io';
+			this.registries = isDefaultRegistry
+				? this.registries.map((r) =>
+						r.id === profile.id ? { ...r, username: '', hasStoredSecret: false } : r
+					)
+				: this.registries.filter((r) => r.id !== profile.id);
+			navStore.pushToast({
+				tone: 'info',
+				title: `Signed out of ${profile.label}`,
+				detail: 'Credential removed from Windows Credential Manager.'
+			});
+			return true;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to remove registry credential',
+				detail: normalized.message
+			});
+			return false;
+		}
+	}
+}
+
+export const buildsNetworksStore = new BuildsNetworksStore();

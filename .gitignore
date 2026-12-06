@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# SvelteKit / Vite build outputs
+.svelte-kit/
+build/
+dist/
+
+# Tauri / Rust build outputs
+src-tauri/target/
+src-tauri/gen/
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Playwright E2E artifacts
+test-results/
+playwright-report/
+playwright/.cache/
+
+# Local development tickets & review notes (kept locally, not pushed)
+tickets/
+REVIEW_*.md
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/
