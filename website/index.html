@@ -42,7 +42,7 @@
 				</nav>
 
 				<a class="nav-center" href="#top" aria-label="Keel home">
-					<svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+					<svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 						<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
 						<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
 						<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
@@ -159,11 +159,11 @@
 		</div>
 
 		<main>
-			<!-- 1. Editorial Hero -->
+			<!-- 1. Balanced 2-Line Notion Hero -->
 			<section class="hero" aria-labelledby="hero-heading">
 				<div class="container-narrow">
 					<h1 id="hero-heading" class="hero-title">
-						Your local Docker &amp; databases, without the weight.
+						Local Docker &amp; databases,<br />without the weight.
 					</h1>
 
 					<p class="hero-sub">
@@ -190,21 +190,21 @@
 				</div>
 			</section>
 
-			<!-- 2. Notion-Style Rounded Video Canvas Showcase -->
-			<section id="showcase" class="showcase-section" aria-label="Interactive product showcase">
-				<div class="container">
+			<!-- 2. Large Clean Unified Video Showcase (Notion Scale) -->
+			<section id="showcase" class="showcase-section" aria-label="Product showcase">
+				<div class="showcase-container">
 					<div id="demo-player-panel" class="showcase-canvas">
 						<div class="video-stage">
 							<video
 								class="demo-video"
 								data-demo-video
-								src="./assets/media/containers-demo.webm"
-								poster="./assets/media/containers-poster.png"
+								src="./assets/media/keel-demo.webm"
+								poster="./assets/media/keel-demo-poster.png"
 								autoplay
 								muted
 								loop
 								playsinline
-								preload="metadata"
+								preload="auto"
 							></video>
 						</div>
 
@@ -240,58 +240,17 @@
 							</svg>
 						</button>
 					</div>
-
-					<div class="showcase-dock-wrap">
-						<div class="showcase-dock" role="tablist" aria-label="Feature demo clips">
-							<button
-								type="button"
-								role="tab"
-								class="showcase-tab"
-								data-demo-tab="containers"
-								aria-selected="true"
-								aria-controls="demo-player-panel"
-							>
-								Containers &amp; CLI
-							</button>
-							<button
-								type="button"
-								role="tab"
-								class="showcase-tab"
-								data-demo-tab="databases"
-								aria-selected="false"
-								aria-controls="demo-player-panel"
-							>
-								Database Studio
-							</button>
-							<button
-								type="button"
-								role="tab"
-								class="showcase-tab"
-								data-demo-tab="radar"
-								aria-selected="false"
-								aria-controls="demo-player-panel"
-							>
-								Dev Radar &amp; Logs
-							</button>
-						</div>
-					</div>
-
-					<p class="showcase-caption" data-showcase-caption>
-						Inspect running Alpine WSL2 containers, launch an inline PTY shell, and run docker ps
-						through Keel's Named Pipe bridge.
-					</p>
 				</div>
 			</section>
 
-			<!-- 3. Floating Top-to-Bottom Vertical Node Graph (bridgeplay.dev aesthetic) -->
+			<!-- 3. Horizontal Left-to-Right Floating Node Graph (Bridgeplay Flow) -->
 			<section
 				id="architecture"
 				class="architecture-section"
 				aria-labelledby="architecture-heading"
 			>
-				<div class="container">
+				<div class="arch-container">
 					<div class="section-header">
-						<p class="section-eyebrow">Your entire local stack, in one runtime</p>
 						<h2 id="architecture-heading" class="section-title">
 							How Keel runs on your laptop.
 						</h2>
@@ -304,158 +263,140 @@
 					<div class="node-graph-stage" data-node-graph>
 						<svg class="node-wires" data-node-wires aria-hidden="true"></svg>
 
-						<!-- Tier 1: Windows Workflow -->
-						<div class="graph-tier">
-							<span class="tier-label">Windows workflow</span>
-							<div class="tier-row tier-row-2">
-								<article class="gnode">
-									<h3 class="gnode-title">Terminal &amp; Docker CLI</h3>
-									<p class="gnode-desc">
-										Run docker ps, docker compose, and builds straight from PowerShell or CMD.
-									</p>
-									<span class="gnode-tag">PowerShell · CLI shim</span>
-									<span class="port-dot port-bottom" data-port="cli-out" aria-hidden="true"></span>
-								</article>
+						<!-- Column 1: Windows workflow -->
+						<div class="graph-col">
+							<span class="col-label">Windows workflow</span>
+							<article class="gnode">
+								<h3 class="gnode-title">Terminal &amp; Docker CLI</h3>
+								<p class="gnode-desc">
+									Run docker ps, compose, and builds straight from PowerShell or CMD.
+								</p>
+								<span class="gnode-tag">PowerShell · CLI shim</span>
+								<span class="port-dot port-right" data-port="cli-out" aria-hidden="true"></span>
+							</article>
 
-								<article class="gnode">
-									<h3 class="gnode-title">Apps, IDEs &amp; Browsers</h3>
-									<p class="gnode-desc">
-										Connect seamlessly over 127.0.0.1 ports (:5432, :27017, :6379, :8080).
-									</p>
-									<span class="gnode-tag">Localhost · TCP</span>
-									<span class="port-dot port-bottom" data-port="ide-out" aria-hidden="true"></span>
-								</article>
-							</div>
+							<article class="gnode">
+								<h3 class="gnode-title">Apps &amp; IDEs</h3>
+								<p class="gnode-desc">
+									Connect seamlessly over 127.0.0.1 ports (:5432, :27017, :6379, :8080).
+								</p>
+								<span class="gnode-tag">Localhost · TCP</span>
+								<span class="port-dot port-right" data-port="ide-out" aria-hidden="true"></span>
+							</article>
 						</div>
 
-						<!-- Tier 2: Keel Desktop Focal Hub + Dashed Built on Card -->
-						<div class="graph-tier">
-							<span class="tier-label">Keel desktop runtime</span>
-							<div class="tier-row tier-row-hub">
-								<article class="gnode gnode-focal">
-									<span
-										class="port-dot port-top port-focal"
-										data-port="keel-in"
+						<!-- Column 2: Keel desktop + Built on -->
+						<div class="graph-col">
+							<span class="col-label">Keel desktop</span>
+							<article class="gnode gnode-focal">
+								<span
+									class="port-dot port-left port-focal"
+									data-port="keel-in"
+									aria-hidden="true"
+								></span>
+								<div class="gnode-focal-head">
+									<svg
+										width="22"
+										height="22"
+										viewBox="0 0 24 24"
+										fill="currentColor"
 										aria-hidden="true"
-									></span>
-									<div class="gnode-focal-head">
-										<svg
-											width="22"
-											height="22"
-											viewBox="0 0 24 24"
-											fill="currentColor"
-											aria-hidden="true"
-										>
-											<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
-											<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
-											<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
-										</svg>
-										<h3 class="gnode-title">Keel v0.1.0</h3>
-									</div>
-									<p class="gnode-desc">
-										Rust backend and Tauri WebView2 interface routing streams, DB pools, and live
-										telemetry with zero Electron overhead.
-									</p>
-									<span class="gnode-tag">Rust Core · Tauri v2 WebView2</span>
-									<span
-										class="port-dot port-bottom-left port-focal"
-										data-port="keel-out-left"
-										aria-hidden="true"
-									></span>
-									<span
-										class="port-dot port-bottom port-focal"
-										data-port="keel-out-mid"
-										aria-hidden="true"
-									></span>
-									<span
-										class="port-dot port-bottom-right port-focal"
-										data-port="keel-out-right"
-										aria-hidden="true"
-									></span>
-								</article>
+									>
+										<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+										<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+										<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+									</svg>
+									<h3 class="gnode-title">Keel v0.1.0</h3>
+								</div>
+								<p class="gnode-desc">
+									Rust backend and Tauri WebView2 UI routing streams, DB pools, and live telemetry
+									without Electron overhead.
+								</p>
+								<span class="gnode-tag">Rust Core · Tauri v2</span>
+								<span
+									class="port-dot port-right port-focal"
+									data-port="keel-out"
+									aria-hidden="true"
+								></span>
+							</article>
 
-								<aside class="gnode gnode-dashed" aria-label="Built on technology stack">
-									<span class="tier-label tier-label-left">Built on</span>
-									<ul class="built-on-list">
-										<li class="built-on-row">
-											<span class="built-on-name">Tauri v2</span>
-											<span class="built-on-meta">MIT / Apache-2.0</span>
-										</li>
-										<li class="built-on-row">
-											<span class="built-on-name">Bollard</span>
-											<span class="built-on-meta">Apache-2.0</span>
-										</li>
-										<li class="built-on-row">
-											<span class="built-on-name">SQLx + redis-rs</span>
-											<span class="built-on-meta">MIT / BSD-3</span>
-										</li>
-										<li class="built-on-row">
-											<span class="built-on-name">mongodb + Hrana v2</span>
-											<span class="built-on-meta">Apache-2.0</span>
-										</li>
-									</ul>
-								</aside>
-							</div>
+							<aside class="gnode gnode-dashed" aria-label="Built on technology stack">
+								<span class="col-label col-label-inline">Built on</span>
+								<ul class="built-on-list">
+									<li class="built-on-row">
+										<span class="built-on-name">Tauri v2</span>
+										<span class="built-on-meta">MIT / Apache-2.0</span>
+									</li>
+									<li class="built-on-row">
+										<span class="built-on-name">Bollard</span>
+										<span class="built-on-meta">Apache-2.0</span>
+									</li>
+									<li class="built-on-row">
+										<span class="built-on-name">SQLx + redis-rs</span>
+										<span class="built-on-meta">MIT / BSD-3</span>
+									</li>
+									<li class="built-on-row">
+										<span class="built-on-name">mongodb + Hrana v2</span>
+										<span class="built-on-meta">Apache-2.0</span>
+									</li>
+								</ul>
+							</aside>
 						</div>
 
-						<!-- Tier 3: Core Bridges & Native Tools -->
-						<div class="graph-tier">
-							<span class="tier-label">Core bridges &amp; native tools</span>
-							<div class="tier-row tier-row-3">
-								<article class="gnode">
-									<span class="port-dot port-top" data-port="pipe-in" aria-hidden="true"></span>
-									<h3 class="gnode-title">Named Pipe Bridge</h3>
-									<p class="gnode-desc">
-										Forwards //./pipe/docker_engine requests directly into Alpine dockerd.
-									</p>
-									<span class="gnode-tag">Named Pipe · Tokio</span>
-									<span class="port-dot port-bottom" data-port="pipe-out" aria-hidden="true"></span>
-								</article>
+						<!-- Column 3: Core bridges -->
+						<div class="graph-col">
+							<span class="col-label">Core bridges</span>
+							<article class="gnode">
+								<span class="port-dot port-left" data-port="pipe-in" aria-hidden="true"></span>
+								<h3 class="gnode-title">Named Pipe Bridge</h3>
+								<p class="gnode-desc">
+									Forwards //./pipe/docker_engine requests directly into Alpine dockerd.
+								</p>
+								<span class="gnode-tag">Named Pipe · Tokio</span>
+								<span class="port-dot port-right" data-port="pipe-out" aria-hidden="true"></span>
+							</article>
 
-								<article class="gnode">
-									<span class="port-dot port-top" data-port="studio-in" aria-hidden="true"></span>
-									<h3 class="gnode-title">7-Engine DB Studio</h3>
-									<p class="gnode-desc">
-										Auto-discovers local DBs with hybrid mongosh, JSON cards, and SQL tabs.
-									</p>
-									<span class="gnode-tag">TLS / Plain auto-probe</span>
-									<span class="port-dot port-bottom" data-port="studio-out" aria-hidden="true"></span>
-								</article>
+							<article class="gnode">
+								<span class="port-dot port-left" data-port="studio-in" aria-hidden="true"></span>
+								<h3 class="gnode-title">7-Engine DB Studio</h3>
+								<p class="gnode-desc">
+									Auto-discovers local DBs with hybrid mongosh, JSON cards, and SQL tabs.
+								</p>
+								<span class="gnode-tag">TLS / Plain auto-probe</span>
+								<span class="port-dot port-right" data-port="studio-out" aria-hidden="true"></span>
+							</article>
 
-								<article class="gnode">
-									<span class="port-dot port-top" data-port="radar-in" aria-hidden="true"></span>
-									<h3 class="gnode-title">Dev Radar &amp; Logs</h3>
-									<p class="gnode-desc">
-										Finds host vs WSL2 port collisions and throttles logs at 50ms ticks.
-									</p>
-									<span class="gnode-tag">Net scan · 1k ring buffer</span>
-									<span class="port-dot port-bottom" data-port="radar-out" aria-hidden="true"></span>
-								</article>
-							</div>
+							<article class="gnode">
+								<span class="port-dot port-left" data-port="radar-in" aria-hidden="true"></span>
+								<h3 class="gnode-title">Dev Radar &amp; Logs</h3>
+								<p class="gnode-desc">
+									Finds host vs WSL2 port collisions and throttles logs at 50ms ticks.
+								</p>
+								<span class="gnode-tag">Net scan · 1k ring buffer</span>
+								<span class="port-dot port-right" data-port="radar-out" aria-hidden="true"></span>
+							</article>
 						</div>
 
-						<!-- Tier 4: Isolated Alpine WSL2 -->
-						<div class="graph-tier">
-							<span class="tier-label">Isolated Alpine WSL2 (keel-wsl)</span>
-							<div class="tier-row tier-row-2">
-								<article class="gnode">
-									<span class="port-dot port-top" data-port="wsl-in" aria-hidden="true"></span>
-									<h3 class="gnode-title">Alpine dockerd VM</h3>
-									<p class="gnode-desc">
-										Dedicated headless distro with hardware-tiered .wslconfig and VHDX compaction.
-									</p>
-									<span class="gnode-tag">Alpine Linux · keel-wsl</span>
-								</article>
+						<!-- Column 4: Isolated Alpine WSL2 -->
+						<div class="graph-col">
+							<span class="col-label">Alpine WSL2</span>
+							<article class="gnode">
+								<span class="port-dot port-left" data-port="wsl-in" aria-hidden="true"></span>
+								<h3 class="gnode-title">Alpine dockerd VM</h3>
+								<p class="gnode-desc">
+									Dedicated headless distro with hardware-tiered .wslconfig and VHDX compaction.
+								</p>
+								<span class="gnode-tag">Alpine Linux · keel-wsl</span>
+							</article>
 
-								<article class="gnode">
-									<span class="port-dot port-top" data-port="dbs-in" aria-hidden="true"></span>
-									<h3 class="gnode-title">Containers &amp; 7 DB Engines</h3>
-									<p class="gnode-desc">
-										PostgreSQL, MySQL, MariaDB, SQLite, Turso/libSQL, MongoDB, and Redis.
-									</p>
-									<span class="gnode-tag">On-demand tunneling</span>
-								</article>
-							</div>
+							<article class="gnode">
+								<span class="port-dot port-left" data-port="dbs-in" aria-hidden="true"></span>
+								<h3 class="gnode-title">Containers &amp; 7 DBs</h3>
+								<p class="gnode-desc">
+									PostgreSQL, MySQL, MariaDB, SQLite, Turso/libSQL, MongoDB, and Redis.
+								</p>
+								<span class="gnode-tag">On-demand tunneling</span>
+							</article>
 						</div>
 					</div>
 
@@ -485,14 +426,13 @@
 				</div>
 			</section>
 
-			<!-- 4. Factual Comparison -->
+			<!-- 4. Flat Editorial Comparison vs Docker Desktop -->
 			<section id="compare" class="compare-section" aria-labelledby="compare-heading">
 				<div class="container-narrow">
 					<div class="section-header">
-						<p class="section-eyebrow">Factual comparison</p>
 						<h2 id="compare-heading" class="section-title">What changes when you use Keel.</h2>
 						<p class="section-sub">
-							Built around real architectural differences verified in the v0.1.0 Windows release.
+							Direct comparison between Keel and Docker Desktop on Windows.
 						</p>
 					</div>
 
@@ -501,35 +441,44 @@
 							<thead>
 								<tr>
 									<th scope="col">Capability</th>
-									<th scope="col">Keel v0.1.0</th>
-									<th scope="col">Heavy Desktop Suites</th>
+									<th scope="col">
+										<span class="compare-head-brand">
+											<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+												<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+												<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+												<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+											</svg>
+											<span>Keel</span>
+										</span>
+									</th>
+									<th scope="col">Docker Desktop</th>
 								</tr>
 							</thead>
 							<tbody>
 								<tr>
-									<td>Windows Setup Installer</td>
+									<td>Windows Installer Size</td>
 									<td class="compare-col-keel">4.97 MB (.exe) / 7.18 MB (.msi)</td>
-									<td class="compare-col-muted">~500 MB+ bundle</td>
+									<td class="compare-col-muted">~500 MB+ installer</td>
 								</tr>
 								<tr>
 									<td>Desktop UI Architecture</td>
 									<td class="compare-col-keel">Rust backend + Tauri WebView2</td>
-									<td class="compare-col-muted">Bundled Electron Chromium process</td>
+									<td class="compare-col-muted">Bundled Electron Chromium</td>
 								</tr>
 								<tr>
 									<td>Built-in Database Studio</td>
 									<td class="compare-col-keel">7 engines (SQL, MongoDB, Redis, Turso)</td>
-									<td class="compare-col-muted">Requires separate GUI clients</td>
+									<td class="compare-col-muted">None (requires separate clients)</td>
 								</tr>
 								<tr>
 									<td>Port Conflict Detection</td>
 									<td class="compare-col-keel">Built-in Host + WSL2 + Docker Radar</td>
-									<td class="compare-col-muted">Manual netstat / CLI troubleshooting</td>
+									<td class="compare-col-muted">None (manual netstat / CLI)</td>
 								</tr>
 								<tr>
 									<td>WSL2 Disk &amp; Memory Hygiene</td>
 									<td class="compare-col-keel">Hardware-tiered .wslconfig + VHDX compact</td>
-									<td class="compare-col-muted">Manual configuration files</td>
+									<td class="compare-col-muted">Manual config &amp; CLI commands</td>
 								</tr>
 							</tbody>
 						</table>
@@ -537,53 +486,25 @@
 				</div>
 			</section>
 
-			<!-- 5. Final Download CTA -->
+			<!-- 5. Clean Notion-Style Final CTA -->
 			<section id="download" class="cta-section" aria-labelledby="download-heading">
 				<div class="container-narrow">
 					<div class="cta-card">
-						<p class="section-eyebrow">Release v0.1.0</p>
 						<h2 id="download-heading">Try Keel on Windows today.</h2>
-						<p>
-							Pick the installer format that fits your machine, or inspect every commit in the
-							open-source repository.
-						</p>
-
-						<div class="download-grid">
+						<div class="cta-actions">
 							<a
 								class="btn btn-primary"
 								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
 							>
-								Setup Installer (.exe - 4.97 MB)
+								Download for Windows
 							</a>
 							<a
 								class="btn btn-secondary"
-								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64_en-US.msi"
-							>
-								MSI Installer (.msi - 7.18 MB)
-							</a>
-							<a
-								class="btn btn-secondary"
-								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/keel.exe"
-							>
-								Portable (keel.exe)
-							</a>
-						</div>
-
-						<div class="cta-sublinks">
-							<a
 								href="https://github.com/ifnuu01/Keel/releases/tag/v0.1.0"
 								target="_blank"
 								rel="noopener noreferrer"
 							>
-								Release notes v0.1.0
-							</a>
-							<a href="./docs/">Documentation (Coming soon)</a>
-							<a
-								href="https://github.com/ifnuu01/Keel"
-								target="_blank"
-								rel="noopener noreferrer"
-							>
-								Source on GitHub
+								All releases
 							</a>
 						</div>
 					</div>
@@ -597,7 +518,7 @@
 				<div class="footer-grid">
 					<div class="footer-brand">
 						<a class="footer-brand-lockup" href="#top" aria-label="Keel back to top">
-							<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+							<svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 								<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
 								<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
 								<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
@@ -616,7 +537,28 @@
 									data-theme-choice="light"
 									aria-pressed="true"
 								>
-									Light
+									<svg
+										width="13"
+										height="13"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										aria-hidden="true"
+									>
+										<circle cx="12" cy="12" r="4" />
+										<path d="M12 2v2" />
+										<path d="M12 20v2" />
+										<path d="m4.93 4.93 1.41 1.41" />
+										<path d="m17.66 17.66 1.41 1.41" />
+										<path d="M2 12h2" />
+										<path d="M20 12h2" />
+										<path d="m6.34 17.66-1.41 1.41" />
+										<path d="m19.07 4.93-1.41 1.41" />
+									</svg>
+									<span>Light</span>
 								</button>
 								<button
 									type="button"
@@ -624,7 +566,20 @@
 									data-theme-choice="dark"
 									aria-pressed="false"
 								>
-									Dark
+									<svg
+										width="13"
+										height="13"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										aria-hidden="true"
+									>
+										<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+									</svg>
+									<span>Dark</span>
 								</button>
 							</div>
 						</div>
@@ -633,9 +588,9 @@
 					<div class="footer-col">
 						<h4>Product</h4>
 						<ul>
-							<li><a href="#showcase">App Showcase</a></li>
+							<li><a href="#showcase">Showcase</a></li>
 							<li><a href="#architecture">How It Works</a></li>
-							<li><a href="#compare">Comparison</a></li>
+							<li><a href="#compare">Compare</a></li>
 							<li><a href="#download">Download</a></li>
 						</ul>
 					</div>
@@ -701,7 +656,7 @@
 				</div>
 
 				<div class="footer-bottom">
-					<span>Keel Desktop Runtime · Open Source</span>
+					<span>© 2026 Keel</span>
 					<span>Built for Windows 10/11 x64</span>
 				</div>
 			</div>
