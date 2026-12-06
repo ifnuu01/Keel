@@ -3,7 +3,7 @@
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>Keel — Lightweight Docker &amp; Multi-Database Runtime for Windows</title>
+		<title>Keel - Lightweight Docker &amp; Multi-Database Runtime for Windows</title>
 		<meta
 			name="description"
 			content="Isolated Alpine WSL2 Docker Engine, Named Pipe CLI bridge, Dev Radar, and a 7-engine database studio built in Rust and Tauri for Windows 10/11."
@@ -167,8 +167,7 @@
 					</h1>
 
 					<p class="hero-sub">
-						Keel pairs an isolated Alpine WSL2 Docker runtime and Named Pipe CLI bridge with a
-						native 7-engine database studio and port conflict radar, compiled in Rust.
+						Run containers, browse 7 databases, and fix port conflicts in one lightweight Windows app.
 					</p>
 
 					<div class="hero-actions">
@@ -243,184 +242,140 @@
 				</div>
 			</section>
 
-			<!-- 3. Horizontal Left-to-Right Floating Node Graph (Bridgeplay Flow) -->
+			<!-- 3. Editorial Bento Canvas (Notion Style) -->
 			<section
 				id="architecture"
 				class="architecture-section"
 				aria-labelledby="architecture-heading"
 			>
-				<div class="arch-container">
+				<div class="container">
 					<div class="section-header">
 						<h2 id="architecture-heading" class="section-title">
 							How Keel runs on your laptop.
 						</h2>
 						<p class="section-sub">
-							Windows tools talk to Keel over localhost sockets and a single Named Pipe bridge, while
-							container workloads stay isolated inside an adaptive Alpine WSL2 distro.
+							An isolated Alpine WSL2 runtime, native Named Pipe CLI bridge, and built-in developer
+							tools in one quiet Windows app.
 						</p>
 					</div>
 
-					<div class="node-graph-stage" data-node-graph>
-						<svg class="node-wires" data-node-wires aria-hidden="true"></svg>
-
-						<!-- Column 1: Windows workflow -->
-						<div class="graph-col">
-							<span class="col-label">Windows workflow</span>
-							<article class="gnode">
-								<h3 class="gnode-title">Terminal &amp; Docker CLI</h3>
-								<p class="gnode-desc">
-									Run docker ps, compose, and builds straight from PowerShell or CMD.
-								</p>
-								<span class="gnode-tag">PowerShell · CLI shim</span>
-								<span class="port-dot port-right" data-port="cli-out" aria-hidden="true"></span>
-							</article>
-
-							<article class="gnode">
-								<h3 class="gnode-title">Apps &amp; IDEs</h3>
-								<p class="gnode-desc">
-									Connect seamlessly over 127.0.0.1 ports (:5432, :27017, :6379, :8080).
-								</p>
-								<span class="gnode-tag">Localhost · TCP</span>
-								<span class="port-dot port-right" data-port="ide-out" aria-hidden="true"></span>
-							</article>
-						</div>
-
-						<!-- Column 2: Keel desktop + Built on -->
-						<div class="graph-col">
-							<span class="col-label">Keel desktop</span>
-							<article class="gnode gnode-focal">
-								<span
-									class="port-dot port-left port-focal"
-									data-port="keel-in"
-									aria-hidden="true"
-								></span>
-								<div class="gnode-focal-head">
-									<svg
-										width="22"
-										height="22"
-										viewBox="0 0 24 24"
-										fill="currentColor"
-										aria-hidden="true"
-									>
-										<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
-										<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
-										<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
-									</svg>
-									<h3 class="gnode-title">Keel v0.1.0</h3>
+					<div class="bento-grid">
+						<div class="bento-row-a">
+							<!-- Bento 1: CLI -> Named Pipe -> keel-wsl -->
+							<article class="bento-card">
+								<div class="bento-copy">
+									<h3>Keep your normal Docker CLI</h3>
+									<p>
+										Standard <code>docker</code> and <code>docker compose</code> commands in
+										PowerShell route through <code>//./pipe/docker_engine</code> into an isolated
+										<code>keel-wsl</code> Alpine distro, leaving your existing WSL distros untouched.
+									</p>
 								</div>
-								<p class="gnode-desc">
-									Rust backend and Tauri WebView2 UI routing streams, DB pools, and live telemetry
-									without Electron overhead.
-								</p>
-								<span class="gnode-tag">Rust Core · Tauri v2</span>
-								<span
-									class="port-dot port-right port-focal"
-									data-port="keel-out"
-									aria-hidden="true"
-								></span>
+								<div class="bento-panel" aria-hidden="true">
+									<div class="bento-term-line bento-term-cmd">PS C:\dev&gt; docker ps</div>
+									<div class="bento-term-line">
+										<span>keel-mongo</span>
+										<span>mongo:7</span>
+										<span>:27017</span>
+									</div>
+									<div class="bento-term-line">
+										<span>keel-redis</span>
+										<span>redis:7-alpine</span>
+										<span>:6379</span>
+									</div>
+									<div class="bento-panel-foot">
+										<span>Named Pipe -&gt; keel-wsl (Alpine)</span>
+										<span class="bento-status-ok">Isolated distro</span>
+									</div>
+								</div>
 							</article>
 
-							<aside class="gnode gnode-dashed" aria-label="Built on technology stack">
-								<span class="col-label col-label-inline">Built on</span>
-								<ul class="built-on-list">
-									<li class="built-on-row">
-										<span class="built-on-name">Tauri v2</span>
-										<span class="built-on-meta">MIT / Apache-2.0</span>
-									</li>
-									<li class="built-on-row">
-										<span class="built-on-name">Bollard</span>
-										<span class="built-on-meta">Apache-2.0</span>
-									</li>
-									<li class="built-on-row">
-										<span class="built-on-name">SQLx + redis-rs</span>
-										<span class="built-on-meta">MIT / BSD-3</span>
-									</li>
-									<li class="built-on-row">
-										<span class="built-on-name">mongodb + Hrana v2</span>
-										<span class="built-on-meta">Apache-2.0</span>
-									</li>
-								</ul>
-							</aside>
-						</div>
-
-						<!-- Column 3: Core bridges -->
-						<div class="graph-col">
-							<span class="col-label">Core bridges</span>
-							<article class="gnode">
-								<span class="port-dot port-left" data-port="pipe-in" aria-hidden="true"></span>
-								<h3 class="gnode-title">Named Pipe Bridge</h3>
-								<p class="gnode-desc">
-									Forwards //./pipe/docker_engine requests directly into Alpine dockerd.
-								</p>
-								<span class="gnode-tag">Named Pipe · Tokio</span>
-								<span class="port-dot port-right" data-port="pipe-out" aria-hidden="true"></span>
-							</article>
-
-							<article class="gnode">
-								<span class="port-dot port-left" data-port="studio-in" aria-hidden="true"></span>
-								<h3 class="gnode-title">7-Engine DB Studio</h3>
-								<p class="gnode-desc">
-									Auto-discovers local DBs with hybrid mongosh, JSON cards, and SQL tabs.
-								</p>
-								<span class="gnode-tag">TLS / Plain auto-probe</span>
-								<span class="port-dot port-right" data-port="studio-out" aria-hidden="true"></span>
-							</article>
-
-							<article class="gnode">
-								<span class="port-dot port-left" data-port="radar-in" aria-hidden="true"></span>
-								<h3 class="gnode-title">Dev Radar &amp; Logs</h3>
-								<p class="gnode-desc">
-									Finds host vs WSL2 port collisions and throttles logs at 50ms ticks.
-								</p>
-								<span class="gnode-tag">Net scan · 1k ring buffer</span>
-								<span class="port-dot port-right" data-port="radar-out" aria-hidden="true"></span>
+							<!-- Bento 2: ~45 MB Idle + .wslconfig + VHDX -->
+							<article class="bento-card">
+								<div class="bento-copy">
+									<h3>~45 MB idle, not gigabytes</h3>
+									<p>
+										Lightweight native Windows app with hardware-tiered <code>.wslconfig</code>
+										memory limits, idle sleep, and one-click VHDX compaction.
+									</p>
+								</div>
+								<div class="bento-panel" aria-hidden="true">
+									<div class="bento-meter-row">
+										<div class="bento-meter-head">
+											<span class="bento-meter-label">Keel idle RAM</span>
+											<span class="bento-meter-val">~45 MB</span>
+										</div>
+										<div class="bento-meter-track">
+											<div class="bento-meter-fill is-keel" style="width: 10%"></div>
+										</div>
+									</div>
+									<div class="bento-meter-row">
+										<div class="bento-meter-head">
+											<span class="bento-meter-label">Electron suites</span>
+											<span class="bento-meter-val">~900 MB+</span>
+										</div>
+										<div class="bento-meter-track">
+											<div class="bento-meter-fill is-muted" style="width: 92%"></div>
+										</div>
+									</div>
+									<div class="bento-panel-foot">
+										<span>Auto .wslconfig</span>
+										<span>1-click VHDX compact</span>
+									</div>
+								</div>
 							</article>
 						</div>
 
-						<!-- Column 4: Isolated Alpine WSL2 -->
-						<div class="graph-col">
-							<span class="col-label">Alpine WSL2</span>
-							<article class="gnode">
-								<span class="port-dot port-left" data-port="wsl-in" aria-hidden="true"></span>
-								<h3 class="gnode-title">Alpine dockerd VM</h3>
-								<p class="gnode-desc">
-									Dedicated headless distro with hardware-tiered .wslconfig and VHDX compaction.
-								</p>
-								<span class="gnode-tag">Alpine Linux · keel-wsl</span>
+						<div class="bento-row-b">
+							<!-- Bento 3: Dev Radar & Bounded Logs -->
+							<article class="bento-card">
+								<div class="bento-copy">
+									<h3>Catch port collisions instantly</h3>
+									<p>
+										Dev Radar scans Windows, WSL2, and Docker sockets side-by-side, while container
+										logs stay capped to a 1,000-line ring buffer at 50ms ticks.
+									</p>
+								</div>
+								<div class="bento-panel" aria-hidden="true">
+									<div class="bento-radar-row">
+										<div>
+											<div class="bento-radar-title">:5433 port conflict</div>
+											<div class="bento-radar-sub">neon (Docker) vs vite-proxy (Windows)</div>
+										</div>
+										<span class="bento-pill">Remap -&gt; :5434</span>
+									</div>
+									<div class="bento-panel-foot">
+										<span>1k log ring-buffer</span>
+										<span>50ms stream ticks</span>
+									</div>
+								</div>
 							</article>
 
-							<article class="gnode">
-								<span class="port-dot port-left" data-port="dbs-in" aria-hidden="true"></span>
-								<h3 class="gnode-title">Containers &amp; 7 DBs</h3>
-								<p class="gnode-desc">
-									PostgreSQL, MySQL, MariaDB, SQLite, Turso/libSQL, MongoDB, and Redis.
-								</p>
-								<span class="gnode-tag">On-demand tunneling</span>
+							<!-- Bento 4: 7-Engine Database Studio -->
+							<article class="bento-card">
+								<div class="bento-copy">
+									<h3>7 database engines, zero extra apps</h3>
+									<p>
+										Auto-discovers local database containers and opens SQL tables, MongoDB JSON
+										cards with <code>mongosh</code>, and Redis keys in one workspace.
+									</p>
+								</div>
+								<div class="bento-panel" aria-hidden="true">
+									<div class="bento-chip-row">
+										<span class="bento-chip">PostgreSQL</span>
+										<span class="bento-chip">MySQL</span>
+										<span class="bento-chip">MariaDB</span>
+										<span class="bento-chip">SQLite</span>
+										<span class="bento-chip">Turso</span>
+										<span class="bento-chip">MongoDB</span>
+										<span class="bento-chip">Redis</span>
+									</div>
+									<div class="bento-json-box">
+										<div><span class="bento-json-key">store_db.products</span></div>
+										<div>{ "sku": "KEEL-PRO-01", "category": "software" }</div>
+									</div>
+								</div>
 							</article>
-						</div>
-					</div>
-
-					<div class="pillars-row">
-						<div class="pillar-item">
-							<h3>Isolated by default</h3>
-							<p>
-								Keel provisions its own <code>keel-wsl</code> Alpine distro so your existing Ubuntu or
-								development WSL distributions remain untouched.
-							</p>
-						</div>
-						<div class="pillar-item">
-							<h3>Keep your normal CLI</h3>
-							<p>
-								Standard <code>docker</code> and <code>docker compose</code> commands talk through
-								Keel's Named Pipe bridge with no workflow rewrite.
-							</p>
-						</div>
-						<div class="pillar-item">
-							<h3>Hardware-tiered memory</h3>
-							<p>
-								Keel calculates sensible <code>.wslconfig</code> RAM and swap defaults from your
-								machine hardware and includes one-click VHDX compaction.
-							</p>
 						</div>
 					</div>
 				</div>
@@ -432,7 +387,7 @@
 					<div class="section-header">
 						<h2 id="compare-heading" class="section-title">What changes when you use Keel.</h2>
 						<p class="section-sub">
-							Direct comparison between Keel and Docker Desktop on Windows.
+							Real resource savings and built-in tools compared with Docker Desktop on Windows.
 						</p>
 					</div>
 
@@ -456,29 +411,34 @@
 							</thead>
 							<tbody>
 								<tr>
+									<td>Desktop App Memory (RAM)</td>
+									<td class="compare-col-keel">~45 MB idle (native WebView2, zero Electron)</td>
+									<td class="compare-col-muted">500 MB - 1.5 GB+ (Electron Chromium)</td>
+								</tr>
+								<tr>
 									<td>Windows Installer Size</td>
 									<td class="compare-col-keel">4.97 MB (.exe) / 7.18 MB (.msi)</td>
 									<td class="compare-col-muted">~500 MB+ installer</td>
 								</tr>
 								<tr>
-									<td>Desktop UI Architecture</td>
-									<td class="compare-col-keel">Rust backend + Tauri WebView2</td>
-									<td class="compare-col-muted">Bundled Electron Chromium</td>
+									<td>WSL2 RAM &amp; Disk Reclaim</td>
+									<td class="compare-col-keel">Auto-tuned .wslconfig, idle sleep &amp; 1-click VHDX compact</td>
+									<td class="compare-col-muted">Manual config &amp; CLI compaction</td>
 								</tr>
 								<tr>
 									<td>Built-in Database Studio</td>
-									<td class="compare-col-keel">7 engines (SQL, MongoDB, Redis, Turso)</td>
-									<td class="compare-col-muted">None (requires separate clients)</td>
+									<td class="compare-col-keel">7 engines included (SQL, MongoDB, Redis, Turso)</td>
+									<td class="compare-col-muted">None (requires separate GUI tools)</td>
 								</tr>
 								<tr>
 									<td>Port Conflict Detection</td>
-									<td class="compare-col-keel">Built-in Host + WSL2 + Docker Radar</td>
+									<td class="compare-col-keel">Live Dev Radar (Windows + WSL2 + Docker) + 1-click remap</td>
 									<td class="compare-col-muted">None (manual netstat / CLI)</td>
 								</tr>
 								<tr>
-									<td>WSL2 Disk &amp; Memory Hygiene</td>
-									<td class="compare-col-keel">Hardware-tiered .wslconfig + VHDX compact</td>
-									<td class="compare-col-muted">Manual config &amp; CLI commands</td>
+									<td>Account &amp; License</td>
+									<td class="compare-col-keel">Free, no sign-in required (100% offline)</td>
+									<td class="compare-col-muted">Account &amp; paid commercial tiers</td>
 								</tr>
 							</tbody>
 						</table>
@@ -529,60 +489,6 @@
 							Lightweight Alpine WSL2 container engine, Dev Radar, and 7-engine database studio for
 							Windows.
 						</p>
-						<div class="footer-controls">
-							<div class="footer-theme-group" role="group" aria-label="Color theme">
-								<button
-									type="button"
-									class="footer-theme-btn"
-									data-theme-choice="light"
-									aria-pressed="true"
-								>
-									<svg
-										width="13"
-										height="13"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										stroke-width="2"
-										stroke-linecap="round"
-										stroke-linejoin="round"
-										aria-hidden="true"
-									>
-										<circle cx="12" cy="12" r="4" />
-										<path d="M12 2v2" />
-										<path d="M12 20v2" />
-										<path d="m4.93 4.93 1.41 1.41" />
-										<path d="m17.66 17.66 1.41 1.41" />
-										<path d="M2 12h2" />
-										<path d="M20 12h2" />
-										<path d="m6.34 17.66-1.41 1.41" />
-										<path d="m19.07 4.93-1.41 1.41" />
-									</svg>
-									<span>Light</span>
-								</button>
-								<button
-									type="button"
-									class="footer-theme-btn"
-									data-theme-choice="dark"
-									aria-pressed="false"
-								>
-									<svg
-										width="13"
-										height="13"
-										viewBox="0 0 24 24"
-										fill="none"
-										stroke="currentColor"
-										stroke-width="2"
-										stroke-linecap="round"
-										stroke-linejoin="round"
-										aria-hidden="true"
-									>
-										<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-									</svg>
-									<span>Dark</span>
-								</button>
-							</div>
-						</div>
 					</div>
 
 					<div class="footer-col">
