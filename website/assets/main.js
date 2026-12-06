@@ -152,21 +152,22 @@
 		updatePlayButton(!userPaused);
 	}
 
-	// Cardless Interactive 3-Column Architecture Tree
+	// Monochrome Windows Execution Architecture Tree
 	const treeStage = document.querySelector('[data-tree-stage]');
 	const treeWires = document.querySelector('[data-tree-wires]');
 	const TREE_EDGES = [
-		['cli', 'pipe'],
-		['ide', 'studio'],
-		['ide', 'radar'],
-		['browser', 'radar'],
-		['pipe', 'dockerd'],
-		['pipe', 'containers'],
-		['studio', 'dbs'],
-		['radar', 'dockerd'],
-		['radar', 'hygiene']
+		['cli', 'bridge'],
+		['cli', 'keel'],
+		['apps', 'bridge'],
+		['fs', 'keel'],
+		['keel', 'alpine'],
+		['keel', 'dockerd'],
+		['bridge', 'dockerd'],
+		['bridge', 'services'],
+		['resource', 'alpine'],
+		['resource', 'vhdx']
 	];
-	let activeNodeSet = new Set(['cli', 'pipe', 'dockerd', 'containers']);
+	let activeNodeSet = new Set(['cli', 'keel', 'bridge', 'alpine', 'dockerd']);
 
 	function computeActiveSet(nodeId) {
 		const next = new Set([nodeId]);
