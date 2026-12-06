@@ -146,7 +146,7 @@
 			<a class="mobile-drawer-link" href="#showcase">Showcase</a>
 			<a class="mobile-drawer-link" href="#architecture">How It Works</a>
 			<a class="mobile-drawer-link" href="#compare">Compare</a>
-			<a class="mobile-drawer-link" href="./docs/">Docs (Coming soon)</a>
+			<a class="mobile-drawer-link" href="./docs/">Docs</a>
 			<a
 				class="mobile-drawer-link"
 				href="https://github.com/ifnuu01/Keel"
@@ -351,6 +351,10 @@
 							</button>
 						</div>
 					</div>
+
+					<div class="tree-footer-link">
+						<a href="./docs/#architecture">Read the full architecture guide -&gt;</a>
+					</div>
 				</div>
 			</section>
 
@@ -413,133 +417,145 @@
 									<td class="compare-col-keel">Live Dev Radar (Windows + WSL2 + Docker) + 1-click remap</td>
 									<td class="compare-col-muted">None (manual netstat / CLI)</td>
 								</tr>
+								<tr>
+									<td>WSL2 Distro Isolation</td>
+									<td class="compare-col-keel">Dedicated keel-wsl Alpine distro (other WSL untouched)</td>
+									<td class="compare-col-muted">Creates multiple docker-desktop distros</td>
+								</tr>
+								<tr>
+									<td>Container Logs &amp; Shell</td>
+									<td class="compare-col-keel">1,000-line ring buffer (50ms ticks) + inline PTY shell</td>
+									<td class="compare-col-muted">Heavy log rendering &amp; separate CLI window</td>
+								</tr>
 							</tbody>
 						</table>
 					</div>
 				</div>
 			</section>
 
-			<!-- 5. Clean Notion-Style Final CTA -->
-			<section id="download" class="cta-section" aria-labelledby="download-heading">
-				<div class="container-narrow">
-					<div class="cta-card">
-						<h2 id="download-heading">Try Keel on Windows today.</h2>
-						<div class="cta-actions">
-							<a
-								class="btn btn-primary"
-								href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
-							>
-								Download for Windows
-							</a>
-							<a
-								class="btn btn-secondary"
-								href="https://github.com/ifnuu01/Keel/releases/tag/v0.1.0"
-								target="_blank"
-								rel="noopener noreferrer"
-							>
-								All releases
-							</a>
-						</div>
-					</div>
-				</div>
-			</section>
-		</main>
-
-		<!-- Notion-Style Multi-Column Footer -->
-		<footer class="site-footer">
-			<div class="container">
-				<div class="footer-grid">
-					<div class="footer-brand">
-						<a class="footer-brand-lockup" href="#top" aria-label="Keel back to top">
-							<svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-								<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
-								<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
-								<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
-							</svg>
-							<span>Keel</span>
-						</a>
-						<p class="footer-brand-desc">
-							Lightweight Alpine WSL2 container engine, Dev Radar, and built-in database studio for
-							Windows.
-						</p>
-					</div>
-
-					<div class="footer-col">
-						<h4>Product</h4>
-						<ul>
-							<li><a href="#showcase">Showcase</a></li>
-							<li><a href="#architecture">How It Works</a></li>
-							<li><a href="#compare">Compare</a></li>
-							<li><a href="#download">Download</a></li>
-						</ul>
-					</div>
-
-					<div class="footer-col">
-						<h4>Download</h4>
-						<ul>
-							<li>
+			<!-- 5. Full-Viewport Notion Finale (CTA + Footer) -->
+			<div class="bottom-stage">
+				<section id="download" class="cta-section" aria-labelledby="download-heading">
+					<div class="container-narrow">
+						<div class="cta-card">
+							<h2 id="download-heading">Try Keel on Windows today.</h2>
+							<div class="cta-actions">
 								<a
+									class="btn btn-primary"
 									href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
 								>
-									Windows Setup (.exe)
+									Download for Windows
 								</a>
-							</li>
-							<li>
 								<a
-									href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64_en-US.msi"
-								>
-									Windows MSI (.msi)
-								</a>
-							</li>
-							<li>
-								<a href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/keel.exe">
-									Portable Binary
-								</a>
-							</li>
-							<li>
-								<a
+									class="btn btn-secondary"
 									href="https://github.com/ifnuu01/Keel/releases/tag/v0.1.0"
 									target="_blank"
 									rel="noopener noreferrer"
 								>
-									Release Notes
+									All releases
 								</a>
-							</li>
-						</ul>
+							</div>
+						</div>
 					</div>
+				</section>
 
-					<div class="footer-col">
-						<h4>Resources</h4>
-						<ul>
-							<li><a href="./docs/">Documentation (Soon)</a></li>
-							<li>
-								<a
-									href="https://github.com/ifnuu01/Keel"
-									target="_blank"
-									rel="noopener noreferrer"
-								>
-									GitHub Repository
+				<!-- Notion-Style Multi-Column Footer -->
+				<footer class="site-footer">
+					<div class="container">
+						<div class="footer-grid">
+							<div class="footer-brand">
+								<a class="footer-brand-lockup" href="#top" aria-label="Keel back to top">
+									<svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+										<path d="M12 3.2L17.8 6.4L12 9.6L6.2 6.4L12 3.2Z" />
+										<path d="M3 8.6L10.9 13V20.8L5.1 14.5L3 8.6Z" />
+										<path d="M21 8.6L13.1 13V20.8L18.9 14.5L21 8.6Z" />
+									</svg>
+									<span>Keel</span>
 								</a>
-							</li>
-							<li>
-								<a
-									href="https://github.com/ifnuu01/Keel/issues"
-									target="_blank"
-									rel="noopener noreferrer"
-								>
-									Report an Issue
-								</a>
-							</li>
-						</ul>
+								<p class="footer-brand-desc">
+									Lightweight Alpine WSL2 container engine, Dev Radar, and built-in database studio for
+									Windows.
+								</p>
+							</div>
+
+							<div class="footer-col">
+								<h4>Product</h4>
+								<ul>
+									<li><a href="#showcase">Showcase</a></li>
+									<li><a href="#architecture">How It Works</a></li>
+									<li><a href="#compare">Compare</a></li>
+									<li><a href="#download">Download</a></li>
+								</ul>
+							</div>
+
+							<div class="footer-col">
+								<h4>Download</h4>
+								<ul>
+									<li>
+										<a
+											href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64-setup.exe"
+										>
+											Windows Setup (.exe)
+										</a>
+									</li>
+									<li>
+										<a
+											href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/Keel_0.1.0_x64_en-US.msi"
+										>
+											Windows MSI (.msi)
+										</a>
+									</li>
+									<li>
+										<a href="https://github.com/ifnuu01/Keel/releases/download/v0.1.0/keel.exe">
+											Portable Binary
+										</a>
+									</li>
+									<li>
+										<a
+											href="https://github.com/ifnuu01/Keel/releases/tag/v0.1.0"
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											Release Notes
+										</a>
+									</li>
+								</ul>
+							</div>
+
+							<div class="footer-col">
+								<h4>Resources</h4>
+								<ul>
+									<li><a href="./docs/">Documentation</a></li>
+									<li>
+										<a
+											href="https://github.com/ifnuu01/Keel"
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											GitHub Repository
+										</a>
+									</li>
+									<li>
+										<a
+											href="https://github.com/ifnuu01/Keel/issues"
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											Report an Issue
+										</a>
+									</li>
+								</ul>
+							</div>
+						</div>
+
+						<div class="footer-bottom">
+							<span>© 2026 Keel</span>
+							<span>Built for Windows 10/11 x64</span>
+						</div>
 					</div>
-				</div>
-
-				<div class="footer-bottom">
-					<span>© 2026 Keel</span>
-					<span>Built for Windows 10/11 x64</span>
-				</div>
+				</footer>
 			</div>
-		</footer>
+		</main>
 
 		<script src="./assets/main.js"></script>
 	</body>
