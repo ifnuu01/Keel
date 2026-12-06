@@ -642,7 +642,80 @@ html.dark .tree-icon {
 	}
 	.tree-stage {
 		grid-template-columns: 1fr;
-		gap: 28px;
+		gap: 0;
+		padding: 8px 0 4px;
+		max-width: 520px;
+	}
+	.tree-col {
+		position: relative;
+		padding: 0 0 28px 26px;
+		gap: 8px;
+	}
+	.tree-col:last-child {
+		padding-bottom: 4px;
+	}
+	.tree-col::before {
+		content: '';
+		position: absolute;
+		left: 8px;
+		top: 10px;
+		bottom: 0;
+		width: 1.5px;
+		background: var(--tree-wire);
+	}
+	.tree-col:last-child::before {
+		bottom: 24px;
+	}
+	.tree-col:not(:last-child)::after {
+		content: '';
+		position: absolute;
+		left: 4.5px;
+		bottom: 8px;
+		width: 8px;
+		height: 8px;
+		border-right: 1.5px solid var(--tree-wire-active);
+		border-bottom: 1.5px solid var(--tree-wire-active);
+		transform: rotate(45deg);
+		opacity: 0.7;
+	}
+	.tree-col-head {
+		position: relative;
+		padding: 2px 0 6px;
+		font-size: 12.5px;
+		font-weight: 700;
+		color: var(--text);
+	}
+	.tree-col-head::before {
+		content: '';
+		position: absolute;
+		left: -22px;
+		top: 6px;
+		width: 9px;
+		height: 9px;
+		border-radius: 999px;
+		background: var(--text);
+		box-shadow: 0 0 0 3px var(--bg);
+	}
+	.tree-item {
+		position: relative;
+		padding: 10px 13px;
+	}
+	.tree-item::before {
+		content: '';
+		position: absolute;
+		left: -18px;
+		top: 50%;
+		width: 18px;
+		height: 1.5px;
+		background: var(--tree-wire);
+		transition: background-color 160ms ease, height 160ms ease;
+	}
+	.tree-item.is-active::before {
+		background: var(--tree-wire-active);
+		height: 2px;
+	}
+	.tree-sub {
+		white-space: normal;
 	}
 }
 
