@@ -29,11 +29,6 @@
 				moon.style.display = isDark ? 'none' : 'block';
 			}
 		});
-
-		document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
-			const choice = btn.getAttribute('data-theme-choice');
-			btn.setAttribute('aria-pressed', String(choice === theme));
-		});
 	}
 
 	function setTheme(theme) {
@@ -52,13 +47,6 @@
 		btn.addEventListener('click', () => {
 			const next = root.classList.contains('dark') ? 'light' : 'dark';
 			setTheme(next);
-		});
-	});
-
-	document.querySelectorAll('[data-theme-choice]').forEach((btn) => {
-		btn.addEventListener('click', () => {
-			const choice = btn.getAttribute('data-theme-choice');
-			if (choice === 'light' || choice === 'dark') setTheme(choice);
 		});
 	});
 
@@ -162,67 +150,5 @@
 		}
 
 		updatePlayButton(!userPaused);
-	}
-
-	// Horizontal Left-to-Right SVG Cubic Bezier Wires (Bridgeplay Flow)
-	const graphStage = document.querySelector('[data-node-graph]');
-	const wiresSvg = document.querySelector('[data-node-wires]');
-	const WIRE_EDGES = [
-		{ from: 'cli-out', to: 'keel-in', active: true },
-		{ from: 'ide-out', to: 'keel-in', active: false },
-		{ from: 'keel-out', to: 'pipe-in', active: true },
-		{ from: 'keel-out', to: 'studio-in', active: true },
-		{ from: 'keel-out', to: 'radar-in', active: false },
-		{ from: 'pipe-out', to: 'wsl-in', active: true },
-		{ from: 'studio-out', to: 'dbs-in', active: true },
-		{ from: 'radar-out', to: 'wsl-in', active: false }
-	];
-
-	function drawWires() {
-		if (!graphStage || !wiresSvg) return;
-		if (window.innerWidth <= 1024) {
-			wiresSvg.innerHTML = '';
-			return;
-		}
-		const stageRect = graphStage.getBoundingClientRect();
-		if (stageRect.width === 0 || stageRect.height === 0) return;
-
-		wiresSvg.setAttribute('viewBox', `0 0 ${stageRect.width} ${stageRect.height}`);
-		wiresSvg.setAttribute('width', String(stageRect.width));
-		wiresSvg.setAttribute('height', String(stageRect.height));
-
-		const markup = [];
-		for (const edge of WIRE_EDGES) {
-			const fromEl = graphStage.querySelector(`[data-port="${edge.from}"]`);
-			const toEl = graphStage.querySelector(`[data-port="${edge.to}"]`);
-			if (!fromEl || !toEl) continue;
-
-			const fRect = fromEl.getBoundingClientRect();
-			const tRect = toEl.getBoundingClientRect();
-			const x1 = fRect.left - stageRect.left + fRect.width / 2;
-			const y1 = fRect.top - stageRect.top + fRect.height / 2;
-			const x2 = tRect.left - stageRect.left + tRect.width / 2;
-			const y2 = tRect.top - stageRect.top + tRect.height / 2;
-			const dx = Math.max(24, (x2 - x1) * 0.5);
-
-			const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-			markup.push(`<path class="wire-base" d="${d}" />`);
-			if (edge.active) {
-				markup.push(`<path class="wire-pulse" d="${d}" />`);
-			}
-		}
-		wiresSvg.innerHTML = markup.join('');
-	}
-
-	if (graphStage && wiresSvg) {
-		requestAnimationFrame(drawWires);
-		window.addEventListener('resize', drawWires);
-		if ('ResizeObserver' in window) {
-			const ro = new ResizeObserver(drawWires);
-			ro.observe(graphStage);
-		}
-		if (document.fonts && document.fonts.ready) {
-			document.fonts.ready.then(drawWires).catch(() => {});
-		}
 	}
 })();

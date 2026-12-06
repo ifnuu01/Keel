@@ -494,20 +494,12 @@ button:disabled {
 }
 
 /* ==========================================================================
-   Section 3: Horizontal Left-to-Right Node Graph (Bridgeplay Flow)
+   Section 3: Editorial Bento Canvas (Notion Style)
    ========================================================================== */
 .architecture-section {
 	padding: 88px 0;
-	background: var(--bg-band);
-	border-top: 1px solid var(--border);
-	border-bottom: 1px solid var(--border);
-}
-
-.arch-container {
-	width: 100%;
-	max-width: 1260px;
-	margin-inline: auto;
-	padding-inline: 24px;
+	background: var(--bg);
+	border: 0;
 }
 
 .section-header {
@@ -532,220 +524,221 @@ button:disabled {
 	color: var(--text-secondary);
 }
 
-.node-graph-stage {
-	position: relative;
-	padding: 8px 0;
-	background: transparent;
-	border: 0;
-	box-shadow: none;
-	display: grid;
-	grid-template-columns: 0.95fr 1.12fr 1.02fr 0.95fr;
-	gap: 44px;
-	align-items: center;
-}
-
-.node-wires {
-	position: absolute;
-	inset: 0;
-	width: 100%;
-	height: 100%;
-	pointer-events: none;
-	z-index: 1;
-}
-
-.wire-base {
-	fill: none;
-	stroke: var(--graph-wire);
-	stroke-width: 1.35;
-}
-
-.wire-pulse {
-	fill: none;
-	stroke: var(--graph-wire-active);
-	stroke-width: 1.85;
-	stroke-linecap: round;
-	stroke-dasharray: 18 190;
-	animation: wireFlow 4.2s linear infinite;
-}
-
-@keyframes wireFlow {
-	from {
-		stroke-dashoffset: 208;
-	}
-	to {
-		stroke-dashoffset: 0;
-	}
-}
-
-.graph-col {
-	position: relative;
-	z-index: 2;
+.bento-grid {
 	display: flex;
 	flex-direction: column;
-	gap: 16px;
+	gap: 20px;
 }
 
-.col-label {
-	padding-left: 2px;
-	font-family: var(--font-sans);
+.bento-row-a {
+	display: grid;
+	grid-template-columns: 1.32fr 1fr;
+	gap: 20px;
+}
+
+.bento-row-b {
+	display: grid;
+	grid-template-columns: 1fr 1.32fr;
+	gap: 20px;
+}
+
+.bento-card {
+	background: var(--bg-band);
+	border: 1px solid transparent;
+	border-radius: 20px;
+	padding: 30px;
+	display: flex;
+	flex-direction: column;
+	justify-content: space-between;
+	gap: 24px;
+}
+
+html.dark .bento-card {
+	background: #1c1f27;
+	border-color: var(--border);
+}
+
+.bento-copy h3 {
+	margin: 0 0 10px;
+	font-size: 20px;
+	font-weight: 700;
+	letter-spacing: -0.02em;
+	color: var(--text);
+}
+
+.bento-copy p {
+	margin: 0;
+	font-size: 14.5px;
+	line-height: 1.58;
+	color: var(--text-secondary);
+}
+
+.bento-copy code {
+	font-family: var(--font-mono);
 	font-size: 12.5px;
+	padding: 1px 6px;
+	border-radius: 5px;
+	background: var(--bg-surface);
+	border: 1px solid var(--border);
+}
+
+.bento-panel {
+	background: var(--bg-surface);
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	padding: 16px 18px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.bento-term-line {
+	display: grid;
+	grid-template-columns: 1fr 1.1fr auto;
+	gap: 12px;
+	font-family: var(--font-mono);
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+
+.bento-term-cmd {
+	display: block;
 	font-weight: 600;
-	letter-spacing: -0.01em;
+	color: var(--text);
+	padding-bottom: 6px;
+	border-bottom: 1px solid var(--border);
+}
+
+.bento-panel-foot {
+	margin-top: 2px;
+	padding-top: 10px;
+	border-top: 1px solid var(--border);
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	font-size: 12px;
 	color: var(--text-muted);
 }
 
-.col-label-inline {
-	padding-left: 0;
-	margin-bottom: 2px;
+.bento-status-ok {
+	font-weight: 600;
+	color: var(--text);
 }
 
-.gnode {
-	position: relative;
-	padding: 16px 18px;
-	border-radius: 14px;
-	border: 1px solid var(--border);
-	background: var(--graph-node-bg);
-	box-shadow: var(--graph-node-shadow);
+.bento-meter-row {
 	display: flex;
 	flex-direction: column;
 	gap: 6px;
 }
 
-.gnode-focal {
-	border: 1.5px solid var(--accent-border);
-	padding: 18px 20px;
-}
-
-.gnode-focal-head {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	margin-bottom: 2px;
-}
-
-.gnode-dashed {
-	border-style: dashed;
-	border-color: var(--border-dashed);
-	box-shadow: none;
-	gap: 8px;
-}
-
-.gnode-title {
-	margin: 0;
-	font-size: 15px;
-	font-weight: 700;
-	letter-spacing: -0.015em;
-	color: var(--text);
-}
-
-.gnode-desc {
-	margin: 0;
-	font-size: 13px;
-	line-height: 1.48;
-	color: var(--text-secondary);
-}
-
-.gnode-tag {
-	margin-top: 2px;
-	font-family: var(--font-sans);
-	font-size: 11.5px;
-	font-weight: 500;
-	color: var(--text-muted);
-}
-
-.built-on-list {
-	list-style: none;
-	margin: 0;
-	padding: 0;
-	display: flex;
-	flex-direction: column;
-	gap: 7px;
-}
-
-.built-on-row {
+.bento-meter-head {
 	display: flex;
 	align-items: baseline;
 	justify-content: space-between;
-	gap: 10px;
 	font-size: 12.5px;
 }
 
-.built-on-name {
+.bento-meter-label {
+	color: var(--text-secondary);
+	font-weight: 500;
+}
+
+.bento-meter-val {
+	font-family: var(--font-mono);
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--text);
 }
 
-.built-on-meta {
+.bento-meter-track {
+	height: 8px;
+	border-radius: 9999px;
+	background: var(--bg-pill);
+	overflow: hidden;
+}
+
+.bento-meter-fill {
+	height: 100%;
+	border-radius: 9999px;
+}
+
+.bento-meter-fill.is-keel {
+	background: var(--text);
+}
+
+.bento-meter-fill.is-muted {
+	background: var(--border-strong);
+}
+
+.bento-radar-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.bento-radar-title {
+	font-size: 13.5px;
+	font-weight: 600;
+	color: var(--text);
+}
+
+.bento-radar-sub {
+	font-family: var(--font-mono);
 	font-size: 11.5px;
 	color: var(--text-muted);
+	margin-top: 2px;
 }
 
-.port-dot {
-	position: absolute;
-	width: 9px;
-	height: 9px;
+.bento-pill {
+	padding: 5px 12px;
 	border-radius: 9999px;
-	background: var(--graph-node-bg);
-	border: 1.5px solid var(--border-strong);
-	z-index: 3;
+	background: var(--bg-pill);
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text);
+	white-space: nowrap;
 }
 
-.port-left {
-	left: -5px;
-	top: 50%;
-	transform: translateY(-50%);
+.bento-chip-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
 }
 
-.port-right {
-	right: -5px;
-	top: 50%;
-	transform: translateY(-50%);
-}
-
-.port-focal {
-	border-color: var(--accent);
-}
-
-.pillars-row {
-	margin-top: 56px;
-	display: grid;
-	grid-template-columns: repeat(3, minmax(0, 1fr));
-	gap: 28px;
-}
-
-.pillar-item h3 {
-	margin: 0 0 6px;
-	font-size: 16px;
-	font-weight: 700;
-	letter-spacing: -0.015em;
-}
-
-.pillar-item p {
-	margin: 0;
-	font-size: 14.5px;
-	line-height: 1.55;
+.bento-chip {
+	padding: 4px 10px;
+	border-radius: 9999px;
+	background: var(--bg-pill);
+	font-size: 12px;
+	font-weight: 500;
 	color: var(--text-secondary);
 }
 
-.pillar-item code {
+.bento-json-box {
+	padding: 10px 12px;
+	border-radius: 8px;
+	background: var(--bg-band);
 	font-family: var(--font-mono);
-	font-size: 12.5px;
-	padding: 1px 5px;
-	border-radius: 4px;
-	background: var(--bg-pill);
+	font-size: 11.5px;
+	line-height: 1.5;
+	color: var(--text-secondary);
+	overflow-x: auto;
 }
 
-@media (max-width: 1024px) {
-	.node-wires,
-	.port-dot {
-		display: none;
-	}
-	.node-graph-stage {
+.bento-json-key {
+	font-weight: 600;
+	color: var(--text);
+}
+
+@media (max-width: 860px) {
+	.bento-row-a,
+	.bento-row-b {
 		grid-template-columns: 1fr;
-		gap: 24px;
 	}
-	.pillars-row {
-		grid-template-columns: 1fr;
+	.bento-card {
+		padding: 24px;
 	}
 }
 
@@ -808,26 +801,26 @@ button:disabled {
 }
 
 /* ==========================================================================
-   Section 5: Clean Notion-Style Final CTA
+   Section 5: Seamless Notion-Style Final CTA
    ========================================================================== */
 .cta-section {
-	padding: 96px 0;
-	background: var(--bg-band);
-	border-top: 1px solid var(--border);
+	padding: 132px 0 96px;
+	background: var(--bg);
+	border-top: 0;
 	text-align: center;
 }
 
 .cta-card {
-	max-width: 720px;
+	max-width: 760px;
 	margin-inline: auto;
 }
 
 .cta-card h2 {
 	margin: 0 0 28px;
-	font-size: clamp(2.1rem, 4vw, 3.2rem);
+	font-size: clamp(2.5rem, 4.8vw, 3.85rem);
 	font-weight: 800;
-	letter-spacing: -0.032em;
-	line-height: 1.1;
+	letter-spacing: -0.034em;
+	line-height: 1.08;
 }
 
 .cta-actions {
@@ -839,12 +832,12 @@ button:disabled {
 }
 
 /* ==========================================================================
-   Notion-Style Multi-Column Footer (Larger Lockup + Flat Theme Switcher)
+   Notion-Style Multi-Column Footer (Seamless Bottom)
    ========================================================================== */
 .site-footer {
-	border-top: 1px solid var(--border);
+	border-top: 0;
 	background: var(--bg);
-	padding: 56px 0 44px;
+	padding: 44px 0 52px;
 }
 
 .footer-grid {
@@ -856,7 +849,8 @@ button:disabled {
 .footer-brand {
 	display: flex;
 	flex-direction: column;
-	gap: 14px;
+	justify-content: space-between;
+	gap: 28px;
 }
 
 .footer-brand-lockup {
@@ -873,56 +867,14 @@ button:disabled {
 	max-width: 260px;
 	font-size: 13.5px;
 	line-height: 1.55;
-	color: var(--text-secondary);
-}
-
-.footer-controls {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	flex-wrap: wrap;
-}
-
-.footer-theme-group {
-	display: inline-flex;
-	align-items: center;
-	gap: 2px;
-	padding: 3px;
-	border-radius: 9999px;
-	border: 1px solid var(--border);
-	background: transparent;
-}
-
-.footer-theme-btn {
-	display: inline-flex;
-	align-items: center;
-	gap: 5px;
-	min-height: 28px;
-	padding: 4px 12px;
-	border-radius: 9999px;
-	border: 0;
-	background: transparent;
 	color: var(--text-muted);
-	font-size: 12.5px;
-	font-weight: 600;
-	transition: background-color 140ms ease, color 140ms ease;
-}
-
-.footer-theme-btn:hover {
-	color: var(--text);
-}
-
-.footer-theme-btn[aria-pressed='true'] {
-	background: var(--bg-pill);
-	color: var(--text);
-	box-shadow: none;
 }
 
 .footer-col h4 {
-	margin: 0 0 12px;
-	font-size: 13px;
-	font-weight: 700;
-	color: var(--text);
+	margin: 0 0 14px;
+	font-size: 12.5px;
+	font-weight: 500;
+	color: var(--text-muted);
 }
 
 .footer-col ul {
@@ -931,27 +883,28 @@ button:disabled {
 	padding: 0;
 	display: flex;
 	flex-direction: column;
-	gap: 8px;
+	gap: 10px;
 }
 
 .footer-col a {
-	font-size: 13.5px;
-	color: var(--text-secondary);
+	font-size: 14px;
+	font-weight: 500;
+	color: var(--text);
 	display: inline-flex;
 	align-items: center;
 	gap: 6px;
 }
 
 .footer-col a:hover {
-	color: var(--text);
+	opacity: 0.72;
 	text-decoration: underline;
 	text-underline-offset: 3px;
 }
 
 .footer-bottom {
-	margin-top: 40px;
-	padding-top: 20px;
-	border-top: 1px solid var(--border);
+	margin-top: 56px;
+	padding-top: 0;
+	border-top: 0;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
