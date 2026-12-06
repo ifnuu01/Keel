@@ -103,32 +103,9 @@
 		});
 	}
 
-	// Notion-Style Rounded Canvas Video Showcase
-	const CLIPS = {
-		containers: {
-			src: './assets/media/containers-demo.webm',
-			poster: './assets/media/containers-poster.png',
-			caption:
-				"Inspect running Alpine WSL2 containers, launch an inline PTY shell, and run docker ps through Keel's Named Pipe bridge."
-		},
-		databases: {
-			src: './assets/media/databases-demo.webm',
-			poster: './assets/media/databases-poster.png',
-			caption:
-				'Browse MongoDB store_db in default JSON cards, run mongosh queries with one-click templates, and switch to Redis db0 instantaneously.'
-		},
-		radar: {
-			src: './assets/media/radar-logs-demo.webm',
-			poster: './assets/media/radar-logs-poster.png',
-			caption:
-				'Spot port collisions between host Windows tools and Docker containers, then stream structured container logs capped cleanly at 1,000 lines.'
-		}
-	};
-
+	// Single Clean Notion Showcase Video Controls
 	const videoEl = document.querySelector('[data-demo-video]');
 	const playBtn = document.querySelector('[data-playback-toggle]');
-	const captionEl = document.querySelector('[data-showcase-caption]');
-	const tabButtons = Array.from(document.querySelectorAll('[data-demo-tab]'));
 	const reducedMotion =
 		window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 	let userPaused = reducedMotion;
@@ -147,53 +124,10 @@
 		}
 	}
 
-	function selectDemoTab(key) {
-		const clip = CLIPS[key];
-		if (!clip || !videoEl) return;
-
-		tabButtons.forEach((btn) => {
-			btn.setAttribute('aria-selected', String(btn.getAttribute('data-demo-tab') === key));
-		});
-
-		if (captionEl) captionEl.textContent = clip.caption;
-
-		videoEl.setAttribute('poster', clip.poster);
-		if (videoEl.getAttribute('src') !== clip.src) {
-			videoEl.setAttribute('src', clip.src);
-			videoEl.load();
-		}
-
-		if (!userPaused) {
-			const playPromise = videoEl.play();
-			if (playPromise && typeof playPromise.catch === 'function') {
-				playPromise.catch(() => {
-					updatePlayButton(false);
-				});
-			}
-			updatePlayButton(true);
-		} else {
+	if (videoEl) {
+		if (reducedMotion) {
 			videoEl.pause();
-			updatePlayButton(false);
 		}
-	}
-
-	if (videoEl && tabButtons.length > 0) {
-		tabButtons.forEach((btn, idx) => {
-			btn.addEventListener('click', () => {
-				const key = btn.getAttribute('data-demo-tab');
-				if (key) selectDemoTab(key);
-			});
-			btn.addEventListener('keydown', (e) => {
-				if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-					e.preventDefault();
-					const delta = e.key === 'ArrowRight' ? 1 : -1;
-					const nextBtn = tabButtons[(idx + delta + tabButtons.length) % tabButtons.length];
-					nextBtn.focus();
-					const key = nextBtn.getAttribute('data-demo-tab');
-					if (key) selectDemoTab(key);
-				}
-			});
-		});
 
 		if (playBtn) {
 			playBtn.addEventListener('click', () => {
@@ -230,15 +164,15 @@
 		updatePlayButton(!userPaused);
 	}
 
-	// Dynamic SVG Cubic Bezier Wires for Top-to-Bottom Floating Node Graph
+	// Horizontal Left-to-Right SVG Cubic Bezier Wires (Bridgeplay Flow)
 	const graphStage = document.querySelector('[data-node-graph]');
 	const wiresSvg = document.querySelector('[data-node-wires]');
 	const WIRE_EDGES = [
 		{ from: 'cli-out', to: 'keel-in', active: true },
 		{ from: 'ide-out', to: 'keel-in', active: false },
-		{ from: 'keel-out-left', to: 'pipe-in', active: true },
-		{ from: 'keel-out-mid', to: 'studio-in', active: true },
-		{ from: 'keel-out-right', to: 'radar-in', active: false },
+		{ from: 'keel-out', to: 'pipe-in', active: true },
+		{ from: 'keel-out', to: 'studio-in', active: true },
+		{ from: 'keel-out', to: 'radar-in', active: false },
 		{ from: 'pipe-out', to: 'wsl-in', active: true },
 		{ from: 'studio-out', to: 'dbs-in', active: true },
 		{ from: 'radar-out', to: 'wsl-in', active: false }
@@ -246,7 +180,7 @@
 
 	function drawWires() {
 		if (!graphStage || !wiresSvg) return;
-		if (window.innerWidth <= 860) {
+		if (window.innerWidth <= 1024) {
 			wiresSvg.innerHTML = '';
 			return;
 		}
@@ -269,9 +203,9 @@
 			const y1 = fRect.top - stageRect.top + fRect.height / 2;
 			const x2 = tRect.left - stageRect.left + tRect.width / 2;
 			const y2 = tRect.top - stageRect.top + tRect.height / 2;
-			const dy = Math.max(24, (y2 - y1) * 0.52);
+			const dx = Math.max(24, (x2 - x1) * 0.5);
 
-			const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + dy).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - dy).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+			const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
 			markup.push(`<path class="wire-base" d="${d}" />`);
 			if (edge.active) {
 				markup.push(`<path class="wire-pulse" d="${d}" />`);
