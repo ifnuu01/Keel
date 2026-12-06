@@ -149,6 +149,11 @@
 						</tbody>
 					</table>
 				</div>
+				<div class="docs-callout">
+					<strong>Download installers:</strong> Get the latest build from
+					<a href="https://github.com/ifnuu01/Keel/releases/latest" target="_blank" rel="noopener noreferrer">Download from GitHub Latest Release</a>
+					or browse <a href="https://github.com/ifnuu01/Keel/releases" target="_blank" rel="noopener noreferrer">All Releases</a>.
+				</div>
 				<h2 id="onboarding-wizard">First-run Onboarding Wizard</h2>
 				<p>When launching Keel for the first time, the Onboarding Wizard checks WSL2 availability, configures the <code>keel-wsl</code> Alpine runtime, and enables the Windows CLI shim automatically.</p>
 			`
@@ -223,12 +228,40 @@ docker ps</code></pre>
 		'images-volumes': {
 			group: 'Containers & Diagnostics',
 			title: 'Images, Volumes, Builds & Networks',
-			lead: 'Inspect local artifacts, prune unused layers, and manage registry logins.',
+			lead: 'Inspect local images, persistent volumes, Dockerfile build steps, BuildKit cache, and container networks in one place.',
 			html: `
-				<h2 id="images-builds">Images &amp; Builds</h2>
-				<p>Pull images by tag, push images to configured registries using stored Registry Profiles, build directly from a Dockerfile context, and clean up dangling build cache layers.</p>
-				<h2 id="volumes-networks">Volumes &amp; Networks</h2>
-				<p>Inspect persistent Docker volumes and bridge/custom networks alongside container attachment details and safe prune actions.</p>
+				<h2 id="images-registry">Images &amp; Registry Push/Pull</h2>
+				<p>View every image stored inside <code>keel-wsl</code> along with tag names, compressed disk size, creation timestamp, and whether a container actively references the image.</p>
+				<ul>
+					<li><strong>Pull &amp; Tag:</strong> Pull images directly by repository tag (such as <code>postgres:16-alpine</code>) or create additional local tags before pushing.</li>
+					<li><strong>Authenticated Push:</strong> Push images to Docker Hub, GitHub Container Registry (<code>ghcr.io</code>), or private registries using credentials stored in <strong>Settings &gt; Registry Profiles</strong>.</li>
+					<li><strong>Safe Prune:</strong> Identify dangling (<code>&lt;none&gt;</code>) or unused images cleanly without disturbing running stacks.</li>
+				</ul>
+				${shot('images', 'Keel Images screen showing tagged images, sizes, in-use status, and pull/prune controls', 'Images view with in-use protection, dangling detection, Pull Image, and Prune actions.')}
+
+				<h2 id="volumes-storage">Volumes &amp; Persistent Storage</h2>
+				<p>Docker volumes persist database tables and application files outside container lifecycles. Keel tracks mountpoints, drivers, estimated footprint, and live container attachments.</p>
+				<ul>
+					<li><strong>In-use protection:</strong> Volumes mounted by active containers (such as <code>keel_pg_data</code> or <code>keel_mongo_data</code>) are marked in use so accidental removal is prevented.</li>
+					<li><strong>Disk cleanup:</strong> Safely remove unattached legacy volumes before triggering VHDX compaction to reclaim NTFS storage.</li>
+				</ul>
+				${shot('volumes', 'Keel Volumes screen listing named persistent volumes and mountpoints', 'Volumes view tracking local persistent storage, mountpoints, and attachment state.')}
+
+				<h2 id="builds-cache">Builds &amp; BuildKit Cache</h2>
+				<p>Build container images straight from a local Dockerfile directory and inspect every step, cache hit, and BuildKit storage entry without leaving the app.</p>
+				<ul>
+					<li><strong>Step-by-step telemetry:</strong> Inspect individual build instructions, execution duration per layer, and whether BuildKit reused a cached layer.</li>
+					<li><strong>BuildKit cache control:</strong> Review <code>regular</code>, <code>source.local</code>, and <code>exec.cachemount</code> cache entries and prune stale build caches on demand.</li>
+				</ul>
+				${shot('builds', 'Keel Builds screen displaying Dockerfile build history, step timing, and BuildKit cache', 'Builds view with Build Image wizard, step timing breakdown, and BuildKit cache inspector.')}
+
+				<h2 id="networks-dns">Networks &amp; Container DNS</h2>
+				<p>Inspect default (<code>bridge</code>, <code>host</code>) and user-defined Compose networks alongside subnet CIDR ranges, gateways, and attached container IPv4 endpoints.</p>
+				<ul>
+					<li><strong>Custom bridge networks:</strong> Create isolated bridge networks so multi-container apps resolve peer services by container name via Docker DNS.</li>
+					<li><strong>Endpoint visibility:</strong> Verify which running containers share a subnet before debugging cross-service connectivity.</li>
+				</ul>
+				${shot('networks', 'Keel Networks screen displaying custom bridge subnets and attached container endpoints', 'Networks view showing bridge subnets, gateways, and active container IPv4 endpoints.')}
 			`
 		},
 		'dev-radar': {
@@ -251,20 +284,47 @@ docker ps</code></pre>
 				<h2 id="auto-discovery">Zero-config container discovery</h2>
 				<p>Whenever supported database containers start (PostgreSQL, MySQL, MariaDB, SQLite, Turso/libSQL, MongoDB, or Redis), Keel detects them automatically, checks container health/ports, and prepares connection pools with instant database switching.</p>
 				${shot('databases', 'Keel Database Studio inspecting MongoDB store_db.products JSON documents', 'Database Studio rendering structured MongoDB JSON document cards alongside collection navigation.')}
+				<h2 id="sql-preview">PostgreSQL &amp; SQL workspace</h2>
+				<p>Switch seamlessly between browsing live table rows, inspecting column schemas, and writing SQL queries inside the same Database Studio window.</p>
+				${shot('sql-postgres', 'Keel Database Studio connected to PostgreSQL app_prod displaying public.users rows', 'Database Studio connected to PostgreSQL (neon) browsing schemas, tables, and live row data.')}
 			`
 		},
 		'sql-databases': {
 			group: 'Database Studio',
 			title: 'SQL Databases',
-			lead: 'Run queries, browse schemas, and import data across PostgreSQL, MySQL, MariaDB, SQLite, and Turso.',
+			lead: 'Run queries, browse PostgreSQL/MySQL/SQLite schemas, inspect EXPLAIN plans, and import data in one native studio.',
 			html: `
 				<h2 id="supported-sql">Supported SQL engines</h2>
-				<p>Keel natively connects via async drivers to <strong>PostgreSQL</strong>, <strong>MySQL</strong>, <strong>MariaDB</strong>, local <strong>SQLite</strong> files, and <strong>Turso / libSQL</strong> (Hrana v2).</p>
+				<p>Keel natively connects via async drivers to five SQL engines with auto-discovery for running Docker containers plus saved manual connections (including TLS/SSL modes):</p>
+				<div class="docs-table-wrap">
+					<table class="docs-table">
+						<thead>
+							<tr><th>Engine</th><th>Default Port</th><th>Capabilities</th></tr>
+						</thead>
+						<tbody>
+							<tr><td><strong>PostgreSQL</strong></td><td><code>5432</code></td><td>Multi-schema tree, database switcher, EXPLAIN / ANALYZE, CSV/SQL import</td></tr>
+							<tr><td><strong>MySQL / MariaDB</strong></td><td><code>3306</code></td><td>Database switching, inline cell edits, DDL table builder, SQL dump runner</td></tr>
+							<tr><td><strong>SQLite</strong></td><td>Local file</td><td>Direct file browser, zero-server schema inspection &amp; SQL console</td></tr>
+							<tr><td><strong>Turso / libSQL</strong></td><td><code>8080</code> / HTTPS</td><td>Hrana v2 protocol support for local containers &amp; remote edge URLs</td></tr>
+						</tbody>
+					</table>
+				</div>
+
+				<h2 id="postgres-browser">PostgreSQL &amp; Table Browser</h2>
+				<p>Select any table or view from the schema sidebar to inspect column definitions, data types, primary key constraints, and paginated rows. Edit cell values inline, delete rows in bulk, filter columns, or export results to CSV.</p>
+				${shot('sql-postgres', 'Keel PostgreSQL Table Browser showing public.users data grid and schema tree', 'PostgreSQL Table Browser inspecting schemas, tables, column types, and paginated rows.')}
+
+				<h2 id="sql-console">Multi-Tab SQL Query Console</h2>
+				<p>Open dedicated query tabs (<code>Ctrl+T</code>) with schema-aware autocomplete for tables and columns, multi-statement execution, transaction mode toggles, and timing metrics.</p>
 				<ul>
-					<li><strong>Schema Inspector &amp; Table Browser:</strong> View columns, types, primary keys, and paginated table rows.</li>
-					<li><strong>Multi-tab Query Console:</strong> Write SQL with schema-aware autocomplete, query history, saved snippets, and EXPLAIN plan inspection.</li>
-					<li><strong>DDL &amp; Bulk Import:</strong> Create databases/tables and stream CSV or SQL dumps cleanly.</li>
+					<li><strong>EXPLAIN Plan Inspection:</strong> Switch to the Explain tab to analyze query cost and execution plans before deploying slow queries.</li>
+					<li><strong>History &amp; Snippets:</strong> Re-run recent queries from the history drawer or save reusable SQL snippets per engine.</li>
+					<li><strong>Destructive SQL Guard:</strong> Prompts confirmation before running <code>DROP</code>, <code>TRUNCATE</code>, or unfiltered <code>DELETE</code>/<code>UPDATE</code> statements.</li>
 				</ul>
+				${shot('sql-console', 'Keel SQL Console running a PostgreSQL SELECT query with execution metrics and result table', 'Multi-tab SQL Console showing syntax editor, Run Query execution bar, and structured result grid.')}
+
+				<h2 id="ddl-import">DDL &amp; Bulk Import</h2>
+				<p>Create or drop databases and tables directly from the sidebar, preview CSV column mappings before importing, or execute batched SQL dump scripts with atomic rollback or chunked commit modes.</p>
 			`
 		},
 		'mongodb-redis': {
@@ -272,38 +332,84 @@ docker ps</code></pre>
 			title: 'MongoDB & Redis',
 			lead: 'Explore documents with hybrid mongosh syntax and inspect Redis keys across db0 through db15.',
 			html: `
-				<h2 id="mongodb-hybrid">MongoDB hybrid console &amp; JSON cards</h2>
-				<p>Browse MongoDB collections in structured JSON cards by default, or switch to the Query Console to execute familiar <code>mongosh</code> expressions:</p>
-				<pre data-code-lang="javascript"><code>db.products.find({ category: "software" }).limit(25)</code></pre>
+				<h2 id="mongodb-hybrid">MongoDB JSON cards &amp; mongosh console</h2>
+				<p>Browse MongoDB collections in structured JSON cards by default, expand nested documents and arrays inline, or switch to the Query Console to execute familiar <code>mongosh</code> expressions:</p>
+				<pre data-code-lang="javascript"><code>db.products.find({ category: "software" }).limit(25)
+db.orders.aggregate([{ $match: { status: "paid" } }, { $count: "total" }])
+db.users.countDocuments({ active: true })</code></pre>
 				<p>For local Docker MongoDB and Redis containers, Keel uses local-first plaintext probing so connections establish reliably without TLS handshake stalls.</p>
+
 				<h2 id="redis-scanner">Redis key scanner (db0 - db15)</h2>
-				<p>Switch Redis logical databases (<code>0</code> through <code>15</code>) cleanly, scan keys without blocking, and inspect string, hash, list, set, and zset previews alongside TTL state.</p>
+				<p>Switch between logical Redis databases (<code>db0</code> through <code>db15</code>), filter patterns using non-blocking cursor <code>SCAN</code> pagination, and inspect live TTL alongside structured values:</p>
+				<div class="docs-table-wrap">
+					<table class="docs-table">
+						<thead>
+							<tr><th>Redis Type</th><th>Preview Support</th><th>Key Actions</th></tr>
+						</thead>
+						<tbody>
+							<tr><td><code>string</code></td><td>Formatted text / JSON detection</td><td>Inspect value, TTL, delete key</td></tr>
+							<tr><td><code>hash</code></td><td>Field / value pairs table</td><td>Search fields, inspect memory &amp; TTL</td></tr>
+							<tr><td><code>list</code> / <code>set</code> / <code>zset</code></td><td>Indexed items &amp; scores</td><td>Paginated inspection without blocking server</td></tr>
+						</tbody>
+					</table>
+				</div>
 			`
 		},
 		'settings-cli': {
 			group: 'Reference & Troubleshooting',
 			title: 'Settings & CLI Shim',
-			lead: 'Configure WSL2 memory presets, Docker CLI shim integration, and registry credentials.',
+			lead: 'Configure WSL2 memory limits, Tray WebView lifecycle, Docker CLI shim integration, and registry profiles.',
 			html: `
-				<h2 id="cli-shim">Docker CLI shim</h2>
-				<p>Keel exposes Docker API requests over Windows Named Pipe (<code>//./pipe/docker_engine</code>) so existing scripts, IDE integrations, and terminal commands require zero flags or socket overrides.</p>
-				<h2 id="registry-profiles">Registry profiles</h2>
-				<p>Authenticate to Docker Hub, GitHub Container Registry (<code>ghcr.io</code>), or private registries via Settings to authorize image pulls and pushes securely.</p>
+				<h2 id="settings-overview">Settings overview</h2>
+				<p>All engine tuning, Windows integration, and credential settings live inside Keel's Settings screen without hand-editing hidden dotfiles.</p>
+				${shot('settings', 'Keel Settings screen showing Appearance, Engine Mode, WSL2 Memory Limits, Tray lifecycle, and CLI Shim', 'Settings screen controlling Appearance, Engine Mode, .wslconfig RAM limits, Idle Sleep, VHDX Compaction, and Registry Logins.')}
+
+				<div class="docs-table-wrap">
+					<table class="docs-table">
+						<thead>
+							<tr><th>Setting</th><th>Options / Default</th><th>Purpose</th></tr>
+						</thead>
+						<tbody>
+							<tr><td><strong>Appearance</strong></td><td>Light / Dark / System</td><td>Synchronizes native titlebar and WebView2 theme immediately</td></tr>
+							<tr><td><strong>Engine Mode</strong></td><td><code>Keel Isolated</code> / <code>Auto Compatible</code></td><td>Prefer dedicated <code>keel-wsl</code> or attach to an existing Windows Docker pipe</td></tr>
+							<tr><td><strong>WSL2 Memory &amp; Swap</strong></td><td><code>2 GB</code> - <code>8 GB</code> (.wslconfig)</td><td>Hardware-tiered cap with <code>gradual</code>, <code>dropcache</code>, or <code>disabled</code> reclaim</td></tr>
+							<tr><td><strong>Automatic Idle Sleep</strong></td><td>Off / <code>10</code> / <code>15</code> / <code>30</code> / <code>60</code> min</td><td>Stops <code>keel-wsl</code> cleanly when 0 containers are running to drop VM RAM to 0</td></tr>
+							<tr><td><strong>Sparse VHD &amp; Compact</strong></td><td>Toggle + 1-click Compact VHDX</td><td>Shrinks unused blocks in <code>ext4.vhdx</code> back to Windows NTFS</td></tr>
+							<tr><td><strong>Tray Close Behavior</strong></td><td><code>Destroy WebView</code> / Hide Window</td><td>Unloads WebView2 UI on tray close (~0 MB UI RAM) while containers keep running</td></tr>
+						</tbody>
+					</table>
+				</div>
+
+				<h2 id="cli-shim">Docker CLI shim &amp; Context</h2>
+				<p>Keel exposes Docker API requests over Windows Named Pipe (<code>//./pipe/docker_engine</code>) and creates/activates a compatible Docker CLI context automatically so standard workflows work out of the box:</p>
+				<pre data-code-lang="powershell"><code>docker context ls
+docker info
+docker compose up -d</code></pre>
+
+				<h2 id="registry-profiles">Registry profiles &amp; Daemon config</h2>
+				<p>Sign in to Docker Hub, GitHub Container Registry (<code>ghcr.io</code>), or private registries via <strong>Registry Profiles</strong> for authenticated pulls and pushes. You can also configure <code>insecure-registries</code>, <code>registry-mirrors</code>, and custom TLS CA certificates directly from Settings.</p>
 			`
 		},
 		troubleshooting: {
 			group: 'Reference & Troubleshooting',
 			title: 'Troubleshooting',
-			lead: 'Common solutions for WSL2 initialization, virtualization checks, and port collisions.',
+			lead: 'Common solutions for WSL2 initialization, CLI connection issues, port collisions, and VHDX disk reclamation.',
 			html: `
 				<h2 id="wsl2-prereqs">WSL2 or virtualization not detected</h2>
-				<p>Ensure Windows Subsystem for Linux and Virtual Machine Platform features are installed, then reboot and re-run the check:</p>
+				<p>Ensure Windows Subsystem for Linux and Virtual Machine Platform features are installed, then reboot and re-run the prerequisite check in Keel:</p>
 				<pre data-code-lang="powershell"><code>wsl --status
 wsl --set-default-version 2</code></pre>
+
+				<h2 id="cli-connection">Docker CLI cannot reach the daemon</h2>
+				<p>If PowerShell reports that the Docker daemon is not running while Keel is online, verify the active context and CLI shim toggle in <strong>Settings</strong>:</p>
+				<pre data-code-lang="powershell"><code>docker context ls
+docker context use keel</code></pre>
+
 				<h2 id="port-already-in-use">Port already allocated errors</h2>
-				<p>If container creation fails with a port binding error, open <strong>Dev Radar</strong> in Keel to see whether a Windows host process or another WSL listener holds the socket, then remap the container host port.</p>
+				<p>If container creation fails with a port binding error (such as <code>:5432</code> or <code>:3000</code> already in use), open <strong>Dev Radar</strong> in Keel to see whether a Windows host process or another WSL listener holds the socket, then terminate the stray process or remap the container host port.</p>
+
 				<h2 id="disk-space-reclaim">Reclaiming disk space after deleting images</h2>
-				<p>After removing unused images or build caches, open <strong>Settings</strong> and click <strong>Compact VHDX</strong> to shrink <code>keel-wsl</code> virtual storage back to NTFS.</p>
+				<p>After removing unused images, volumes, or BuildKit cache layers, open <strong>Settings</strong> and click <strong>Compact VHDX</strong> to shrink <code>keel-wsl</code> virtual storage back to Windows NTFS.</p>
 			`
 		}
 	};
@@ -523,7 +629,14 @@ wsl --set-default-version 2</code></pre>
 					e.preventDefault();
 					const id = link.getAttribute('data-toc-id');
 					const target = id ? document.getElementById(id) : null;
-					if (target) target.scrollIntoView({ behavior: 'smooth' });
+					if (id) {
+						setActiveToc(id);
+						tocClickLockUntil = Date.now() + 650;
+					}
+					if (target) {
+						const top = Math.max(0, target.getBoundingClientRect().top + window.scrollY - 84);
+						window.scrollTo({ top, behavior: 'smooth' });
+					}
 				});
 			});
 		}
@@ -551,6 +664,15 @@ wsl --set-default-version 2</code></pre>
 		});
 	}
 
+	let tocClickLockUntil = 0;
+
+	function setActiveToc(id) {
+		if (!tocEl || !id) return;
+		tocEl.querySelectorAll('a[data-toc-id]').forEach((a) => {
+			a.classList.toggle('is-active', a.getAttribute('data-toc-id') === id);
+		});
+	}
+
 	// Delegate doc link navigation
 	document.addEventListener('click', (e) => {
 		const link = e.target.closest('a[data-doc-slug]');
@@ -565,17 +687,23 @@ wsl --set-default-version 2</code></pre>
 		'scroll',
 		() => {
 			if (!articleEl || !tocEl) return;
+			if (Date.now() < tocClickLockUntil) return;
 			const headings = Array.from(articleEl.querySelectorAll('h2[id]'));
 			if (headings.length === 0) return;
 			let activeId = headings[0].id;
-			for (const h of headings) {
-				if (h.getBoundingClientRect().top <= 120) {
-					activeId = h.id;
+			if (
+				window.scrollY > 10 &&
+				window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24
+			) {
+				activeId = headings[headings.length - 1].id;
+			} else {
+				for (const h of headings) {
+					if (h.getBoundingClientRect().top <= 140) {
+						activeId = h.id;
+					}
 				}
 			}
-			tocEl.querySelectorAll('a[data-toc-id]').forEach((a) => {
-				a.classList.toggle('is-active', a.getAttribute('data-toc-id') === activeId);
-			});
+			setActiveToc(activeId);
 		},
 		{ passive: true }
 	);
