@@ -646,11 +646,29 @@ html.dark .tree-icon {
 	}
 }
 
+.tree-footer-link {
+	margin-top: 28px;
+	text-align: center;
+}
+
+.tree-footer-link a {
+	font-size: 13.5px;
+	font-weight: 500;
+	color: var(--text-muted);
+	transition: color 140ms ease;
+}
+
+.tree-footer-link a:hover {
+	color: var(--text);
+	text-decoration: underline;
+	text-underline-offset: 4px;
+}
+
 /* ==========================================================================
    Section 4: Flat Editorial Comparison vs Docker Desktop
    ========================================================================== */
 .compare-section {
-	padding: 88px 0 44px;
+	padding: 88px 0 96px;
 	background: var(--bg);
 }
 
@@ -705,11 +723,23 @@ html.dark .tree-icon {
 }
 
 /* ==========================================================================
-   Section 5: Seamless Notion-Style Final CTA
+   Section 5: Full-Viewport Notion Finale (CTA + Seamless Footer)
    ========================================================================== */
-.cta-section {
-	padding: 108px 0 120px;
+.bottom-stage {
+	min-height: calc(100vh - 64px);
+	display: flex;
+	flex-direction: column;
+	justify-content: space-between;
 	background: var(--bg);
+}
+
+.cta-section {
+	flex: 1;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 72px 0;
+	background: transparent;
 	border-top: 0;
 	text-align: center;
 }
@@ -740,8 +770,8 @@ html.dark .tree-icon {
    ========================================================================== */
 .site-footer {
 	border-top: 0;
-	background: var(--bg);
-	padding: 56px 0 56px;
+	background: transparent;
+	padding: 40px 0 48px;
 }
 
 .footer-grid {
