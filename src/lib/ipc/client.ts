@@ -177,6 +177,11 @@ export interface PruneOptions {
 	pruneVolumes: boolean;
 }
 
+export interface BuildDetailsResponse {
+	steps: BuildStep[];
+	logs: string[];
+}
+
 export interface PruneSummary {
 	containersDeleted: number;
 	imagesDeleted: number;
@@ -1040,6 +1045,12 @@ export const keelClient = {
 	},
 	getBuildLogs(buildId: string): Promise<string[]> {
 		return invokeCommand<string[]>('get_build_logs', { buildId });
+	},
+	getBuildDetails(buildId: string): Promise<BuildDetailsResponse> {
+		return invokeCommand<BuildDetailsResponse>('get_build_details', { buildId });
+	},
+	deleteBuilds(buildIds: string[]): Promise<number> {
+		return invokeCommand<number>('delete_builds', { buildIds });
 	},
 	startImageBuild(spec: BuildImageSpec): Promise<BuildRecord> {
 		return invokeCommand<BuildRecord>('start_image_build', { spec });

@@ -10,16 +10,16 @@ pub mod wsl_bridge;
 
 pub use builds_networks::{
     apply_build_stream_line, build_context_tar, check_network_deletable, create_docker_network,
-    create_network, get_build_logs, is_built_in_network_name, is_path_ignored, list_buildkit_cache,
-    list_buildkit_cache_entries, list_builds, list_docker_networks, list_networks,
-    normalize_buildkit_cache_entry, normalize_network_summary, parse_dockerignore,
-    parse_network_remove_error, prune_buildkit_cache, prune_buildkit_cache_entries,
-    prune_docker_networks, prune_unused_networks, remove_docker_network,
-    remove_docker_networks_bulk, remove_network, remove_networks_bulk, run_image_build,
-    start_image_build, validate_cidr, validate_create_network_spec, BuildCachePruneResult,
-    BuildImageSpec, BuildProgressEvent, BulkNetworkRemoveResult, CreateNetworkSpec,
-    DockerIgnoreRule, NetworkPruneResult, NetworkRemoveFailure, ALLOWED_NETWORK_DRIVERS,
-    BUILD_PROGRESS_EVENT, BUILT_IN_NETWORKS,
+    create_network, delete_builds, get_build_details, get_build_logs, is_built_in_network_name,
+    is_path_ignored, list_buildkit_cache, list_buildkit_cache_entries, list_builds,
+    list_docker_networks, list_networks, normalize_buildkit_cache_entry, normalize_network_summary,
+    parse_dockerignore, parse_network_remove_error, prune_buildkit_cache,
+    prune_buildkit_cache_entries, prune_docker_networks, prune_unused_networks,
+    remove_docker_network, remove_docker_networks_bulk, remove_network, remove_networks_bulk,
+    run_image_build, start_image_build, validate_cidr, validate_create_network_spec,
+    BuildCachePruneResult, BuildDetailsResponse, BuildImageSpec, BuildProgressEvent,
+    BulkNetworkRemoveResult, CreateNetworkSpec, DockerIgnoreRule, NetworkPruneResult,
+    NetworkRemoveFailure, ALLOWED_NETWORK_DRIVERS, BUILD_PROGRESS_EVENT, BUILT_IN_NETWORKS,
 };
 pub use client::{
     is_docker_desktop_endpoint, parse_local_docker_host, BackoffPolicy, DockerClient,

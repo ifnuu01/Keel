@@ -206,6 +206,8 @@ pub fn run() {
             databases::db_drop_database,
             docker::builds_networks::list_builds,
             docker::builds_networks::get_build_logs,
+            docker::builds_networks::get_build_details,
+            docker::builds_networks::delete_builds,
             docker::builds_networks::start_image_build,
             docker::builds_networks::list_buildkit_cache,
             docker::builds_networks::prune_buildkit_cache,

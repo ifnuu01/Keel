@@ -22,6 +22,7 @@
 
 	type BuildsViewTab = 'history' | 'cache';
 	type BuildsDrawerDock = 'bottom' | 'right';
+	type OutputViewMode = 'steps' | 'logs';
 
 	const DRAWER_DOCK_STORAGE_KEY = 'keel.builds.drawerDock';
 	const DRAWER_HEIGHT_STORAGE_KEY = 'keel.builds.bottomDrawerHeight';
@@ -30,6 +31,8 @@
 	const DRAWER_DEFAULT_WIDTH = 420;
 
 	let activeTab = $state<BuildsViewTab>('history');
+	let outputViewMode = $state<OutputViewMode>('steps');
+	let selectedIds = $state<string[]>([]);
 	let drawerCollapsed = $state<boolean>(false);
 	let drawerDock = $state<BuildsDrawerDock>('bottom');
 	let drawerHeight = $state<number>(DRAWER_DEFAULT_HEIGHT);
@@ -150,6 +153,73 @@
 	const selectedLogs = $derived(
 		selectedBuild ? (buildsNetworksStore.buildLogs[selectedBuild.id] ?? []) : []
 	);
+
+	const visibleBuildIds = $derived(filteredBuilds.map((b) => b.id));
+	const selIds = $derived(
+		selectedIds.filter((id) => buildsNetworksStore.builds.some((b) => b.id === id))
+	);
+	const allSelected = $derived(
+		visibleBuildIds.length > 0 && visibleBuildIds.every((id) => selIds.includes(id))
+	);
+	const isPartial = $derived(selIds.length > 0 && !allSelected);
+	const loadingSelectedDetails = $derived(
+		Boolean(selectedBuild && buildsNetworksStore.loadingBuildDetailsId === selectedBuild.id)
+	);
+	const effectiveOutputView = $derived<OutputViewMode>(
+		outputViewMode === 'steps' && (selectedBuild?.steps.length ?? 0) === 0 && selectedLogs.length > 0
+			? 'logs'
+			: outputViewMode
+	);
+
+	function toggleSelect(id: string): void {
+		if (selIds.includes(id)) {
+			selectedIds = selIds.filter((item) => item !== id);
+		} else {
+			selectedIds = [...selIds, id];
+		}
+	}
+
+	function toggleSelectAll(): void {
+		const anySelected = visibleBuildIds.some((id) => selIds.includes(id));
+		if (anySelected) {
+			selectedIds = selIds.filter((id) => !visibleBuildIds.includes(id));
+		} else {
+			selectedIds = [...new Set([...selIds, ...visibleBuildIds])];
+		}
+	}
+
+	async function handleRemoveSingleBuild(build: BuildRecord): Promise<void> {
+		const accepted = await navStore.confirm({
+			title: `Remove build record ${build.tag}?`,
+			message:
+				build.source === 'cli'
+					? 'Hides this CLI BuildKit session from Keel history without removing Docker images or layer cache.'
+					: 'Removes this UI build record and its captured output logs from Keel history.',
+			confirmLabel: 'Remove',
+			cancelLabel: 'Cancel',
+			danger: true
+		});
+		if (!accepted) return;
+		await buildsNetworksStore.deleteBuilds([build.id]);
+		selectedIds = selectedIds.filter((id) => id !== build.id);
+	}
+
+	async function handleBulkRemoveBuilds(): Promise<void> {
+		if (selIds.length === 0) return;
+		const targets = [...selIds];
+		const accepted = await navStore.confirm({
+			title: `Remove ${targets.length} build record${targets.length > 1 ? 's' : ''}?`,
+			message:
+				'Clears the selected entries from Keel build history without deleting local images or BuildKit cache layers.',
+			confirmLabel: 'Remove',
+			cancelLabel: 'Cancel',
+			danger: true
+		});
+		if (!accepted) return;
+		await buildsNetworksStore.deleteBuilds(targets);
+		const targetSet = new Set(targets);
+		selectedIds = selectedIds.filter((id) => !targetSet.has(id));
+	}
 
 	const selectedBuildAuthError = $derived.by(() => {
 		const msg = selectedBuild?.errorMessage?.toLowerCase() ?? '';
@@ -317,17 +387,17 @@
 
 	async function handleCopyLogs(): Promise<void> {
 		if (!selectedBuild) return;
-		const lines =
-			selectedBuild.steps.length > 0
-				? selectedBuild.steps.map(
-						(s) =>
-							`#${s.index} [${s.cached ? 'CACHED' : formatBuildDuration(s.durationMs)}] ${s.command}`
-					)
-				: selectedLogs;
+		const copyingLogs = effectiveOutputView === 'logs' || selectedBuild.steps.length === 0;
+		const lines = copyingLogs
+			? selectedLogs
+			: selectedBuild.steps.map(
+					(s) =>
+						`#${s.index} [${s.cached ? 'CACHED' : formatBuildDuration(s.durationMs)}] ${s.command}`
+				);
 		if (lines.length === 0) {
 			navStore.pushToast({
 				tone: 'info',
-				title: 'No build logs to copy'
+				title: copyingLogs ? 'No build logs to copy' : 'No build steps to copy'
 			});
 			return;
 		}
@@ -335,10 +405,9 @@
 			await navigator.clipboard.writeText(lines.join('\n'));
 			navStore.pushToast({
 				tone: 'success',
-				title:
-					selectedBuild.steps.length > 0
-						? `Copied ${selectedBuild.steps.length} build steps`
-						: `Copied ${lines.length} log lines`
+				title: copyingLogs
+					? `Copied ${lines.length} log lines`
+					: `Copied ${selectedBuild.steps.length} build steps`
 			});
 		} catch {
 			navStore.pushToast({
@@ -592,59 +661,115 @@
 			<div class="k-card divide-y divide-[var(--k-border)] overflow-hidden">
 				{#if (!buildsNetworksStore.hasLoadedBuilds || buildsNetworksStore.loadingBuilds) && filteredBuilds.length === 0}
 					<SkeletonRows variant="list" rows={5} />
-				{:else if filteredBuilds.length > 0}
-					{#each filteredBuilds as b (b.id)}
-						{@const isSel = selectedBuild?.id === b.id}
-						<!-- svelte-ignore a11y_click_events_have_key_events -->
-						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<div
-							onclick={() => void buildsNetworksStore.selectBuild(b.id)}
-							ondblclick={() => {
-								drawerCollapsed = false;
-								void buildsNetworksStore.selectBuild(b.id);
-							}}
-							class="relative flex cursor-pointer items-center justify-between gap-4 px-5 py-4 transition-colors {isSel
-								? 'bg-[var(--k-row-selected)]'
-								: 'hover:bg-[var(--k-surface-hover)]/65'}"
+				{:else if buildsNetworksStore.builds.length > 0}
+					<div class="flex items-center justify-between gap-3 bg-[var(--k-surface-sub)] px-5 py-2.5">
+						<label
+							class="-my-2.5 -ml-5 inline-flex cursor-pointer select-none items-center gap-3 self-stretch py-2.5 pr-4 pl-5 transition-colors hover:bg-[var(--k-surface-hover)]/45"
 						>
-							<div class="flex min-w-0 items-center gap-3.5">
-								<span class="h-[7px] w-[7px] shrink-0 rounded-full {statusDotClass(b.status)}"></span>
-								<div class="min-w-0">
-									<div class="flex items-center gap-2">
-										<span class="truncate text-[13.5px] font-semibold">{b.tag}</span>
-										<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--k-muted)]">
-											{b.source === 'cli' ? 'CLI' : 'UI'}
-										</span>
-										<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[11px] tabular-nums text-[var(--k-muted)]">
-											{cachedPct(b)}% cached
-										</span>
-									</div>
-									<div class="mt-1 truncate text-[12px] text-[var(--k-muted)]">
-										{b.contextPath} &middot; {b.dockerfile}
+							<input
+								type="checkbox"
+								class="k-check"
+								class:is-partial={isPartial}
+								checked={allSelected}
+								onchange={toggleSelectAll}
+								aria-label="Toggle select all builds"
+							/>
+							<span
+								class="tabular-nums text-[12px] {selIds.length
+									? 'font-semibold text-[var(--k-text)]'
+									: 'font-medium text-[var(--k-muted)]'}"
+							>
+								{selIds.length ? `${selIds.length} selected` : `Select all (${visibleBuildIds.length})`}
+							</span>
+						</label>
+						<button
+							type="button"
+							disabled={selIds.length === 0 || buildsNetworksStore.deletingBuilds}
+							class="k-btn btn-danger px-3 py-1 text-[12px] disabled:pointer-events-none disabled:opacity-40"
+							onclick={() => void handleBulkRemoveBuilds()}
+						>
+							Remove{selIds.length ? ` (${selIds.length})` : ''}
+						</button>
+					</div>
+
+					{#if filteredBuilds.length > 0}
+						{#each filteredBuilds as b (b.id)}
+							{@const isSel = selectedBuild?.id === b.id}
+							{@const isChecked = selIds.includes(b.id)}
+							<!-- svelte-ignore a11y_click_events_have_key_events -->
+							<!-- svelte-ignore a11y_no_static_element_interactions -->
+							<div
+								onclick={() => void buildsNetworksStore.selectBuild(b.id)}
+								ondblclick={() => {
+									drawerCollapsed = false;
+									void buildsNetworksStore.selectBuild(b.id);
+								}}
+								class="relative flex cursor-pointer items-center justify-between gap-4 px-5 py-4 transition-colors {isSel || isChecked
+									? 'bg-[var(--k-row-selected)]'
+									: 'hover:bg-[var(--k-surface-hover)]/65'}"
+							>
+								<div class="flex min-w-0 flex-1 items-center gap-3.5">
+									<!-- svelte-ignore a11y_click_events_have_key_events -->
+									<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+									<label
+										onclick={(e) => e.stopPropagation()}
+										class="-my-4 -ml-5 flex cursor-pointer items-center self-stretch pr-2 pl-5 transition-colors hover:bg-[var(--k-surface-hover)]/45"
+										aria-label="Select build {b.tag}"
+									>
+										<input
+											type="checkbox"
+											class="k-check"
+											checked={isChecked}
+											onchange={() => toggleSelect(b.id)}
+										/>
+									</label>
+									<span class="h-[7px] w-[7px] shrink-0 rounded-full {statusDotClass(b.status)}"></span>
+									<div class="min-w-0">
+										<div class="flex items-center gap-2">
+											<span class="truncate text-[13.5px] font-semibold">{b.tag}</span>
+											<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--k-muted)]">
+												{b.source === 'cli' ? 'CLI' : 'UI'}
+											</span>
+											<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[11px] tabular-nums text-[var(--k-muted)]">
+												{cachedPct(b)}% cached
+											</span>
+										</div>
+										<div class="mt-1 truncate text-[12px] text-[var(--k-muted)]">
+											{b.contextPath} &middot; {b.dockerfile}
+										</div>
 									</div>
 								</div>
-							</div>
-							<div class="shrink-0 text-right tabular-nums">
-								<div class="text-[12.5px] font-semibold">{formatBuildDuration(b.durationMs)}</div>
-								<div class="mt-0.5 text-[11px] text-[var(--k-muted)]">
-									{formatRelativeTime(b.startedAt)}
+								<div class="flex shrink-0 items-center gap-3.5">
+									<div class="text-right tabular-nums">
+										<div class="text-[12.5px] font-semibold">{formatBuildDuration(b.durationMs)}</div>
+										<div class="mt-0.5 text-[11px] text-[var(--k-muted)]">
+											{formatRelativeTime(b.startedAt)}
+										</div>
+									</div>
+									<button
+										type="button"
+										disabled={buildsNetworksStore.deletingBuilds}
+										onclick={(e) => {
+											e.stopPropagation();
+											void handleRemoveSingleBuild(b);
+										}}
+										class="k-btn btn-danger h-7 px-2.5 text-[11.5px] disabled:pointer-events-none disabled:opacity-40"
+									>
+										Remove
+									</button>
 								</div>
 							</div>
-						</div>
-					{/each}
-				{:else}
-					<EmptyState
-						compact={true}
-						title={activeQuery ? 'No matching build records' : 'No image builds yet'}
-						description={activeQuery
-							? 'Try clearing your search filter to view recent builds.'
-							: 'Build an image from a Dockerfile to stream logs and inspect layer cache usage.'}
-					>
-						{#snippet icon()}
-							<Hammer size={20} />
-						{/snippet}
-						{#snippet actions()}
-							{#if activeQuery}
+						{/each}
+					{:else}
+						<EmptyState
+							compact={true}
+							title="No matching build records"
+							description="Try clearing your search filter to view recent builds."
+						>
+							{#snippet icon()}
+								<Hammer size={20} />
+							{/snippet}
+							{#snippet actions()}
 								<button
 									type="button"
 									class="k-btn btn-calm px-3.5 py-1.5 text-[12.5px]"
@@ -652,16 +777,27 @@
 								>
 									Clear Filter
 								</button>
-							{:else}
-								<button
-									type="button"
-									class="k-btn btn-primary px-3.5 py-1.5 text-[12.5px]"
-									onclick={() => (buildModalOpen = true)}
-								>
-									<Plus size={14} />
-									New Build
-								</button>
-							{/if}
+							{/snippet}
+						</EmptyState>
+					{/if}
+				{:else}
+					<EmptyState
+						compact={true}
+						title="No image builds yet"
+						description="Build an image from a Dockerfile to stream logs and inspect layer cache usage."
+					>
+						{#snippet icon()}
+							<Hammer size={20} />
+						{/snippet}
+						{#snippet actions()}
+							<button
+								type="button"
+								class="k-btn btn-primary px-3.5 py-1.5 text-[12.5px]"
+								onclick={() => (buildModalOpen = true)}
+							>
+								<Plus size={14} />
+								New Build
+							</button>
 						{/snippet}
 					</EmptyState>
 				{/if}
@@ -689,12 +825,32 @@
 						</span>
 					</div>
 					<div class="flex shrink-0 items-center gap-1.5">
+						<div class="inline-flex h-7 items-center rounded-[6px] border border-[var(--k-border)] bg-[var(--k-surface)] p-0.5 text-[11px]">
+							<button
+								type="button"
+								onclick={() => (outputViewMode = 'steps')}
+								class="rounded-[4px] px-2 py-0.5 tabular-nums transition-colors {effectiveOutputView === 'steps'
+									? 'bg-[var(--k-surface-hover)] font-semibold text-[var(--k-text)]'
+									: 'text-[var(--k-muted)] hover:text-[var(--k-text)]'}"
+							>
+								Steps ({selectedBuild.steps.length})
+							</button>
+							<button
+								type="button"
+								onclick={() => (outputViewMode = 'logs')}
+								class="rounded-[4px] px-2 py-0.5 tabular-nums transition-colors {effectiveOutputView === 'logs'
+									? 'bg-[var(--k-surface-hover)] font-semibold text-[var(--k-text)]'
+									: 'text-[var(--k-muted)] hover:text-[var(--k-text)]'}"
+							>
+								Logs ({selectedLogs.length})
+							</button>
+						</div>
 						<button
 							type="button"
 							onclick={() => void handleCopyLogs()}
 							class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
 						>
-							Copy Logs
+							{effectiveOutputView === 'logs' ? 'Copy Logs' : 'Copy Steps'}
 						</button>
 						<button
 							type="button"
@@ -755,59 +911,69 @@
 						</div>
 					{/if}
 
-					{#if selectedBuild.steps.length > 0}
-						<div class="divide-y divide-[var(--k-border)]/60">
-							{#each selectedBuild.steps as step (step.index)}
-								<div class="-mx-2 flex items-start justify-between gap-4 rounded-[6px] px-2 py-2 transition-colors hover:bg-[var(--k-surface-hover)]/50">
-									<div class="flex min-w-0 items-start gap-3 leading-relaxed {step.status === 'failed' ? 'text-[var(--k-danger)]' : ''}">
-										<span class="w-6 shrink-0 select-none tabular-nums text-[var(--k-muted)]">
-											#{step.index}
-										</span>
-										<span class="min-w-0 break-words">{step.command}</span>
-									</div>
-									<div class="flex shrink-0 items-center gap-2 pt-0.5 tabular-nums">
-										{#if step.cached}
-											<span class="rounded bg-[var(--k-running-bg)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--k-running)]">
-												Cached
-											</span>
-										{/if}
-										<span class="w-10 text-right text-[11.5px] text-[var(--k-muted)]">
-											{formatBuildDuration(step.durationMs)}
-										</span>
-									</div>
-								</div>
-							{/each}
+					{#if loadingSelectedDetails && selectedBuild.steps.length === 0 && selectedLogs.length === 0}
+						<div class="py-4 text-center font-sans text-[12px] text-[var(--k-muted)]">
+							Loading BuildKit steps and output logs...
 						</div>
+					{:else if effectiveOutputView === 'steps'}
+						{#if selectedBuild.steps.length > 0}
+							<div class="divide-y divide-[var(--k-border)]/60">
+								{#each selectedBuild.steps as step (step.index)}
+									<div class="-mx-2 flex items-start justify-between gap-4 rounded-[6px] px-2 py-2 transition-colors hover:bg-[var(--k-surface-hover)]/50">
+										<div class="flex min-w-0 items-start gap-3 leading-relaxed {step.status === 'failed' ? 'text-[var(--k-danger)]' : ''}">
+											<span class="w-6 shrink-0 select-none tabular-nums text-[var(--k-muted)]">
+												#{step.index}
+											</span>
+											<span class="min-w-0 break-words">{step.command}</span>
+										</div>
+										<div class="flex shrink-0 items-center gap-2 pt-0.5 tabular-nums">
+											{#if step.cached}
+												<span class="rounded bg-[var(--k-running-bg)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--k-running)]">
+													Cached
+												</span>
+											{/if}
+											<span class="w-10 text-right text-[11.5px] text-[var(--k-muted)]">
+												{formatBuildDuration(step.durationMs)}
+											</span>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{:else if selectedBuild.source === 'cli'}
+							<div class="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-4 py-3 font-sans text-[12px] text-[var(--k-muted)]">
+								<div>
+									CLI BuildKit record
+									{#if selectedBuild.totalSteps}
+										&middot; <span class="font-medium text-[var(--k-text)]">{selectedBuild.cachedSteps ?? 0}/{selectedBuild.totalSteps}</span> cached steps
+									{/if}
+									&middot; Detailed step trace blob is unavailable for this record; inspect layer cache in <strong>Build Cache</strong>.
+								</div>
+								{#if selectedBuild.status === 'succeeded'}
+									<button
+										type="button"
+										class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
+										onclick={() => void goto('/images')}
+									>
+										View Images
+									</button>
+								{/if}
+							</div>
+						{:else}
+							<div class="py-4 text-center font-sans text-[12px] text-[var(--k-muted)]">
+								No build steps captured.
+							</div>
+						{/if}
 					{:else if selectedLogs.length > 0}
 						<div class="space-y-1">
 							{#each selectedLogs as line, idx (idx)}
-								<div class="whitespace-pre-wrap break-all {line.startsWith('ERROR:') ? 'text-[var(--k-danger)] font-semibold' : line.includes('CACHED') ? 'text-[var(--k-running)]' : ''}">
+								<div class="whitespace-pre-wrap break-all {line.startsWith('ERROR:') || line.includes('FATAL ERROR') ? 'text-[var(--k-danger)] font-semibold' : line.includes('CACHED') ? 'text-[var(--k-running)]' : ''}">
 									{line}
 								</div>
 							{/each}
 						</div>
-					{:else if selectedBuild.source === 'cli'}
-						<div class="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-4 py-3 font-sans text-[12px] text-[var(--k-muted)]">
-							<div>
-								CLI BuildKit record
-								{#if selectedBuild.totalSteps}
-									&middot; <span class="font-medium text-[var(--k-text)]">{selectedBuild.cachedSteps ?? 0}/{selectedBuild.totalSteps}</span> cached steps
-								{/if}
-								&middot; Full stdout streams belong to the CLI invocation; inspect layer cache in <strong>Build Cache</strong>.
-							</div>
-							{#if selectedBuild.status === 'succeeded'}
-								<button
-									type="button"
-									class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
-									onclick={() => void goto('/images')}
-								>
-									View Images
-								</button>
-							{/if}
-						</div>
 					{:else}
-						<div class="py-4 text-center text-[12px] text-[var(--k-muted)]">
-							No build steps or output lines captured.
+						<div class="py-4 text-center font-sans text-[12px] text-[var(--k-muted)]">
+							No stdout/stderr output captured (steps may have completed from BuildKit cache).
 						</div>
 					{/if}
 				</div>

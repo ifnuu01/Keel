@@ -31,7 +31,7 @@ fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
 }
 
 #[inline]
-fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+pub(super) fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     let slice = buf.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -238,13 +238,13 @@ fn read_pb_varint(buf: &[u8], idx: &mut usize) -> Option<u64> {
     None
 }
 
-enum PbField<'a> {
+pub(super) enum PbField<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
     Skip,
 }
 
-fn next_pb_field<'a>(buf: &'a [u8], idx: &mut usize) -> Option<(u32, PbField<'a>)> {
+pub(super) fn next_pb_field<'a>(buf: &'a [u8], idx: &mut usize) -> Option<(u32, PbField<'a>)> {
     if *idx >= buf.len() {
         return None;
     }
@@ -296,12 +296,39 @@ fn decode_pb_map_entry(buf: &[u8]) -> Option<(String, String)> {
     Some((key?, val.unwrap_or_default()))
 }
 
+pub(super) fn decode_pb_timestamp_ms(buf: &[u8]) -> Option<i64> {
+    let mut idx = 0;
+    let mut secs: Option<i64> = None;
+    let mut nanos: i64 = 0;
+    while let Some((fn_num, field)) = next_pb_field(buf, &mut idx) {
+        if let PbField::Varint(v) = field {
+            match fn_num {
+                1 => secs = i64::try_from(v).ok(),
+                2 => nanos = i64::try_from(v).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    let s = secs?;
+    s.checked_mul(1000)
+        .and_then(|ms| ms.checked_add(nanos / 1_000_000))
+}
+
 fn decode_pb_timestamp_secs(buf: &[u8]) -> Option<i64> {
+    decode_pb_timestamp_ms(buf).map(|ms| ms.div_euclid(1000))
+}
+
+fn decode_pb_descriptor_digest(buf: &[u8]) -> Option<String> {
     let mut idx = 0;
     while let Some((fn_num, field)) = next_pb_field(buf, &mut idx) {
-        if fn_num == 1 {
-            if let PbField::Varint(secs) = field {
-                return i64::try_from(secs).ok();
+        if fn_num == 2 {
+            if let PbField::Bytes(raw) = field {
+                let text = String::from_utf8_lossy(raw).trim().to_string();
+                if let Some(hex) = text.strip_prefix("sha256:") {
+                    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Some(format!("sha256:{}", hex.to_ascii_lowercase()));
+                    }
+                }
             }
         }
     }
@@ -348,7 +375,12 @@ fn decode_pb_exporter_image_name(buf: &[u8]) -> Option<String> {
     None
 }
 
-fn decode_buildkit_record(record_key: &str, raw: &[u8]) -> Option<BuildRecord> {
+pub(super) struct DecodedHistoryEntry {
+    pub record: BuildRecord,
+    pub status_digest: Option<String>,
+}
+
+fn decode_buildkit_entry(record_key: &str, raw: &[u8]) -> Option<DecodedHistoryEntry> {
     let mut idx = 0;
     let mut ref_id = record_key.to_string();
     let mut dockerfile = String::from("Dockerfile");
@@ -357,6 +389,7 @@ fn decode_buildkit_record(record_key: &str, raw: &[u8]) -> Option<BuildRecord> {
     let mut error_message: Option<String> = None;
     let mut created_at: Option<i64> = None;
     let mut completed_at: Option<i64> = None;
+    let mut status_digest: Option<String> = None;
     let mut cached_steps: Option<u32> = None;
     let mut total_steps: Option<u32> = None;
 
@@ -392,6 +425,11 @@ fn decode_buildkit_record(record_key: &str, raw: &[u8]) -> Option<BuildRecord> {
             }
             (6, PbField::Bytes(b)) => created_at = decode_pb_timestamp_secs(b),
             (7, PbField::Bytes(b)) => completed_at = decode_pb_timestamp_secs(b),
+            (8, PbField::Bytes(b)) => {
+                if status_digest.is_none() {
+                    status_digest = decode_pb_descriptor_digest(b);
+                }
+            }
             (15, PbField::Varint(v)) => cached_steps = u32::try_from(v).ok(),
             (16, PbField::Varint(v)) => total_steps = u32::try_from(v).ok(),
             _ => {}
@@ -415,24 +453,26 @@ fn decode_buildkit_record(record_key: &str, raw: &[u8]) -> Option<BuildRecord> {
         format!("buildkit:{short_id}")
     });
 
-    Some(BuildRecord {
-        id: ref_id,
-        tag,
-        context_path,
-        dockerfile,
-        status,
-        started_at,
-        duration_ms,
-        steps: Vec::new(),
-        error_message,
-        source: Some("cli".to_string()),
-        cached_steps: cached_steps.or_else(|| total_steps.map(|_| 0)),
-        total_steps,
+    Some(DecodedHistoryEntry {
+        record: BuildRecord {
+            id: ref_id,
+            tag,
+            context_path,
+            dockerfile,
+            status,
+            started_at,
+            duration_ms,
+            steps: Vec::new(),
+            error_message,
+            source: Some("cli".to_string()),
+            cached_steps: cached_steps.or_else(|| total_steps.map(|_| 0)),
+            total_steps,
+        },
+        status_digest,
     })
 }
 
-/// Parses raw bytes of `/var/lib/docker/buildkit/history.db` into normalized `BuildRecord` entries.
-pub fn parse_buildkit_history_db(buf: &[u8]) -> Vec<BuildRecord> {
+pub(super) fn parse_buildkit_history_entries(buf: &[u8]) -> Vec<DecodedHistoryEntry> {
     if buf.len() < PAGE_HEADER_LEN * 2 || buf.len() > MAX_HISTORY_DB_BYTES {
         return Vec::new();
     }
@@ -465,35 +505,67 @@ pub fn parse_buildkit_history_db(buf: &[u8]) -> Vec<BuildRecord> {
     let mut visited = HashSet::new();
     walk_bbolt_page(buf, root_pgid, page_size, false, 0, &mut visited, &mut raw_entries);
 
-    let mut records: Vec<BuildRecord> = raw_entries
+    let mut entries: Vec<DecodedHistoryEntry> = raw_entries
         .iter()
-        .filter_map(|(k, v)| decode_buildkit_record(k, v))
+        .filter_map(|(k, v)| decode_buildkit_entry(k, v))
         .collect();
-    records.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    records.truncate(MAX_CLI_BUILD_RECORDS);
-    records
+    entries.sort_by(|a, b| b.record.started_at.cmp(&a.record.started_at));
+    entries.truncate(MAX_CLI_BUILD_RECORDS);
+    entries
 }
 
-/// Reads BuildKit's `history.db` from `keel-wsl` via `wsl.exe` (non-fatal if distro/file unavailable).
-pub async fn fetch_buildkit_cli_history() -> Vec<BuildRecord> {
+/// Parses raw bytes of `/var/lib/docker/buildkit/history.db` into normalized `BuildRecord` entries.
+pub fn parse_buildkit_history_db(buf: &[u8]) -> Vec<BuildRecord> {
+    parse_buildkit_history_entries(buf)
+        .into_iter()
+        .map(|e| e.record)
+        .collect()
+}
+
+pub(super) async fn read_wsl_file_bytes(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let mut cmd = Command::new("wsl.exe");
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.args(["-d", KEEL_WSL_DISTRO, "-u", "root", "--", "cat", BUILDKIT_HISTORY_DB_PATH]);
+    cmd.args(["-d", KEEL_WSL_DISTRO, "-u", "root", "--", "cat", path]);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
     let output = match tokio::time::timeout(WSL_HISTORY_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => out,
-        _ => return Vec::new(),
+        _ => return None,
     };
+    if output.stdout.len() > max_bytes {
+        warn!(path = %path, bytes = output.stdout.len(), "WSL file exceeded safety byte cap");
+        return None;
+    }
+    Some(output.stdout)
+}
 
-    tokio::task::spawn_blocking(move || parse_buildkit_history_db(&output.stdout))
+/// Reads BuildKit's `history.db` from `keel-wsl` via `wsl.exe` (non-fatal if distro/file unavailable).
+pub async fn fetch_buildkit_cli_history() -> Vec<BuildRecord> {
+    let Some(raw) = read_wsl_file_bytes(BUILDKIT_HISTORY_DB_PATH, MAX_HISTORY_DB_BYTES).await else {
+        return Vec::new();
+    };
+    tokio::task::spawn_blocking(move || parse_buildkit_history_db(&raw))
         .await
         .unwrap_or_default()
+}
+
+pub(super) async fn fetch_buildkit_status_digest(build_id: &str) -> Option<String> {
+    let raw = read_wsl_file_bytes(BUILDKIT_HISTORY_DB_PATH, MAX_HISTORY_DB_BYTES).await?;
+    let target = build_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        parse_buildkit_history_entries(&raw)
+            .into_iter()
+            .find(|e| e.record.id == target)
+            .and_then(|e| e.status_digest)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn persisted_history_path(data_dir: &str) -> PathBuf {
