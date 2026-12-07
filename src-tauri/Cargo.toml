@@ -1,6 +1,6 @@
 [package]
 name = "keel"
-version = "0.1.0"
+version = "0.1.1"
 description = "Keel - Lightweight Windows Docker Engine, Dev Radar, and Database Studio"
 authors = ["Keel Contributors"]
 edition = "2021"
