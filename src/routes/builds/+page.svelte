@@ -6,11 +6,19 @@
 	import EmptyState from '$lib/components/shared/EmptyState.svelte';
 	import SkeletonRows from '$lib/components/shared/SkeletonRows.svelte';
 	import SplitPane from '$lib/components/shared/SplitPane.svelte';
-	import type { BuildImageSpec } from '$lib/ipc/client';
-	import type { BuildRecord, BuildStatus } from '$lib/ipc/contracts';
+	import { keelClient, normalizeKeelError, type BuildImageSpec } from '$lib/ipc/client';
+	import type { BuildRecord, BuildStatus, WslStatus } from '$lib/ipc/contracts';
 	import { buildsNetworksStore } from '$lib/stores/buildsNetworks.svelte';
+	import { engineStore } from '$lib/stores/engine.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
 	import BuildImageModal from './BuildImageModal.svelte';
+
+	function isTauriRuntime(): boolean {
+		return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+	}
+
+	let wslStatus = $state<WslStatus | null>(null);
+	let raisingMemory = $state<boolean>(false);
 
 	type BuildsViewTab = 'history' | 'cache';
 	type BuildsDrawerDock = 'bottom' | 'right';
@@ -54,6 +62,14 @@
 		}
 
 		void buildsNetworksStore.loadBuildsAndCache();
+		if (isTauriRuntime()) {
+			void keelClient
+				.getWslStatus()
+				.then((status) => {
+					wslStatus = status;
+				})
+				.catch(() => {});
+		}
 		return buildsNetworksStore.subscribeBuildProgress();
 	});
 
@@ -144,6 +160,67 @@
 		);
 	});
 
+	const selectedBuildOomError = $derived.by(() => {
+		const msg = selectedBuild?.errorMessage?.toLowerCase() ?? '';
+		return (
+			msg.includes('exit code: 137') ||
+			msg.includes('exit code: 134') ||
+			msg.includes('out of memory') ||
+			msg.includes('javascript heap') ||
+			msg.includes('oomkilled') ||
+			msg.endsWith('killed')
+		);
+	});
+
+	const lowMemoryWarning = $derived.by(() => {
+		if (!wslStatus?.recommended) return null;
+		const rec = wslStatus.recommended;
+		if (wslStatus.memoryLimitGb <= 2 && rec.hostRamGb >= 12) {
+			return {
+				currentGb: wslStatus.memoryLimitGb,
+				recommendedGb: rec.memoryLimitGb
+			};
+		}
+		return null;
+	});
+
+	async function handleRaiseWslMemory(targetGb: number): Promise<void> {
+		if (raisingMemory) return;
+		if (!isTauriRuntime() || !wslStatus) {
+			void goto('/settings');
+			return;
+		}
+		raisingMemory = true;
+		try {
+			await keelClient.updateWslConfig({
+				memoryLimitGb: targetGb,
+				swapGb: Math.max(wslStatus.swapGb, 4),
+				autoMemoryReclaim: 'gradual',
+				sparseVhd: wslStatus.sparseVhd,
+				dnsTunneling: wslStatus.dnsTunneling,
+				autoProxy: wslStatus.autoProxy,
+				guiApplications: wslStatus.guiApplications
+			});
+			await keelClient.restartWsl2();
+			wslStatus = await keelClient.getWslStatus();
+			engineStore.setWslMemoryLimitGb(targetGb);
+			await engineStore.refresh();
+			navStore.pushToast({
+				tone: 'success',
+				title: `WSL2 RAM limit raised to ${targetGb} GB`,
+				detail: 'autoMemoryReclaim=gradual keeps idle memory low when builds finish.'
+			});
+		} catch (err: unknown) {
+			navStore.pushToast({
+				tone: 'warning',
+				title: 'Could not update WSL2 RAM limit automatically',
+				detail: normalizeKeelError(err).message
+			});
+		} finally {
+			raisingMemory = false;
+		}
+	}
+
 	function formatSizeMb(bytes: number): string {
 		if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
 		const mb = bytes / (1024 * 1024);
@@ -169,9 +246,15 @@
 	}
 
 	function cachedPct(record: BuildRecord): number {
-		if (record.steps.length === 0) return 0;
-		const cached = record.steps.filter((s) => s.cached).length;
-		return Math.round((cached / record.steps.length) * 100);
+		if (record.steps.length > 0) {
+			const cached = record.steps.filter((s) => s.cached).length;
+			return Math.round((cached / record.steps.length) * 100);
+		}
+		if (typeof record.totalSteps === 'number' && record.totalSteps > 0) {
+			const cached = Math.max(0, record.cachedSteps ?? 0);
+			return Math.round((cached / record.totalSteps) * 100);
+		}
+		return 0;
 	}
 
 	function statusDotClass(status: BuildStatus): string {
@@ -214,6 +297,13 @@
 	}
 
 	async function handleRebuild(record: BuildRecord): Promise<void> {
+		if (record.source === 'cli' || record.contextPath.startsWith('CLI ')) {
+			modalInitialTag = record.tag;
+			modalInitialContext = '';
+			modalInitialDockerfile = record.dockerfile || 'Dockerfile';
+			buildModalOpen = true;
+			return;
+		}
 		activeTab = 'history';
 		drawerCollapsed = false;
 		await buildsNetworksStore.startBuild({
@@ -468,6 +558,24 @@
 				</div>
 			{/if}
 
+			{#if lowMemoryWarning}
+				<div class="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--k-warning)]/35 bg-[var(--k-warning-soft)] px-4 py-3 text-[12px] text-[var(--k-warning)]">
+					<span>
+						WSL2 memory limit is currently <strong>{lowMemoryWarning.currentGb} GB</strong>. Large Node/TypeScript builds may fail with OOM (exit 137/134). Raising the burst limit keeps idle RAM low via <span class="font-keel-code">autoMemoryReclaim=gradual</span>.
+					</span>
+					<button
+						type="button"
+						disabled={raisingMemory}
+						onclick={() => void handleRaiseWslMemory(lowMemoryWarning.recommendedGb)}
+						class="k-btn btn-calm h-7 px-3 text-[11.5px]"
+					>
+						{raisingMemory
+							? 'Applying...'
+							: `Raise to ${lowMemoryWarning.recommendedGb} GB & Restart WSL2`}
+					</button>
+				</div>
+			{/if}
+
 			{#if buildsNetworksStore.lastBuildsError}
 				<div class="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--k-warning)]/30 bg-[var(--k-warning-soft)] px-4 py-2.5 text-[12px] text-[var(--k-warning)]">
 					<span>{buildsNetworksStore.lastBuildsError}</span>
@@ -504,6 +612,9 @@
 								<div class="min-w-0">
 									<div class="flex items-center gap-2">
 										<span class="truncate text-[13.5px] font-semibold">{b.tag}</span>
+										<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--k-muted)]">
+											{b.source === 'cli' ? 'CLI' : 'UI'}
+										</span>
 										<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[11px] tabular-nums text-[var(--k-muted)]">
 											{cachedPct(b)}% cached
 										</span>
@@ -617,15 +728,30 @@
 					{#if selectedBuild.errorMessage}
 						<div class="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--k-danger-border)] bg-[var(--k-danger-bg)] px-3.5 py-2 break-words text-[var(--k-danger)]">
 							<span>{selectedBuild.errorMessage}</span>
-							{#if selectedBuildAuthError}
-								<button
-									type="button"
-									class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
-									onclick={() => void goto('/settings')}
-								>
-									Sign In to Registry
-								</button>
-							{/if}
+							<div class="flex shrink-0 items-center gap-2">
+								{#if selectedBuildAuthError}
+									<button
+										type="button"
+										class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
+										onclick={() => void goto('/settings')}
+									>
+										Sign In to Registry
+									</button>
+								{/if}
+								{#if selectedBuildOomError}
+									<button
+										type="button"
+										disabled={raisingMemory}
+										class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
+										onclick={() =>
+											void handleRaiseWslMemory(
+												Math.max(wslStatus?.recommended?.memoryLimitGb ?? 6, 6)
+											)}
+									>
+										{raisingMemory ? 'Updating...' : 'Raise WSL2 RAM Limit'}
+									</button>
+								{/if}
+							</div>
 						</div>
 					{/if}
 
@@ -659,6 +785,25 @@
 									{line}
 								</div>
 							{/each}
+						</div>
+					{:else if selectedBuild.source === 'cli'}
+						<div class="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-4 py-3 font-sans text-[12px] text-[var(--k-muted)]">
+							<div>
+								CLI BuildKit record
+								{#if selectedBuild.totalSteps}
+									&middot; <span class="font-medium text-[var(--k-text)]">{selectedBuild.cachedSteps ?? 0}/{selectedBuild.totalSteps}</span> cached steps
+								{/if}
+								&middot; Full stdout streams belong to the CLI invocation; inspect layer cache in <strong>Build Cache</strong>.
+							</div>
+							{#if selectedBuild.status === 'succeeded'}
+								<button
+									type="button"
+									class="k-btn btn-calm h-7 px-2.5 text-[11.5px]"
+									onclick={() => void goto('/images')}
+								>
+									View Images
+								</button>
+							{/if}
 						</div>
 					{:else}
 						<div class="py-4 text-center text-[12px] text-[var(--k-muted)]">

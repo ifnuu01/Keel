@@ -533,9 +533,14 @@ pub async fn update_docker_daemon_config(
     update: DockerDaemonConfigUpdate,
 ) -> KeelResult<DockerDaemonConfig> {
     let apply_mode = DaemonApplyMode::from_restart_flag(update.restart_daemon);
+    let gc_update = daemon_config::BuildKitGcUpdate {
+        enabled: update.buildkit_gc_enabled,
+        keep_storage_gb: update.buildkit_gc_keep_storage_gb,
+    };
     let cfg = daemon_config::update_daemon_config(
         &update.insecure_registries,
         &update.registry_mirrors,
+        gc_update,
         apply_mode,
     )
     .await?;

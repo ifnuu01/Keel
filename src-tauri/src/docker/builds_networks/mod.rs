@@ -1,5 +1,6 @@
 mod builds;
 mod commands;
+mod history_db;
 mod networks;
 
 use crate::contracts::BuildStep;
@@ -7,9 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub use builds::{
-    apply_build_stream_line, build_context_tar, is_path_ignored, list_buildkit_cache_entries,
-    normalize_buildkit_cache_entry, parse_builder_prune_output, parse_dockerignore,
-    prune_buildkit_cache_entries, run_image_build, DockerIgnoreRule,
+    apply_build_stream_line, build_context_tar, is_oom_build_error, is_path_ignored,
+    list_buildkit_cache_entries, normalize_buildkit_cache_entry, parse_builder_prune_output,
+    parse_dockerignore, prune_buildkit_cache_entries, run_image_build, DockerIgnoreRule,
+};
+pub use history_db::{
+    fetch_buildkit_cli_history, load_persisted_build_history, merge_build_history,
+    parse_buildkit_history_db, persist_build_history_atomic,
 };
 pub use commands::*;
 pub use networks::{

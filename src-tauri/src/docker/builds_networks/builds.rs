@@ -645,6 +645,9 @@ where
                 duration_ms: start_instant.elapsed().as_millis() as u64,
                 steps,
                 error_message: Some(err_msg),
+                source: Some("ui".to_string()),
+                cached_steps: None,
+                total_steps: None,
             },
             Vec::from(logs),
         );
@@ -701,6 +704,9 @@ where
                     duration_ms: start_instant.elapsed().as_millis() as u64,
                     steps,
                     error_message: Some(err_msg),
+                    source: Some("ui".to_string()),
+                    cached_steps: None,
+                    total_steps: None,
                 },
                 Vec::from(logs),
             );
@@ -809,6 +815,8 @@ where
     };
 
     let duration_ms = start_instant.elapsed().as_millis() as u64;
+    let cached_count = u32::try_from(steps.iter().filter(|s| s.cached).count()).unwrap_or(0);
+    let total_count = u32::try_from(steps.len()).unwrap_or(0);
     let record = BuildRecord {
         id: build_id.clone(),
         tag,
@@ -819,6 +827,9 @@ where
         duration_ms,
         steps,
         error_message,
+        source: Some("ui".to_string()),
+        cached_steps: Some(cached_count),
+        total_steps: Some(total_count),
     };
 
     on_progress(BuildProgressEvent {
@@ -1287,9 +1298,32 @@ mod prune_api_tests {
     }
 }
 
+/// Classifies whether a Docker/BuildKit build failure message indicates an OOM or heap crash
+/// (`exit code: 137` SIGKILL, `exit code: 134` Node/V8 abort, or explicit memory exhaustion).
+pub fn is_oom_build_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("exit code: 137")
+        || lower.contains("exit code: 134")
+        || lower.contains("out of memory")
+        || lower.contains("javascript heap")
+        || lower.contains("oomkilled")
+        || lower.contains("killed\n")
+        || lower.ends_with("killed")
+}
+
 #[cfg(test)]
 mod path_guard_tests {
     use super::*;
+
+    #[test]
+    fn oom_build_error_classifier_detects_137_134_and_heap_oom() {
+        assert!(is_oom_build_error(
+            r#"process "/bin/sh -c npm run build" did not complete successfully: exit code: 134"#
+        ));
+        assert!(is_oom_build_error("exit code: 137"));
+        assert!(is_oom_build_error("FATAL ERROR: JavaScript heap out of memory"));
+        assert!(!is_oom_build_error("Dockerfile not found"));
+    }
 
     #[test]
     fn build_context_tar_rejects_unc_and_dockerfile_escapes() {

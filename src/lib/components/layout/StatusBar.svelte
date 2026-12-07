@@ -34,10 +34,17 @@
 			: 'Docker Engine / WSL2 stopped (click Settings to start)'
 	);
 	const containersRamLabel = $derived(formatSizeMb(engineStore.containersRamMb));
+	const wslMemoryHigh = $derived(
+		engineStore.engineOnline &&
+			engineStore.wslLimitMb > 0 &&
+			engineStore.wslUsedMb / engineStore.wslLimitMb >= 0.88
+	);
 	const wslTooltip = $derived(
-		engineStore.wslDistro
-			? `WSL2 VM (${engineStore.wslDistro}): ${wslRamLabel} / ${wslLimitLabel} limit · Containers: ${containersRamLabel}`
-			: `WSL2 VM: ${wslRamLabel} / ${wslLimitLabel} limit · Containers: ${containersRamLabel}`
+		`${
+			engineStore.wslDistro
+				? `WSL2 VM (${engineStore.wslDistro}): ${wslRamLabel} / ${wslLimitLabel} limit · Containers: ${containersRamLabel}`
+				: `WSL2 VM: ${wslRamLabel} / ${wslLimitLabel} limit · Containers: ${containersRamLabel}`
+		}${wslMemoryHigh ? ' · Memory pressure ≥88% (consider raising WSL2 RAM limit in Settings)' : ''}`
 	);
 </script>
 
@@ -86,12 +93,19 @@
 
 	<!-- Right Cluster: RAM, CPU, Disk, Reclaimable, Dev Radar Bell -->
 	<div class="flex items-center gap-3.5 tabular-nums">
-		<span
+		<button
+			type="button"
+			onclick={() => void goto('/settings')}
 			title={wslTooltip}
-			class="hidden cursor-default items-center gap-1 transition-colors hover:text-[var(--k-text-primary)] sm:inline-flex"
+			class="hidden items-center gap-1 transition-colors hover:text-[var(--k-text-primary)] sm:inline-flex {wslMemoryHigh
+				? 'text-[var(--k-warning)]'
+				: ''}"
 		>
-			RAM <span class="font-medium text-[var(--k-text-primary)]">{wslRamLabel}</span>
-		</span>
+			RAM
+			<span class="font-medium {wslMemoryHigh ? 'text-[var(--k-warning)]' : 'text-[var(--k-text-primary)]'}">
+				{wslRamLabel}
+			</span>
+		</button>
 
 		<span
 			title="Host & WSL2 CPU usage"

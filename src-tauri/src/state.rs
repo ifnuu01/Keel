@@ -75,6 +75,9 @@ impl AppState {
         };
         let databases = DatabaseManager::new(data_dir.clone());
 
+        let initial_builds =
+            crate::docker::builds_networks::load_persisted_build_history(&data_dir);
+
         Self {
             config: RwLock::new(loaded_config),
             telemetry: RwLock::new(initial_telemetry),
@@ -87,7 +90,7 @@ impl AppState {
             wsl_supervisor: WslKeepaliveSupervisor::new(),
             idle_sleep_monitor: IdleSleepMonitor::new(),
             window_lifecycle_lock: Mutex::new(()),
-            build_history: RwLock::new(Vec::new()),
+            build_history: RwLock::new(initial_builds),
             build_logs: RwLock::new(HashMap::new()),
             active_builds: Arc::new(AtomicUsize::new(0)),
             data_dir,

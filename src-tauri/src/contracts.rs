@@ -389,6 +389,12 @@ pub struct BuildRecord {
     pub duration_ms: u64,
     pub steps: Vec<BuildStep>,
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +569,10 @@ pub struct DockerDaemonConfig {
     pub insecure_registries: Vec<String>,
     pub registry_mirrors: Vec<String>,
     pub custom_ca_hosts: Vec<String>,
+    #[serde(default)]
+    pub buildkit_gc_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buildkit_gc_keep_storage_gb: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +581,10 @@ pub struct DockerDaemonConfigUpdate {
     pub insecure_registries: Vec<String>,
     pub registry_mirrors: Vec<String>,
     pub restart_daemon: bool,
+    #[serde(default)]
+    pub buildkit_gc_enabled: Option<bool>,
+    #[serde(default)]
+    pub buildkit_gc_keep_storage_gb: Option<u32>,
 }
 
 // ============================================================================

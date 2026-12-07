@@ -364,6 +364,75 @@ pub fn parse_daemon_registry_fields(raw: &str) -> KeelResult<(Vec<String>, Vec<S
     ))
 }
 
+/// Parsed `builder.gc` settings from `/etc/docker/daemon.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildKitGcConfig {
+    pub enabled: bool,
+    pub keep_storage_gb: Option<u32>,
+}
+
+/// Optional update payload for `builder.gc` inside `/etc/docker/daemon.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildKitGcUpdate {
+    pub enabled: Option<bool>,
+    pub keep_storage_gb: Option<u32>,
+}
+
+/// Parses `"2GB"`, `"6GiB"`, `"6144MB"`, or plain numbers into whole GiB (minimum 1 GiB when > 0).
+fn parse_keep_storage_gb(val: &serde_json::Value) -> Option<u32> {
+    if let Some(num) = val.as_u64() {
+        return u32::try_from((num / (1024 * 1024 * 1024)).max(1)).ok();
+    }
+    let raw = val.as_str()?.trim().to_ascii_lowercase();
+    if let Some(gb) = raw.strip_suffix("gib").or_else(|| raw.strip_suffix("gb")) {
+        return gb.trim().parse::<u32>().ok().filter(|&v| v > 0);
+    }
+    if let Some(mb) = raw.strip_suffix("mib").or_else(|| raw.strip_suffix("mb")) {
+        let m = mb.trim().parse::<u32>().ok()?;
+        return Some((m / 1024).max(1));
+    }
+    raw.parse::<u32>().ok().filter(|&v| v > 0)
+}
+
+/// Extracts `builder.gc` settings from raw `daemon.json` text.
+pub fn parse_daemon_buildkit_gc(raw: &str) -> KeelResult<BuildKitGcConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(BuildKitGcConfig::default());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+        KeelError::with_detail(
+            "INVALID_DAEMON_JSON",
+            "Existing /etc/docker/daemon.json is not valid JSON",
+            err.to_string(),
+        )
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(KeelError::new(
+            "INVALID_DAEMON_JSON",
+            "Existing /etc/docker/daemon.json must be a JSON object",
+        ));
+    };
+    let Some(gc_obj) = obj
+        .get("builder")
+        .and_then(|b| b.get("gc"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(BuildKitGcConfig::default());
+    };
+    let enabled = gc_obj
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let keep_storage_gb = gc_obj
+        .get("defaultKeepStorage")
+        .and_then(parse_keep_storage_gb);
+    Ok(BuildKitGcConfig {
+        enabled,
+        keep_storage_gb,
+    })
+}
+
 /// Non-destructively merges `insecure-registries` and `registry-mirrors` into existing
 /// `/etc/docker/daemon.json`, preserving all other keys (`storage-driver`, `log-driver`,
 /// `log-opts`, `features`, `builder.gc`, etc.).
@@ -371,6 +440,21 @@ pub fn merge_daemon_json(
     existing_raw: &str,
     insecure_registries: &[RegistryHost],
     registry_mirrors: &[RegistryMirrorUrl],
+) -> KeelResult<String> {
+    merge_daemon_json_with_gc(
+        existing_raw,
+        insecure_registries,
+        registry_mirrors,
+        BuildKitGcUpdate::default(),
+    )
+}
+
+/// Non-destructively merges registry lists and optional `builder.gc` settings into `/etc/docker/daemon.json`.
+pub fn merge_daemon_json_with_gc(
+    existing_raw: &str,
+    insecure_registries: &[RegistryHost],
+    registry_mirrors: &[RegistryMirrorUrl],
+    gc_update: BuildKitGcUpdate,
 ) -> KeelResult<String> {
     let trimmed = existing_raw.trim();
     let mut map = if trimmed.is_empty() {
@@ -423,6 +507,36 @@ pub fn merge_daemon_json(
         map.insert(
             "registry-mirrors".to_string(),
             serde_json::Value::Array(dedup_mirrors),
+        );
+    }
+
+    if gc_update.enabled.is_some() || gc_update.keep_storage_gb.is_some() {
+        let mut builder_obj = map
+            .get("builder")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut gc_obj = builder_obj
+            .get("gc")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(enabled) = gc_update.enabled {
+            gc_obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        }
+        if let Some(gb) = gc_update.keep_storage_gb {
+            let clamped = gb.clamp(1, 500);
+            gc_obj.insert(
+                "defaultKeepStorage".to_string(),
+                serde_json::Value::String(format!("{clamped}GB")),
+            );
+        }
+
+        builder_obj.insert("gc".to_string(), serde_json::Value::Object(gc_obj));
+        map.insert(
+            "builder".to_string(),
+            serde_json::Value::Object(builder_obj),
         );
     }
 
@@ -604,23 +718,27 @@ async fn list_custom_ca_hosts() -> KeelResult<Vec<String>> {
     Ok(Vec::new())
 }
 
-/// Reads the current Docker daemon registry configuration (`daemon.json` + custom CA cert hosts).
+/// Reads the current Docker daemon registry and BuildKit GC configuration (`daemon.json` + custom CA certs).
 pub async fn read_daemon_config() -> KeelResult<DockerDaemonConfig> {
     let raw = read_daemon_json_raw().await?;
     let (insecure_registries, registry_mirrors) = parse_daemon_registry_fields(&raw)?;
+    let gc = parse_daemon_buildkit_gc(&raw)?;
     let custom_ca_hosts = list_custom_ca_hosts().await?;
     Ok(DockerDaemonConfig {
         insecure_registries,
         registry_mirrors,
         custom_ca_hosts,
+        buildkit_gc_enabled: gc.enabled,
+        buildkit_gc_keep_storage_gb: gc.keep_storage_gb,
     })
 }
 
-/// Validates and non-destructively writes `insecure-registries` & `registry-mirrors` to
+/// Validates and non-destructively writes registry lists and BuildKit GC settings to
 /// `/etc/docker/daemon.json` via `stdin` pipe + atomic `mv`, optionally restarting `dockerd`.
 pub async fn update_daemon_config(
     raw_insecure: &[String],
     raw_mirrors: &[String],
+    gc_update: BuildKitGcUpdate,
     apply_mode: DaemonApplyMode,
 ) -> KeelResult<DockerDaemonConfig> {
     let insecure_hosts: Vec<RegistryHost> = raw_insecure
@@ -634,7 +752,8 @@ pub async fn update_daemon_config(
         .collect::<KeelResult<Vec<_>>>()?;
 
     let existing_raw = read_daemon_json_raw().await?;
-    let merged = merge_daemon_json(&existing_raw, &insecure_hosts, &mirror_urls)?;
+    let merged =
+        merge_daemon_json_with_gc(&existing_raw, &insecure_hosts, &mirror_urls, gc_update)?;
 
     let (mk_ok, _, mk_err) =
         run_wsl_command(&["mkdir", "-p", "/etc/docker"], WSL_IO_TIMEOUT).await?;
@@ -909,6 +1028,27 @@ mod tests {
             serde_json::json!(["192.168.1.50:5000"])
         );
         assert!(empty_parsed.get("registry-mirrors").is_none());
+    }
+
+    #[test]
+    fn parse_and_merge_buildkit_gc_preserves_other_daemon_keys() {
+        let merged = merge_daemon_json_with_gc(
+            r#"{"storage-driver":"overlay2"}"#,
+            &[],
+            &[],
+            BuildKitGcUpdate {
+                enabled: Some(true),
+                keep_storage_gb: Some(6),
+            },
+        )
+        .expect("merge gc ok");
+
+        let parsed_gc = parse_daemon_buildkit_gc(&merged).expect("parse gc ok");
+        assert!(parsed_gc.enabled);
+        assert_eq!(parsed_gc.keep_storage_gb, Some(6));
+        let val: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(val["storage-driver"], "overlay2");
+        assert_eq!(val["builder"]["gc"]["defaultKeepStorage"], "6GB");
     }
 
     #[test]
