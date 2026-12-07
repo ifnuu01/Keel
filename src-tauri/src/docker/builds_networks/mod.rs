@@ -2,6 +2,7 @@ mod builds;
 mod commands;
 mod history_db;
 mod networks;
+mod status_blob;
 
 use crate::contracts::BuildStep;
 use serde::{Deserialize, Serialize};
@@ -12,21 +13,33 @@ pub use builds::{
     list_buildkit_cache_entries, normalize_buildkit_cache_entry, parse_builder_prune_output,
     parse_dockerignore, prune_buildkit_cache_entries, run_image_build, DockerIgnoreRule,
 };
+pub use commands::*;
 pub use history_db::{
     fetch_buildkit_cli_history, load_persisted_build_history, merge_build_history,
     parse_buildkit_history_db, persist_build_history_atomic,
 };
-pub use commands::*;
 pub use networks::{
     check_network_deletable, create_docker_network, is_built_in_network_name, list_docker_networks,
     normalize_network_summary, parse_network_remove_error, prune_docker_networks,
     remove_docker_network, remove_docker_networks_bulk, validate_cidr,
     validate_create_network_spec,
 };
+pub use status_blob::{
+    decode_status_blob, fetch_cli_build_details, load_dismissed_cli_builds,
+    record_dismissed_cli_builds, validate_sha256_digest,
+};
 
 pub const BUILT_IN_NETWORKS: [&str; 3] = ["bridge", "host", "none"];
 pub const ALLOWED_NETWORK_DRIVERS: [&str; 5] = ["bridge", "overlay", "macvlan", "ipvlan", "host"];
 pub const BUILD_PROGRESS_EVENT: &str = "keel://build-progress";
+
+/// Full step breakdown and stdout/stderr logs for a single build record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildDetailsResponse {
+    pub steps: Vec<BuildStep>,
+    pub logs: Vec<String>,
+}
 
 /// Input specification for triggering a Docker / `BuildKit` image build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

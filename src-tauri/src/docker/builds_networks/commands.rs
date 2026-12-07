@@ -6,14 +6,17 @@ use super::networks::{
     create_docker_network, list_docker_networks, prune_docker_networks, remove_docker_network,
     remove_docker_networks_bulk, validate_create_network_spec,
 };
+use super::status_blob::{
+    fetch_cli_build_details, load_dismissed_cli_builds, record_dismissed_cli_builds,
+};
 use super::{
-    BuildCachePruneResult, BuildImageSpec, BulkNetworkRemoveResult, CreateNetworkSpec,
-    NetworkPruneResult, BUILD_PROGRESS_EVENT,
+    BuildCachePruneResult, BuildDetailsResponse, BuildImageSpec, BulkNetworkRemoveResult,
+    CreateNetworkSpec, NetworkPruneResult, BUILD_PROGRESS_EVENT,
 };
 use crate::contracts::{BuildKitCacheEntry, BuildRecord, KeelResult, NetworkSummary};
 use crate::docker::registry_auth::RegistryAuthManager;
 use crate::state::AppState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::RwLock;
 
@@ -25,7 +28,14 @@ pub async fn list_builds(state: State<'_, AppState>) -> KeelResult<Vec<BuildReco
         let history = state.build_history.read().await;
         history.clone()
     };
-    let cli_records = fetch_buildkit_cli_history().await;
+    let data_dir = state.data_dir.clone();
+    let dismissed_task = tokio::task::spawn_blocking(move || load_dismissed_cli_builds(&data_dir));
+    let (cli_raw, dismissed_res) = tokio::join!(fetch_buildkit_cli_history(), dismissed_task);
+    let dismissed = dismissed_res.unwrap_or_default();
+    let cli_records: Vec<BuildRecord> = cli_raw
+        .into_iter()
+        .filter(|r| !dismissed.contains(&r.id))
+        .collect();
     Ok(merge_build_history(&ui_records, &cli_records, MAX_BUILD_HISTORY))
 }
 
@@ -36,6 +46,87 @@ pub async fn get_build_logs(
 ) -> KeelResult<Vec<String>> {
     let logs = state.build_logs.read().await;
     Ok(logs.get(&build_id).cloned().unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn get_build_details(
+    state: State<'_, AppState>,
+    build_id: String,
+) -> KeelResult<BuildDetailsResponse> {
+    let ui_steps = {
+        let history = state.build_history.read().await;
+        history
+            .iter()
+            .find(|r| r.id == build_id)
+            .map(|r| r.steps.clone())
+            .unwrap_or_default()
+    };
+    let ui_logs = {
+        let logs = state.build_logs.read().await;
+        logs.get(&build_id).cloned().unwrap_or_default()
+    };
+    if !ui_steps.is_empty() || !ui_logs.is_empty() {
+        return Ok(BuildDetailsResponse {
+            steps: ui_steps,
+            logs: ui_logs,
+        });
+    }
+    Ok(fetch_cli_build_details(&build_id).await)
+}
+
+#[tauri::command]
+pub async fn delete_builds(
+    state: State<'_, AppState>,
+    build_ids: Vec<String>,
+) -> KeelResult<u32> {
+    let target_ids: HashSet<String> = build_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if target_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let (removed_ui_ids, snapshot): (HashSet<String>, Vec<BuildRecord>) = {
+        let mut history = state.build_history.write().await;
+        let mut removed = HashSet::new();
+        history.retain(|r| {
+            if target_ids.contains(&r.id) {
+                removed.insert(r.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        (removed, history.clone())
+    };
+    {
+        let mut log_map = state.build_logs.write().await;
+        for id in &target_ids {
+            log_map.remove(id);
+        }
+    }
+
+    let cli_dismiss_ids: Vec<String> = target_ids
+        .iter()
+        .filter(|id| !removed_ui_ids.contains(*id))
+        .cloned()
+        .collect();
+    let persist_ui = !removed_ui_ids.is_empty();
+    let data_dir = state.data_dir.clone();
+
+    let _ = tokio::task::spawn_blocking(move || {
+        if persist_ui {
+            persist_build_history_atomic(&data_dir, &snapshot);
+        }
+        if !cli_dismiss_ids.is_empty() {
+            record_dismissed_cli_builds(&data_dir, &cli_dismiss_ids);
+        }
+    })
+    .await;
+
+    Ok(u32::try_from(target_ids.len()).unwrap_or(u32::MAX))
 }
 
 #[tauri::command]

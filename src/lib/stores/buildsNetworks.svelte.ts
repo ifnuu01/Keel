@@ -315,8 +315,10 @@ class BuildsNetworksStore {
 	registries = $state<RegistryProfile[]>([]);
 
 	loadingBuilds = $state<boolean>(false);
+	loadingBuildDetailsId = $state<string | null>(null);
 	hasLoadedBuilds = $state<boolean>(false);
 	building = $state<boolean>(false);
+	deletingBuilds = $state<boolean>(false);
 	pruningCache = $state<boolean>(false);
 	loadingNetworks = $state<boolean>(false);
 	hasLoadedNetworks = $state<boolean>(false);
@@ -330,6 +332,7 @@ class BuildsNetworksStore {
 	lastNetworksError = $state<string | null>(null);
 
 	private initializedDemo = false;
+	private loadedDetailsIds = new Set<string>();
 	private pendingLogBatches = new Map<string, string[]>();
 	private logFlushHandle: ReturnType<typeof requestAnimationFrame> | ReturnType<typeof setTimeout> | null =
 		null;
@@ -472,6 +475,38 @@ class BuildsNetworksStore {
 		this.pendingLogBatches.clear();
 	}
 
+	private async hydrateBuildDetails(buildId: string): Promise<void> {
+		if (!isTauriRuntime()) return;
+		if (this.pendingLogBatches.has(buildId)) return;
+		const existing = this.builds.find((b) => b.id === buildId);
+		const alreadyHasSteps = Boolean(existing && existing.steps.length > 0);
+		if (this.loadedDetailsIds.has(buildId) && (alreadyHasSteps || existing?.source !== 'cli') && this.buildLogs[buildId]) {
+			return;
+		}
+		this.loadingBuildDetailsId = buildId;
+		try {
+			const details = await keelClient.getBuildDetails(buildId);
+			if (details.steps.length > 0) {
+				const idx = this.builds.findIndex((b) => b.id === buildId);
+				if (idx >= 0 && this.builds[idx]!.steps.length === 0) {
+					const nextBuilds = [...this.builds];
+					nextBuilds[idx] = { ...nextBuilds[idx]!, steps: details.steps };
+					this.builds = nextBuilds;
+				}
+			}
+			if (details.logs.length > 0 || !(buildId in this.buildLogs)) {
+				this.applyBuildLogSnapshot(buildId, details.logs);
+			}
+			this.loadedDetailsIds.add(buildId);
+		} catch {
+			// Non-fatal: details/logs may not exist for older builds
+		} finally {
+			if (this.loadingBuildDetailsId === buildId) {
+				this.loadingBuildDetailsId = null;
+			}
+		}
+	}
+
 	async loadBuildsAndCache(): Promise<void> {
 		this.ensureDemoSeeded();
 		if (!isTauriRuntime()) return;
@@ -479,19 +514,26 @@ class BuildsNetworksStore {
 		this.loadingBuilds = true;
 		this.lastBuildsError = null;
 		try {
+			const previousStepsById = new Map<string, BuildRecord['steps']>(
+				this.builds.filter((b) => b.steps.length > 0).map((b) => [b.id, b.steps])
+			);
 			const [builds, cache] = await Promise.all([
 				keelClient.listBuilds(),
 				keelClient.listBuildkitCache()
 			]);
-			this.builds = builds;
+			this.builds = builds.map((b) => {
+				if (b.steps.length === 0) {
+					const cached = previousStepsById.get(b.id);
+					if (cached) return { ...b, steps: cached };
+				}
+				return b;
+			});
 			this.cacheEntries = cache;
 			if (!builds.some((b) => b.id === this.selectedBuildId)) {
 				this.selectedBuildId = builds[0]?.id ?? null;
 			}
 			if (this.selectedBuildId) {
-				const targetId = this.selectedBuildId;
-				const logs = await keelClient.getBuildLogs(targetId);
-				this.applyBuildLogSnapshot(targetId, logs);
+				await this.hydrateBuildDetails(this.selectedBuildId);
 			}
 		} catch (err: unknown) {
 			const normalized = normalizeKeelError(err);
@@ -504,13 +546,45 @@ class BuildsNetworksStore {
 
 	async selectBuild(buildId: string): Promise<void> {
 		this.selectedBuildId = buildId;
-		if (!isTauriRuntime()) return;
-		if (this.buildLogs[buildId] && !this.pendingLogBatches.has(buildId)) return;
+		await this.hydrateBuildDetails(buildId);
+	}
+
+	async deleteBuilds(buildIds: string[]): Promise<number> {
+		const ids = [...new Set(buildIds.map((id) => id.trim()).filter(Boolean))];
+		if (ids.length === 0) return 0;
+
+		this.deletingBuilds = true;
 		try {
-			const logs = await keelClient.getBuildLogs(buildId);
-			this.applyBuildLogSnapshot(buildId, logs);
-		} catch {
-			// Non-fatal: logs may be empty
+			const removedCount = isTauriRuntime() ? await keelClient.deleteBuilds(ids) : ids.length;
+			const idSet = new Set(ids);
+			this.builds = this.builds.filter((b) => !idSet.has(b.id));
+			const nextLogs = { ...this.buildLogs };
+			for (const id of ids) {
+				delete nextLogs[id];
+				this.loadedDetailsIds.delete(id);
+			}
+			this.buildLogs = nextLogs;
+			if (this.selectedBuildId && idSet.has(this.selectedBuildId)) {
+				this.selectedBuildId = this.builds[0]?.id ?? null;
+				if (this.selectedBuildId) {
+					void this.hydrateBuildDetails(this.selectedBuildId);
+				}
+			}
+			navStore.pushToast({
+				tone: 'success',
+				title: `Removed ${removedCount} build record${removedCount === 1 ? '' : 's'}`
+			});
+			return removedCount;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to remove build history',
+				detail: normalized.message
+			});
+			return 0;
+		} finally {
+			this.deletingBuilds = false;
 		}
 	}
 
