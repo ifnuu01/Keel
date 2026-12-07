@@ -13,6 +13,7 @@ import {
 import type {
 	BuildKitCacheEntry,
 	BuildRecord,
+	DockerDeltaEvent,
 	NetworkSummary,
 	RegistryProfile
 } from '$lib/ipc/contracts';
@@ -516,7 +517,29 @@ class BuildsNetworksStore {
 	subscribeBuildProgress(): () => void {
 		if (!isTauriRuntime()) return () => {};
 		let unlisten: UnlistenFn | null = null;
+		let unlistenDelta: UnlistenFn | null = null;
+		let deltaTimer: ReturnType<typeof setTimeout> | null = null;
 		let disposed = false;
+
+		void listen<DockerDeltaEvent>('docker:delta-event', (event) => {
+			if (disposed) return;
+			const t = event.payload.entityType;
+			if (t !== 'builder' && t !== 'image') return;
+			if (deltaTimer) clearTimeout(deltaTimer);
+			deltaTimer = setTimeout(() => {
+				if (!disposed) {
+					void this.loadBuildsAndCache();
+				}
+			}, 450);
+		})
+			.then((fn) => {
+				if (disposed) {
+					fn();
+				} else {
+					unlistenDelta = fn;
+				}
+			})
+			.catch(() => {});
 
 		void listen<BuildProgressEvent>('keel://build-progress', (event) => {
 			if (disposed) return;
@@ -562,8 +585,10 @@ class BuildsNetworksStore {
 
 		return () => {
 			disposed = true;
+			if (deltaTimer) clearTimeout(deltaTimer);
 			this.cancelScheduledLogFlush();
 			unlisten?.();
+			unlistenDelta?.();
 		};
 	}
 

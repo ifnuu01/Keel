@@ -144,12 +144,25 @@
 		return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 	}
 
-	// Docker Daemon & Local Registries (daemon.json + custom CA certs)
+	// Docker Daemon & Local Registries (daemon.json + custom CA certs + BuildKit GC)
 	let daemonConfig = $state<DockerDaemonConfig>({
 		insecureRegistries: [],
 		registryMirrors: [],
-		customCaHosts: []
+		customCaHosts: [],
+		buildkitGcEnabled: false,
+		buildkitGcKeepStorageGb: 6
 	});
+	const gcKeepOptions: readonly DropdownOption<string>[] = [
+		{ value: '4', label: '4 GB keep', hint: 'Tight disk footprint' },
+		{ value: '6', label: '6 GB keep', hint: 'Balanced default' },
+		{ value: '8', label: '8 GB keep', hint: 'Node / Rust multi-stage' },
+		{ value: '12', label: '12 GB keep', hint: 'Large monorepo builds' },
+		{ value: '20', label: '20 GB keep', hint: 'Heavy multi-project cache' }
+	];
+	let gcKeepSelection = $derived(String(daemonConfig.buildkitGcKeepStorageGb ?? 6));
+	const lowWslMemoryGuardrail = $derived(
+		Number(wslMemory) <= 2 && (wslStatus?.recommended?.hostRamGb ?? 0) >= 12
+	);
 	let loadingDaemonConfig = $state<boolean>(false);
 	let savingDaemonConfig = $state<boolean>(false);
 	let uploadingCaCert = $state<boolean>(false);
@@ -250,7 +263,9 @@
 			daemonConfig = {
 				insecureRegistries: ['192.168.1.50:5000'],
 				registryMirrors: [],
-				customCaHosts: []
+				customCaHosts: [],
+				buildkitGcEnabled: true,
+				buildkitGcKeepStorageGb: 6
 			};
 			return;
 		}
@@ -947,7 +962,9 @@
 			const updated = await keelClient.updateDockerDaemonConfig({
 				insecureRegistries: daemonConfig.insecureRegistries,
 				registryMirrors: daemonConfig.registryMirrors,
-				restartDaemon
+				restartDaemon,
+				buildkitGcEnabled: daemonConfig.buildkitGcEnabled,
+				buildkitGcKeepStorageGb: daemonConfig.buildkitGcKeepStorageGb ?? 6
 			});
 			daemonConfig = updated;
 			daemonConfigDirty = false;
@@ -1284,6 +1301,22 @@
 					</div>
 				</div>
 
+				{#if lowWslMemoryGuardrail}
+					<div class="flex flex-wrap items-center justify-between gap-3 bg-[var(--k-warning-soft)] px-5 py-3 text-[12px] text-[var(--k-warning)]">
+						<span>
+							Current <strong>{wslMemory} GB</strong> cap risks OOM failures (exit 137/134) during Node/TypeScript Docker builds. Recommended ceiling is <strong>{wslStatus?.recommended?.memoryLimitGb ?? 6} GB</strong> (idle RAM stays low via <span class="font-keel-code">autoMemoryReclaim=gradual</span>).
+						</span>
+						<button
+							type="button"
+							disabled={savingConfig || savingWsl}
+							onclick={() => void handleWslMemoryChange(String(wslStatus?.recommended?.memoryLimitGb ?? 6))}
+							class="k-btn btn-calm h-7 px-3 text-[11.5px]"
+						>
+							Raise to {wslStatus?.recommended?.memoryLimitGb ?? 6} GB
+						</button>
+					</div>
+				{/if}
+
 				<div class="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
 					<div>
 						<div class="font-medium">Auto-Idle Engine Sleep</div>
@@ -1450,6 +1483,50 @@
 						{daemonValidationError}
 					</div>
 				{/if}
+
+				<!-- BuildKit Cache Auto-GC -->
+				<div class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+					<div>
+						<div class="font-semibold">BuildKit Cache Auto-GC</div>
+						<div class="mt-0.5 text-[12px] text-[var(--k-muted)]">
+							Cap persistent layer cache retention in <span class="font-keel-code text-[11.5px]">builder.gc</span> so builds stay fast without bloating <span class="font-keel-code text-[11.5px]">ext4.vhdx</span>.
+						</div>
+					</div>
+					<div class="flex items-center gap-2.5">
+						{#if daemonConfig.buildkitGcEnabled}
+							<div class="inline-flex h-8 items-center overflow-hidden rounded-[7px] border border-[var(--k-border)] bg-[var(--k-surface-sub)]">
+								<CustomDropdown
+									variant="inline"
+									align="right"
+									options={gcKeepOptions}
+									value={gcKeepSelection}
+									disabled={savingDaemonConfig}
+									ariaLabel="BuildKit GC Keep Storage"
+									onchange={(val) => {
+										daemonConfig = {
+											...daemonConfig,
+											buildkitGcKeepStorageGb: Number(val)
+										};
+										daemonConfigDirty = true;
+									}}
+								/>
+							</div>
+						{/if}
+						<ToggleSwitch
+							checked={daemonConfig.buildkitGcEnabled}
+							disabled={savingDaemonConfig}
+							ariaLabel="BuildKit Cache Auto-GC"
+							onchange={(next) => {
+								daemonConfig = {
+									...daemonConfig,
+									buildkitGcEnabled: next,
+									buildkitGcKeepStorageGb: daemonConfig.buildkitGcKeepStorageGb ?? 6
+								};
+								daemonConfigDirty = true;
+							}}
+						/>
+					</div>
+				</div>
 
 				<!-- Insecure Registries -->
 				<div class="space-y-3 px-5 py-4">

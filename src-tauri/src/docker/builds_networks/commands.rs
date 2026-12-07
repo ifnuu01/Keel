@@ -1,4 +1,7 @@
 use super::builds::{list_buildkit_cache_entries, prune_buildkit_cache_entries, run_image_build};
+use super::history_db::{
+    fetch_buildkit_cli_history, merge_build_history, persist_build_history_atomic,
+};
 use super::networks::{
     create_docker_network, list_docker_networks, prune_docker_networks, remove_docker_network,
     remove_docker_networks_bulk, validate_create_network_spec,
@@ -18,8 +21,12 @@ const MAX_BUILD_HISTORY: usize = 50;
 
 #[tauri::command]
 pub async fn list_builds(state: State<'_, AppState>) -> KeelResult<Vec<BuildRecord>> {
-    let history = state.build_history.read().await;
-    Ok(history.clone())
+    let ui_records = {
+        let history = state.build_history.read().await;
+        history.clone()
+    };
+    let cli_records = fetch_buildkit_cli_history().await;
+    Ok(merge_build_history(&ui_records, &cli_records, MAX_BUILD_HISTORY))
 }
 
 #[tauri::command]
@@ -46,12 +53,18 @@ pub async fn start_image_build(
     })
     .await;
 
-    record_completed_build(
+    let snapshot = record_completed_build(
         &state.build_history,
         &state.build_logs,
         record.clone(),
         logs,
     )
+    .await;
+
+    let data_dir = state.data_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        persist_build_history_atomic(&data_dir, &snapshot);
+    })
     .await;
 
     Ok(record)
@@ -62,22 +75,24 @@ async fn record_completed_build(
     logs_lock: &RwLock<HashMap<String, Vec<String>>>,
     record: BuildRecord,
     logs: Vec<String>,
-) {
+) -> Vec<BuildRecord> {
     let build_id = record.id.clone();
-    let evicted_ids: Vec<String> = {
+    let (evicted_ids, snapshot): (Vec<String>, Vec<BuildRecord>) = {
         let mut history = history_lock.write().await;
         history.insert(0, record);
-        if history.len() > MAX_BUILD_HISTORY {
+        let evicted = if history.len() > MAX_BUILD_HISTORY {
             history.drain(MAX_BUILD_HISTORY..).map(|r| r.id).collect()
         } else {
             Vec::new()
-        }
+        };
+        (evicted, history.clone())
     };
     let mut log_map = logs_lock.write().await;
     for evicted_id in evicted_ids {
         log_map.remove(&evicted_id);
     }
     log_map.insert(build_id, logs);
+    snapshot
 }
 
 #[tauri::command]
@@ -166,6 +181,9 @@ mod tests {
                 duration_ms: 10,
                 steps: Vec::new(),
                 error_message: None,
+                source: Some("ui".to_string()),
+                cached_steps: None,
+                total_steps: None,
             };
             record_completed_build(&history, &logs, record, vec![format!("log-{idx}")]).await;
         }

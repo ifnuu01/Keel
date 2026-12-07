@@ -147,6 +147,9 @@ export interface BuildRecord {
 	durationMs: number;
 	steps: BuildStep[];
 	errorMessage: string | null;
+	source?: 'ui' | 'cli';
+	cachedSteps?: number | null;
+	totalSteps?: number | null;
 }
 
 export interface BuildKitCacheEntry {
@@ -274,12 +277,16 @@ export interface DockerDaemonConfig {
 	insecureRegistries: string[];
 	registryMirrors: string[];
 	customCaHosts: string[];
+	buildkitGcEnabled: boolean;
+	buildkitGcKeepStorageGb?: number | null;
 }
 
 export interface DockerDaemonConfigUpdate {
 	insecureRegistries: string[];
 	registryMirrors: string[];
 	restartDaemon: boolean;
+	buildkitGcEnabled?: boolean;
+	buildkitGcKeepStorageGb?: number | null;
 }
 
 // ============================================================================
