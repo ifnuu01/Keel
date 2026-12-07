@@ -136,15 +136,15 @@
 					<li>Hardware virtualization enabled in BIOS/UEFI with WSL2 support.</li>
 					<li>Microsoft Edge WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10).</li>
 				</ul>
-				<h2 id="installer-formats">Installer formats (v0.1.0)</h2>
+				<h2 id="installer-formats">Installer formats (v0.1.1)</h2>
 				<div class="docs-table-wrap">
 					<table class="docs-table">
 						<thead>
 							<tr><th>Package</th><th>Size</th><th>Recommended for</th></tr>
 						</thead>
 						<tbody>
-							<tr><td><code>Keel_0.1.0_x64-setup.exe</code></td><td>4.97 MB</td><td>Fast per-user Windows installation</td></tr>
-							<tr><td><code>Keel_0.1.0_x64_en-US.msi</code></td><td>7.18 MB</td><td>Managed enterprise or MSI deployments</td></tr>
+							<tr><td><code>Keel_0.1.1_x64-setup.exe</code></td><td>4.97 MB</td><td>Fast per-user Windows installation</td></tr>
+							<tr><td><code>Keel_0.1.1_x64_en-US.msi</code></td><td>7.18 MB</td><td>Managed enterprise or MSI deployments</td></tr>
 							<tr><td><code>keel.exe</code></td><td>13.4 MB</td><td>Portable direct execution without installer</td></tr>
 						</tbody>
 					</table>
