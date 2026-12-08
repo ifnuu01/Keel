@@ -31,6 +31,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "publisher": "Keel Contributors",
     "category": "DeveloperTool",
     "shortDescription": "Lightweight Windows Docker Engine, Dev Radar, and Database Studio",
@@ -61,6 +62,14 @@
         "bannerPath": "icons/wix-banner.bmp",
         "dialogImagePath": "icons/wix-dialog.bmp"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFGQUQ2N0Y4MENCRUJCOTUKUldTVnU3NE0rR2V0SDJuR05zL083SUt2bVVyeTNWUm1DMTVqdHF4RUdHdk5Ma1FOb0czTjJjbmsK",
+      "endpoints": [
+        "https://github.com/ifnuu01/Keel/releases/latest/download/latest.json"
+      ]
     }
   }
 }

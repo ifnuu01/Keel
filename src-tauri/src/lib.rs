@@ -8,6 +8,7 @@ pub mod radar;
 pub mod state;
 pub mod telemetry;
 pub mod tray;
+pub mod updater;
 pub mod wsl;
 
 use crate::docker::{discover_docker_wsl_distro_for_mode, EngineStatus};
@@ -39,6 +40,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             ensure_main_window(app);
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .setup(|app| {
             setup_system_tray(app)?;
@@ -231,6 +233,8 @@ pub fn run() {
             docker::import::inspect_docker_desktop_import,
             docker::import::start_docker_desktop_import,
             docker::import::cancel_docker_desktop_import,
+            updater::check_for_updates,
+            updater::install_available_update,
         ]);
 
     match builder.build(tauri::generate_context!()) {

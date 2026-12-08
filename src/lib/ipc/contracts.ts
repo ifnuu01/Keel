@@ -39,6 +39,9 @@ export interface AppConfig {
 	engineMode: EngineMode;
 	idleSleepMinutes?: number | null;
 	onboardingResumePending?: boolean;
+	autoCheckUpdates?: boolean;
+	includePrereleases?: boolean;
+	lastUpdateCheckEpochMs?: number | null;
 }
 
 // ============================================================================
@@ -913,4 +916,42 @@ export interface DockerDesktopImportSummary {
 	cancelled: boolean;
 	totalBytesTransferred: number;
 	items: DockerDesktopImportItemResult[];
+}
+
+// ============================================================================
+// Signed Auto-Updater (TKT-KEEL-84)
+// ============================================================================
+
+export type UpdateCheckStatus = 'available' | 'upToDate' | 'skipped' | 'offline';
+
+export interface UpdateCheckResult {
+	status: UpdateCheckStatus;
+	currentVersion: string;
+	latestVersion: string | null;
+	releaseNotes: string | null;
+	releaseUrl: string | null;
+	publishedAt: string | null;
+	isPortable: boolean;
+	isPrerelease: boolean;
+	message: string;
+}
+
+export interface UpdateProgressEvent {
+	phase: string;
+	downloadedBytes: number;
+	totalBytes: number | null;
+	percent: number | null;
+	message: string;
+}
+
+export type UpdateInstallStatus =
+	| 'installed'
+	| 'blockedByActiveBuilds'
+	| 'portableOnly'
+	| 'upToDate';
+
+export interface UpdateInstallResult {
+	status: UpdateInstallStatus;
+	activeBuilds: number;
+	message: string;
 }

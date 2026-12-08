@@ -35,6 +35,11 @@ import type {
 	DockerDesktopImportRequest,
 	DockerDesktopImportSummary,
 	DockerDesktopVolumeItem,
+	UpdateCheckResult,
+	UpdateCheckStatus,
+	UpdateInstallResult,
+	UpdateInstallStatus,
+	UpdateProgressEvent,
 	DockerDaemonConfig,
 	DockerDaemonConfigUpdate,
 	DropDatabaseRequest,
@@ -1213,6 +1218,32 @@ export const keelClient = {
 	async cancelDockerDesktopImport(importId: string): Promise<boolean> {
 		if (!isTauriRuntime()) return true;
 		return invokeCommand<boolean>('cancel_docker_desktop_import', { importId });
+	},
+	async checkForUpdates(force = false): Promise<UpdateCheckResult> {
+		if (!isTauriRuntime()) {
+			return {
+				status: 'upToDate',
+				currentVersion: '0.1.2',
+				latestVersion: null,
+				releaseNotes: null,
+				releaseUrl: null,
+				publishedAt: null,
+				isPortable: false,
+				isPrerelease: false,
+				message: 'Keel is up to date (preview mock)'
+			};
+		}
+		return invokeCommand<UpdateCheckResult>('check_for_updates', { force });
+	},
+	async installAvailableUpdate(forceCancelBuilds = false): Promise<UpdateInstallResult> {
+		if (!isTauriRuntime()) {
+			return {
+				status: 'upToDate',
+				activeBuilds: 0,
+				message: 'Updater requires Tauri desktop runtime'
+			};
+		}
+		return invokeCommand<UpdateInstallResult>('install_available_update', { forceCancelBuilds });
 	}
 };
 
@@ -1227,5 +1258,10 @@ export type {
 	DockerDesktopImportProgressEvent,
 	DockerDesktopImportRequest,
 	DockerDesktopImportSummary,
-	DockerDesktopVolumeItem
+	DockerDesktopVolumeItem,
+	UpdateCheckResult,
+	UpdateCheckStatus,
+	UpdateInstallResult,
+	UpdateInstallStatus,
+	UpdateProgressEvent
 };

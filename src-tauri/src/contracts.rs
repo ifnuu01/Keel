@@ -213,6 +213,10 @@ pub struct AppInfo {
     pub wsl_distro: String,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -229,6 +233,12 @@ pub struct AppConfig {
     pub idle_sleep_minutes: Option<u32>,
     #[serde(default)]
     pub onboarding_resume_pending: bool,
+    #[serde(default = "default_true_bool")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub include_prereleases: bool,
+    #[serde(default)]
+    pub last_update_check_epoch_ms: Option<i64>,
 }
 
 impl Default for AppConfig {
@@ -243,6 +253,9 @@ impl Default for AppConfig {
             engine_mode: EngineMode::Auto,
             idle_sleep_minutes: Some(10),
             onboarding_resume_pending: false,
+            auto_check_updates: true,
+            include_prereleases: false,
+            last_update_check_epoch_ms: None,
         }
     }
 }

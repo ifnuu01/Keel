@@ -12,6 +12,8 @@
 		DockerDesktopImportInventory,
 		DockerDesktopImportProgressEvent,
 		DockerDesktopImportSummary,
+		UpdateCheckResult,
+		UpdateProgressEvent,
 		EngineMode,
 		RegistryProfile,
 		ThemePreference,
@@ -201,6 +203,17 @@
 	let importProgress = $state<DockerDesktopImportProgressEvent | null>(null);
 	let importSummary = $state<DockerDesktopImportSummary | null>(null);
 
+	// Signed Auto-Updater (TKT-KEEL-84)
+	const UPDATER_PROGRESS_EVENT = 'updater:progress';
+	let autoCheckUpdates = $state<boolean>(true);
+	let includePrereleases = $state<boolean>(false);
+	let lastUpdateCheckEpochMs = $state<number | null>(null);
+	let checkingUpdates = $state<boolean>(false);
+	let installingUpdate = $state<boolean>(false);
+	let updateResult = $state<UpdateCheckResult | null>(null);
+	let updateProgress = $state<UpdateProgressEvent | null>(null);
+	let blockedBuildsCount = $state<number>(0);
+
 	const selectedImportImageKeys = $derived(
 		Object.entries(selectedImportImages)
 			.filter(([, checked]) => checked)
@@ -248,7 +261,13 @@
 				overrides && 'idleSleepMinutes' in overrides
 					? overrides.idleSleepMinutes
 					: currentIdleSleepMinutes(),
-			onboardingResumePending: overrides?.onboardingResumePending ?? onboardingResumePending
+			onboardingResumePending: overrides?.onboardingResumePending ?? onboardingResumePending,
+			autoCheckUpdates: overrides?.autoCheckUpdates ?? autoCheckUpdates,
+			includePrereleases: overrides?.includePrereleases ?? includePrereleases,
+			lastUpdateCheckEpochMs:
+				overrides && 'lastUpdateCheckEpochMs' in overrides
+					? overrides.lastUpdateCheckEpochMs
+					: lastUpdateCheckEpochMs
 		};
 	}
 
@@ -291,6 +310,9 @@
 			engineMode = cfg.engineMode ?? 'auto';
 			idleSleepOption = cfg.idleSleepMinutes ? String(cfg.idleSleepMinutes) : 'off';
 			onboardingResumePending = Boolean(cfg.onboardingResumePending);
+			autoCheckUpdates = cfg.autoCheckUpdates ?? true;
+			includePrereleases = cfg.includePrereleases ?? false;
+			lastUpdateCheckEpochMs = cfg.lastUpdateCheckEpochMs ?? null;
 			engineStore.setWslMemoryLimitGb(cfg.wslMemoryGb);
 
 			if (wsl) {
@@ -455,6 +477,9 @@
 			wslMemory = String(saved.wslMemoryGb);
 			engineMode = saved.engineMode ?? engineMode;
 			idleSleepOption = saved.idleSleepMinutes ? String(saved.idleSleepMinutes) : 'off';
+			autoCheckUpdates = saved.autoCheckUpdates ?? autoCheckUpdates;
+			includePrereleases = saved.includePrereleases ?? includePrereleases;
+			lastUpdateCheckEpochMs = saved.lastUpdateCheckEpochMs ?? lastUpdateCheckEpochMs;
 			engineStore.setWslMemoryLimitGb(saved.wslMemoryGb);
 			if (toast) {
 				navStore.pushToast({ tone: 'success', title: toast.title, detail: toast.detail });
@@ -922,6 +947,99 @@
 			await handleRunDiagnostics();
 		} finally {
 			fixingDiagnosticId = null;
+		}
+	}
+
+	async function handleAutoCheckUpdatesChange(next: boolean): Promise<void> {
+		autoCheckUpdates = next;
+		const ok = await persistAppConfig(
+			{ autoCheckUpdates: next },
+			{
+				title: next ? 'Automatic update checks enabled' : 'Automatic update checks disabled',
+				detail: next ? 'Checks GitHub Releases at most once every 24h' : undefined
+			}
+		);
+		if (!ok) autoCheckUpdates = !next;
+	}
+
+	async function handleIncludePrereleasesChange(next: boolean): Promise<void> {
+		includePrereleases = next;
+		const ok = await persistAppConfig(
+			{ includePrereleases: next },
+			{
+				title: next ? 'Pre-release update channel enabled' : 'Pre-release update channel disabled'
+			}
+		);
+		if (!ok) includePrereleases = !next;
+	}
+
+	async function handleCheckForUpdates(): Promise<void> {
+		if (checkingUpdates || installingUpdate) return;
+		checkingUpdates = true;
+		blockedBuildsCount = 0;
+		updateProgress = null;
+		try {
+			const res = await keelClient.checkForUpdates(true);
+			updateResult = res;
+			navStore.pushToast({
+				tone: res.status === 'available' ? 'info' : 'success',
+				title: res.message
+			});
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Update check failed',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			checkingUpdates = false;
+		}
+	}
+
+	async function handleInstallUpdate(forceCancelBuilds = false): Promise<void> {
+		if (installingUpdate) return;
+		installingUpdate = true;
+		blockedBuildsCount = 0;
+		updateProgress = null;
+
+		let unlisten: UnlistenFn | null = null;
+		try {
+			if (isTauriRuntime()) {
+				unlisten = await listen<UpdateProgressEvent>(UPDATER_PROGRESS_EVENT, (event) => {
+					updateProgress = event.payload;
+				});
+			}
+			const outcome = await keelClient.installAvailableUpdate(forceCancelBuilds);
+			if (outcome.status === 'blockedByActiveBuilds') {
+				blockedBuildsCount = outcome.activeBuilds;
+				navStore.pushToast({
+					tone: 'warning',
+					title: 'Builds are currently running',
+					detail: outcome.message
+				});
+			} else if (outcome.status === 'portableOnly') {
+				navStore.pushToast({
+					tone: 'info',
+					title: 'Portable installation',
+					detail: outcome.message
+				});
+			} else if (outcome.status === 'upToDate') {
+				navStore.pushToast({
+					tone: 'success',
+					title: outcome.message
+				});
+			}
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Update installation aborted',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			unlisten?.();
+			installingUpdate = false;
 		}
 	}
 
@@ -2480,6 +2598,142 @@
 										</span>
 									</label>
 								{/each}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
+		</section>
+
+		<section class="space-y-2" aria-labelledby="settings-updates-about-heading">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<div>
+					<h2 id="settings-updates-about-heading" class="text-[13px] font-bold">
+						Updates &amp; About
+					</h2>
+					<p class="mt-0.5 text-[11.5px] text-[var(--k-muted)]">
+						Signed GitHub Releases auto-updater (minisign verified) &middot; Current version
+						<span class="font-keel-code text-[var(--k-text)]">
+							v{updateResult?.currentVersion ?? '0.1.2'}
+						</span>
+					</p>
+				</div>
+				<button
+					type="button"
+					disabled={checkingUpdates || installingUpdate}
+					onclick={() => void handleCheckForUpdates()}
+					class="k-btn btn-primary h-8 px-3 text-[12px]"
+				>
+					{checkingUpdates ? 'Checking...' : 'Check for updates'}
+				</button>
+			</div>
+
+			<div class="k-card divide-y divide-[var(--k-border)] overflow-hidden text-[13px]">
+				<div class="flex items-center justify-between gap-4 px-5 py-3.5">
+					<div>
+						<div class="font-medium">Check for updates automatically</div>
+						<div class="mt-0.5 text-[11.5px] text-[var(--k-muted)]">
+							Quietly checks GitHub Releases on launch (at most once every 24 hours).
+						</div>
+					</div>
+					<ToggleSwitch
+						bind:checked={autoCheckUpdates}
+						disabled={savingConfig}
+						ariaLabel="Check for updates automatically"
+						onchange={(next) => void handleAutoCheckUpdatesChange(next)}
+					/>
+				</div>
+
+				<div class="flex items-center justify-between gap-4 px-5 py-3.5">
+					<div>
+						<div class="font-medium">Include pre-releases</div>
+						<div class="mt-0.5 text-[11.5px] text-[var(--k-muted)]">
+							Opt in to signed beta / release-candidate builds when available.
+						</div>
+					</div>
+					<ToggleSwitch
+						bind:checked={includePrereleases}
+						disabled={savingConfig}
+						ariaLabel="Include pre-releases"
+						onchange={(next) => void handleIncludePrereleasesChange(next)}
+					/>
+				</div>
+
+				{#if updateResult}
+					<div class="space-y-2.5 px-5 py-4">
+						<div class="flex flex-wrap items-center justify-between gap-3">
+							<div class="space-y-0.5">
+								<div class="flex flex-wrap items-center gap-2 font-medium text-[var(--k-text)]">
+									<span>{updateResult.message}</span>
+									{#if updateResult.isPrerelease}
+										<span class="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.2 text-[10.5px] text-amber-400">
+											Pre-release
+										</span>
+									{/if}
+									{#if updateResult.isPortable}
+										<span class="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.2 text-[10.5px] text-sky-400">
+											Portable
+										</span>
+									{/if}
+								</div>
+								{#if updateResult.publishedAt}
+									<div class="font-keel-code text-[11px] text-[var(--k-muted)]">
+										Published: {updateResult.publishedAt}
+									</div>
+								{/if}
+							</div>
+
+							{#if updateResult.status === 'available'}
+								{#if updateResult.isPortable}
+									<a
+										href={updateResult.releaseUrl ?? 'https://github.com/ifnuu01/Keel/releases'}
+										target="_blank"
+										rel="noreferrer"
+										class="k-btn btn-calm inline-flex h-8 items-center px-3 text-[12px]"
+									>
+										Download Release
+									</a>
+								{:else}
+									<button
+										type="button"
+										disabled={installingUpdate}
+										onclick={() => void handleInstallUpdate(false)}
+										class="k-btn btn-primary h-8 px-3 text-[12px]"
+									>
+										{installingUpdate ? 'Downloading & Verifying...' : 'Install and restart'}
+									</button>
+								{/if}
+							{/if}
+						</div>
+
+						{#if updateResult.releaseNotes}
+							<pre class="font-keel-code max-h-40 overflow-y-auto whitespace-pre-wrap rounded border border-[var(--k-border)] bg-[var(--k-surface-sub)] p-3 text-[11.5px] text-[var(--k-muted)]">{updateResult.releaseNotes}</pre>
+						{/if}
+
+						{#if blockedBuildsCount > 0}
+							<div class="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-300">
+								<div>
+									{blockedBuildsCount} build(s) are currently running. Wait for them to finish or cancel before restarting.
+								</div>
+								<button
+									type="button"
+									disabled={installingUpdate}
+									onclick={() => void handleInstallUpdate(true)}
+									class="k-btn btn-danger h-7 px-2.5 text-[11.5px]"
+								>
+									Cancel builds &amp; install
+								</button>
+							</div>
+						{/if}
+
+						{#if updateProgress}
+							<div class="space-y-1 text-[11.5px]">
+								<div class="flex items-center justify-between gap-2 text-[var(--k-muted)]">
+									<span>{updateProgress.message}</span>
+									<span class="font-keel-code">
+										{updateProgress.percent !== null ? `${updateProgress.percent}%` : formatBytes(updateProgress.downloadedBytes)}
+									</span>
+								</div>
 							</div>
 						{/if}
 					</div>

@@ -67,6 +67,12 @@ pub struct PersistedConfig {
     pub idle_sleep_minutes: Option<u32>,
     #[serde(default)]
     pub onboarding_resume_pending: bool,
+    #[serde(default = "default_minimize_to_tray")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub include_prereleases: bool,
+    #[serde(default)]
+    pub last_update_check_epoch_ms: Option<i64>,
     #[serde(default)]
     pub manual_db_connections: Vec<ManualDbConnectionMeta>,
 }
@@ -84,6 +90,9 @@ impl Default for PersistedConfig {
             engine_mode: defaults.engine_mode,
             idle_sleep_minutes: defaults.idle_sleep_minutes,
             onboarding_resume_pending: defaults.onboarding_resume_pending,
+            auto_check_updates: defaults.auto_check_updates,
+            include_prereleases: defaults.include_prereleases,
+            last_update_check_epoch_ms: defaults.last_update_check_epoch_ms,
             manual_db_connections: Vec::new(),
         }
     }
@@ -101,6 +110,9 @@ impl PersistedConfig {
             engine_mode: self.engine_mode,
             idle_sleep_minutes: self.idle_sleep_minutes,
             onboarding_resume_pending: self.onboarding_resume_pending,
+            auto_check_updates: self.auto_check_updates,
+            include_prereleases: self.include_prereleases,
+            last_update_check_epoch_ms: self.last_update_check_epoch_ms,
         }
     }
 
@@ -114,6 +126,9 @@ impl PersistedConfig {
         self.engine_mode = cfg.engine_mode;
         self.idle_sleep_minutes = cfg.idle_sleep_minutes;
         self.onboarding_resume_pending = cfg.onboarding_resume_pending;
+        self.auto_check_updates = cfg.auto_check_updates;
+        self.include_prereleases = cfg.include_prereleases;
+        self.last_update_check_epoch_ms = cfg.last_update_check_epoch_ms;
     }
 }
 
@@ -443,6 +458,9 @@ mod tests {
             engine_mode: EngineMode::KeelIsolated,
             idle_sleep_minutes: Some(15),
             onboarding_resume_pending: true,
+            auto_check_updates: true,
+            include_prereleases: false,
+            last_update_check_epoch_ms: None,
             manual_db_connections: vec![ManualDbConnectionMeta {
                 id: "manual-pg-1".to_string(),
                 name: "Local Staging PG".to_string(),
@@ -584,6 +602,7 @@ mod tests {
             engine_mode: EngineMode::KeelIsolated,
             idle_sleep_minutes: Some(30),
             onboarding_resume_pending: false,
+            ..AppConfig::default()
         };
 
         let autostart = StubAutostart::ok();
