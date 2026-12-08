@@ -12,8 +12,8 @@ use crate::docker::{
     ensure_wsl_docker_bridge_for_mode, is_named_pipe_sleeping, is_named_pipe_waking,
     set_named_pipe_sleeping, spawn_event_watcher, stop_named_pipe_bridge, stop_wsl_docker_bridge,
     BackoffPolicy, DockerClient, DockerClientConfig, DockerEventBus, EngineLifecycleState,
-    EngineStatus, EventWatcherHandle, LogsExecManager, PipeWakeCallback, PushCancellationRegistry,
-    DEFAULT_KEEL_PIPE,
+    EngineStatus, EventWatcherHandle, ImportCancellationRegistry, LogsExecManager, PipeWakeCallback,
+    PushCancellationRegistry, DEFAULT_KEEL_PIPE,
 };
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
@@ -60,6 +60,7 @@ pub struct AppState {
     pub docker_events: DockerEventBus,
     pub logs_exec: LogsExecManager,
     pub push_cancellations: PushCancellationRegistry,
+    pub import_cancellations: ImportCancellationRegistry,
     pub telemetry_controller: TelemetryController,
     pub wsl_supervisor: WslKeepaliveSupervisor,
     pub idle_sleep_monitor: IdleSleepMonitor,
@@ -103,6 +104,7 @@ impl AppState {
             docker_events: DockerEventBus::default(),
             logs_exec: LogsExecManager::new(),
             push_cancellations: PushCancellationRegistry::default(),
+            import_cancellations: ImportCancellationRegistry::default(),
             telemetry_controller: TelemetryController::new(),
             wsl_supervisor: WslKeepaliveSupervisor::new(),
             idle_sleep_monitor: IdleSleepMonitor::new(),
@@ -799,6 +801,7 @@ impl AppState {
             }
         }
         self.idle_sleep_monitor.stop();
+        self.import_cancellations.cancel_all();
         self.databases.import_cancels.cancel_all();
         self.databases.sql_sessions.cancel_all();
         self.databases.stop_all_tunnels();

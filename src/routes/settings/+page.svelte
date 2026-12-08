@@ -9,6 +9,9 @@
 		DiagnosticSeverity,
 		DiagnosticsReport,
 		DockerDaemonConfig,
+		DockerDesktopImportInventory,
+		DockerDesktopImportProgressEvent,
+		DockerDesktopImportSummary,
 		EngineMode,
 		RegistryProfile,
 		ThemePreference,
@@ -183,6 +186,51 @@
 	let diagnosticsReport = $state<DiagnosticsReport | null>(null);
 	let runningDiagnostics = $state<boolean>(false);
 	let fixingDiagnosticId = $state<string | null>(null);
+
+	// Import from Docker Desktop (TKT-KEEL-85)
+	const DOCKER_IMPORT_PROGRESS_EVENT = 'docker:import-progress';
+	const IMPORT_DISK_HEADROOM_BYTES = 1024 * 1024 * 1024;
+	let importInventory = $state<DockerDesktopImportInventory | null>(null);
+	let scanningImport = $state<boolean>(false);
+	let selectedImportImages = $state<Record<string, boolean>>({});
+	let selectedImportVolumes = $state<Record<string, boolean>>({});
+	let overwriteExistingVolumes = $state<boolean>(false);
+	let ignoreImportDiskWarning = $state<boolean>(false);
+	let importingDesktop = $state<boolean>(false);
+	let activeImportId = $state<string | null>(null);
+	let importProgress = $state<DockerDesktopImportProgressEvent | null>(null);
+	let importSummary = $state<DockerDesktopImportSummary | null>(null);
+
+	const selectedImportImageKeys = $derived(
+		Object.entries(selectedImportImages)
+			.filter(([, checked]) => checked)
+			.map(([key]) => key)
+	);
+	const selectedImportVolumeKeys = $derived(
+		Object.entries(selectedImportVolumes)
+			.filter(([, checked]) => checked)
+			.map(([key]) => key)
+	);
+	const selectedImportEstimatedBytes = $derived.by(() => {
+		if (!importInventory) return 0;
+		let sum = 0;
+		for (const img of importInventory.images) {
+			if (selectedImportImages[img.primaryRef]) {
+				sum += img.sizeBytes;
+			}
+		}
+		for (const vol of importInventory.volumes) {
+			if (selectedImportVolumes[vol.name] && vol.sizeBytes !== null) {
+				sum += vol.sizeBytes;
+			}
+		}
+		return sum;
+	});
+	const importLowDiskWarning = $derived.by(() => {
+		if (!importInventory || importInventory.keelFreeBytes === null) return false;
+		if (selectedImportEstimatedBytes === 0) return false;
+		return selectedImportEstimatedBytes + IMPORT_DISK_HEADROOM_BYTES > importInventory.keelFreeBytes;
+	});
 
 	function currentConfigSnapshot(overrides?: Partial<AppConfig>): AppConfig {
 		const trayBehavior: TrayCloseBehavior =
@@ -874,6 +922,128 @@
 			await handleRunDiagnostics();
 		} finally {
 			fixingDiagnosticId = null;
+		}
+	}
+
+	async function handleScanDockerDesktopImport(): Promise<void> {
+		if (scanningImport || importingDesktop) return;
+		scanningImport = true;
+		importSummary = null;
+		try {
+			const inv = await keelClient.inspectDockerDesktopImport();
+			importInventory = inv;
+			const nextImgs: Record<string, boolean> = {};
+			for (const img of inv.images) {
+				if (!img.existsInKeel) {
+					nextImgs[img.primaryRef] = true;
+				}
+			}
+			const nextVols: Record<string, boolean> = {};
+			for (const vol of inv.volumes) {
+				if (!vol.existsInKeel) {
+					nextVols[vol.name] = true;
+				}
+			}
+			selectedImportImages = nextImgs;
+			selectedImportVolumes = nextVols;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to scan Docker Desktop',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			scanningImport = false;
+		}
+	}
+
+	function setAllImportImages(checked: boolean): void {
+		if (!importInventory) return;
+		const next: Record<string, boolean> = {};
+		for (const img of importInventory.images) {
+			next[img.primaryRef] = checked;
+		}
+		selectedImportImages = next;
+	}
+
+	function setAllImportVolumes(checked: boolean): void {
+		if (!importInventory) return;
+		const next: Record<string, boolean> = {};
+		for (const vol of importInventory.volumes) {
+			next[vol.name] = checked;
+		}
+		selectedImportVolumes = next;
+	}
+
+	async function handleStartDockerDesktopImport(): Promise<void> {
+		if (importingDesktop) return;
+		const images = selectedImportImageKeys;
+		const volumes = selectedImportVolumeKeys;
+		if (images.length === 0 && volumes.length === 0) return;
+
+		const importId = `ui-import-${Date.now()}`;
+		activeImportId = importId;
+		importingDesktop = true;
+		importSummary = null;
+		importProgress = null;
+
+		let unlisten: UnlistenFn | null = null;
+		try {
+			if (isTauriRuntime()) {
+				unlisten = await listen<DockerDesktopImportProgressEvent>(
+					DOCKER_IMPORT_PROGRESS_EVENT,
+					(event) => {
+						if (event.payload.importId === importId) {
+							importProgress = event.payload;
+						}
+					}
+				);
+			}
+			const summary = await keelClient.startDockerDesktopImport({
+				importId,
+				images,
+				volumes,
+				overwriteExistingVolumes,
+				ignoreDiskWarning: ignoreImportDiskWarning
+			});
+			importSummary = summary;
+			navStore.pushToast({
+				tone: summary.failed > 0 ? 'warning' : summary.cancelled ? 'info' : 'success',
+				title: summary.cancelled
+					? 'Docker Desktop import cancelled'
+					: `Imported ${summary.imagesImported} image(s) and ${summary.volumesImported} volume(s)`,
+				detail:
+					summary.failed > 0 || summary.skipped > 0
+						? `${summary.skipped} skipped · ${summary.failed} failed`
+						: `${formatBytes(summary.totalBytesTransferred)} streamed cleanly`
+			});
+			await handleScanDockerDesktopImport();
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Docker Desktop import failed',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			unlisten?.();
+			importingDesktop = false;
+			activeImportId = null;
+		}
+	}
+
+	async function handleCancelDockerDesktopImport(): Promise<void> {
+		if (!activeImportId) return;
+		try {
+			await keelClient.cancelDockerDesktopImport(activeImportId);
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'warning',
+				title: 'Failed to send import cancellation',
+				detail: normalized.detail ?? normalized.message
+			});
 		}
 	}
 
@@ -2109,6 +2279,210 @@
 							{/if}
 						</div>
 					{/each}
+				{/if}
+			</div>
+		</section>
+
+		<section class="space-y-2" aria-labelledby="settings-import-dd-heading">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<div>
+					<h2 id="settings-import-dd-heading" class="text-[13px] font-bold">
+						Import from Docker Desktop
+					</h2>
+					<p class="mt-0.5 text-[11.5px] text-[var(--k-muted)]">
+						Stream images and volumes directly from Docker Desktop into Keel without temp tar files. CLI:
+						<span class="font-keel-code">keel import docker-desktop</span>
+					</p>
+				</div>
+				<div class="flex flex-wrap items-center gap-2">
+					{#if importingDesktop}
+						<button
+							type="button"
+							onclick={() => void handleCancelDockerDesktopImport()}
+							class="k-btn btn-danger h-8 px-3 text-[12px]"
+						>
+							Cancel Import
+						</button>
+					{/if}
+					<button
+						type="button"
+						disabled={scanningImport || importingDesktop}
+						onclick={() => void handleScanDockerDesktopImport()}
+						class="k-btn btn-calm h-8 px-3 text-[12px]"
+					>
+						{scanningImport ? 'Scanning...' : 'Scan Docker Desktop'}
+					</button>
+					{#if importInventory?.sourceAvailable && importInventory.keelOnline}
+						<button
+							type="button"
+							disabled={
+								importingDesktop ||
+								(selectedImportImageKeys.length === 0 && selectedImportVolumeKeys.length === 0) ||
+								(importLowDiskWarning && !ignoreImportDiskWarning)
+							}
+							onclick={() => void handleStartDockerDesktopImport()}
+							class="k-btn btn-primary h-8 px-3 text-[12px]"
+						>
+							{importingDesktop
+								? 'Importing...'
+								: `Import Selected (${selectedImportImageKeys.length + selectedImportVolumeKeys.length})`}
+						</button>
+					{/if}
+				</div>
+			</div>
+
+			<div class="k-card divide-y divide-[var(--k-border)] overflow-hidden text-[13px]">
+				{#if !importInventory}
+					<div class="px-5 py-4 text-[12.5px] text-[var(--k-muted)]">
+						Click <span class="font-semibold text-[var(--k-text)]">Scan Docker Desktop</span> to
+						discover Docker Desktop images and volumes ready to migrate into <span class="font-keel-code">keel-wsl</span>.
+					</div>
+				{:else if !importInventory.sourceAvailable}
+					<div class="px-5 py-4 text-[12.5px] text-[var(--k-muted)]">
+						Docker Desktop engine is not reachable: {importInventory.sourceError ?? 'not running'}.
+					</div>
+				{:else}
+					<div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-[12px]">
+						<div class="font-keel-code text-[var(--k-muted)]">
+							Source: {importInventory.sourceEndpoint}
+							{#if importInventory.keelFreeBytes !== null}
+								&middot; Drive Free: {formatBytes(importInventory.keelFreeBytes)}
+							{/if}
+							{#if !importInventory.keelOnline}
+								&middot; <span class="text-amber-400">Start Keel Engine before importing</span>
+							{/if}
+						</div>
+						<div class="font-keel-code text-[11.5px] text-[var(--k-text)]">
+							Selected: {formatBytes(selectedImportEstimatedBytes)}
+						</div>
+					</div>
+
+					{#if importLowDiskWarning}
+						<div class="flex flex-wrap items-center justify-between gap-3 bg-amber-500/10 px-5 py-3 text-[12px] text-amber-300">
+							<div>
+								Selected items need ~{formatBytes(selectedImportEstimatedBytes + IMPORT_DISK_HEADROOM_BYTES)} (incl. 1 GB headroom), exceeding free space on Keel's drive.
+							</div>
+							<label class="inline-flex cursor-pointer items-center gap-2 text-[11.5px]">
+								<input type="checkbox" bind:checked={ignoreImportDiskWarning} />
+								Override disk guard
+							</label>
+						</div>
+					{/if}
+
+					{#if importProgress}
+						<div class="space-y-1.5 bg-[var(--k-surface-sub)] px-5 py-3 text-[12px]">
+							<div class="flex items-center justify-between gap-2">
+								<span class="font-medium text-[var(--k-text)]">{importProgress.message}</span>
+								<span class="font-keel-code text-[11px] text-[var(--k-muted)]">
+									{importProgress.index}/{importProgress.total} &middot; {formatBytes(importProgress.bytesTransferred)}
+								</span>
+							</div>
+						</div>
+					{/if}
+
+					{#if importSummary}
+						<div class="space-y-1 px-5 py-3 text-[12px]">
+							<div class="font-medium text-[var(--k-text)]">
+								Last Import: {importSummary.imagesImported} image(s), {importSummary.volumesImported} volume(s) imported
+								{#if importSummary.skipped > 0}&middot; {importSummary.skipped} skipped{/if}
+								{#if importSummary.failed > 0}&middot; <span class="text-rose-400">{importSummary.failed} failed</span>{/if}
+							</div>
+						</div>
+					{/if}
+
+					<div class="px-5 py-3.5 space-y-2">
+						<div class="flex items-center justify-between">
+							<div class="text-[12px] font-semibold">Images ({importInventory.images.length})</div>
+							{#if importInventory.images.length > 0}
+								<div class="flex items-center gap-2 text-[11px]">
+									<button type="button" onclick={() => setAllImportImages(true)} class="text-[var(--k-accent)] hover:underline">
+										Select all
+									</button>
+									<button type="button" onclick={() => setAllImportImages(false)} class="text-[var(--k-muted)] hover:underline">
+										Clear
+									</button>
+								</div>
+							{/if}
+						</div>
+						{#if importInventory.images.length === 0}
+							<div class="text-[12px] text-[var(--k-muted)]">No images found on Docker Desktop.</div>
+						{:else}
+							<div class="max-h-56 divide-y divide-[var(--k-border)] overflow-y-auto rounded border border-[var(--k-border)]">
+								{#each importInventory.images as img (img.id + img.primaryRef)}
+									<label class="flex cursor-pointer items-center justify-between gap-3 px-3 py-2 text-[12px] hover:bg-[var(--k-surface-sub)]">
+										<div class="flex min-w-0 items-center gap-2.5">
+											<input type="checkbox" bind:checked={selectedImportImages[img.primaryRef]} />
+											<div class="min-w-0">
+												<div class="font-keel-code truncate text-[var(--k-text)]">{img.primaryRef}</div>
+												<div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+													{#if img.existsInKeel}
+														<span class="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-emerald-400">In Keel</span>
+													{/if}
+													{#if img.platformWarning}
+														<span class="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.2 text-amber-400">
+															{img.platformWarning}
+														</span>
+													{/if}
+												</div>
+											</div>
+										</div>
+										<span class="font-keel-code shrink-0 text-[11px] text-[var(--k-muted)]">
+											{formatBytes(img.sizeBytes)}
+										</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+					</div>
+
+					<div class="px-5 py-3.5 space-y-2">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="text-[12px] font-semibold">Volumes ({importInventory.volumes.length})</div>
+							<div class="flex items-center gap-3 text-[11px]">
+								<label class="inline-flex cursor-pointer items-center gap-1.5 text-[var(--k-muted)]">
+									<input type="checkbox" bind:checked={overwriteExistingVolumes} />
+									Overwrite existing in Keel
+								</label>
+								{#if importInventory.volumes.length > 0}
+									<button type="button" onclick={() => setAllImportVolumes(true)} class="text-[var(--k-accent)] hover:underline">
+										Select all
+									</button>
+									<button type="button" onclick={() => setAllImportVolumes(false)} class="text-[var(--k-muted)] hover:underline">
+										Clear
+									</button>
+								{/if}
+							</div>
+						</div>
+						{#if importInventory.volumes.length === 0}
+							<div class="text-[12px] text-[var(--k-muted)]">No volumes found on Docker Desktop.</div>
+						{:else}
+							<div class="max-h-56 divide-y divide-[var(--k-border)] overflow-y-auto rounded border border-[var(--k-border)]">
+								{#each importInventory.volumes as vol (vol.name)}
+									<label class="flex cursor-pointer items-center justify-between gap-3 px-3 py-2 text-[12px] hover:bg-[var(--k-surface-sub)]">
+										<div class="flex min-w-0 items-center gap-2.5">
+											<input type="checkbox" bind:checked={selectedImportVolumes[vol.name]} />
+											<div class="min-w-0">
+												<div class="font-keel-code truncate text-[var(--k-text)]">{vol.name}</div>
+												<div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+													{#if vol.existsInKeel}
+														<span class="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-emerald-400">In Keel</span>
+													{/if}
+													{#if vol.inUseByContainers.length > 0}
+														<span class="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.2 text-amber-400">
+															In use: {vol.inUseByContainers.join(', ')}
+														</span>
+													{/if}
+												</div>
+											</div>
+										</div>
+										<span class="font-keel-code shrink-0 text-[11px] text-[var(--k-muted)]">
+											{vol.sizeBytes !== null ? formatBytes(vol.sizeBytes) : vol.driver}
+										</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+					</div>
 				{/if}
 			</div>
 		</section>

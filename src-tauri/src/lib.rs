@@ -20,6 +20,12 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tracing::warn;
 
+/// Shared CLI subcommand dispatcher for `keel` and `keel-cli`.
+pub fn dispatch_cli_args(args: &[String]) -> Option<i32> {
+    diagnostics::maybe_handle_cli_args(args)
+        .or_else(|| docker::import::maybe_handle_import_cli_args(args))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = AppState::resolve_default_data_dir();
@@ -222,6 +228,9 @@ pub fn run() {
             docker::logs_exec::stop_exec_session,
             docker::logs_exec::stop_stream,
             diagnostics::run_diagnostics,
+            docker::import::inspect_docker_desktop_import,
+            docker::import::start_docker_desktop_import,
+            docker::import::cancel_docker_desktop_import,
         ]);
 
     match builder.build(tauri::generate_context!()) {

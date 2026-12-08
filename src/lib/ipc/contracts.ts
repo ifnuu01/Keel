@@ -839,3 +839,78 @@ export interface DiagnosticsReport {
 	failCount: number;
 	checks: DiagnosticCheck[];
 }
+
+// ============================================================================
+// Import from Docker Desktop (TKT-KEEL-85)
+// ============================================================================
+
+export interface DockerDesktopImageItem {
+	id: string;
+	repoTags: string[];
+	primaryRef: string;
+	sizeBytes: number;
+	architecture: string | null;
+	os: string | null;
+	platformWarning: string | null;
+	existsInKeel: boolean;
+}
+
+export interface DockerDesktopVolumeItem {
+	name: string;
+	driver: string;
+	mountpoint: string;
+	sizeBytes: number | null;
+	inUseByContainers: string[];
+	existsInKeel: boolean;
+}
+
+export interface DockerDesktopImportInventory {
+	sourceAvailable: boolean;
+	sourceEndpoint: string | null;
+	sourceError: string | null;
+	keelOnline: boolean;
+	keelFreeBytes: number | null;
+	images: DockerDesktopImageItem[];
+	volumes: DockerDesktopVolumeItem[];
+}
+
+export interface DockerDesktopImportRequest {
+	importId: string;
+	images: string[];
+	volumes: string[];
+	overwriteExistingVolumes?: boolean;
+	ignoreDiskWarning?: boolean;
+}
+
+export interface DockerDesktopImportProgressEvent {
+	importId: string;
+	phase: string;
+	itemKind: string | null;
+	itemName: string | null;
+	index: number;
+	total: number;
+	bytesTransferred: number;
+	message: string;
+	done: boolean;
+	cancelled: boolean;
+}
+
+export interface DockerDesktopImportItemResult {
+	kind: string;
+	name: string;
+	status: string;
+	bytesTransferred: number;
+	warning: string | null;
+	error: string | null;
+}
+
+export interface DockerDesktopImportSummary {
+	importId: string;
+	imagesImported: number;
+	volumesImported: number;
+	skipped: number;
+	failed: number;
+	cancelled: boolean;
+	totalBytesTransferred: number;
+	items: DockerDesktopImportItemResult[];
+}

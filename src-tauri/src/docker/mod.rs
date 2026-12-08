@@ -3,6 +3,7 @@ pub mod client;
 pub mod containers;
 pub mod events;
 pub mod images_volumes;
+pub mod import;
 pub mod logs_exec;
 pub mod named_pipe_bridge;
 pub mod registry_auth;
@@ -49,6 +50,7 @@ pub use images_volumes::{
     PruneSummary, PullImageResult, PullProgressEvent, PushCancellationRegistry, PushImageRequest,
     PushImageResult, PushProgressEvent, RegistryAuth, ResolvedPushAuth, DOCKER_PUSH_PROGRESS_EVENT,
 };
+pub use import::ImportCancellationRegistry;
 pub use logs_exec::{
     detect_log_severity, get_container_logs_snapshot, is_container_not_running_error,
     is_missing_shell_error, map_exec_error, normalize_exec_shell, parse_docker_timestamp,
