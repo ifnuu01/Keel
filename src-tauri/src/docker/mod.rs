@@ -43,8 +43,8 @@ pub use images_volumes::{
     extract_blocking_containers, list_images, list_volumes, map_push_error,
     normalize_image_summary, normalize_volume_summary, parse_image_remove_conflict,
     parse_volume_remove_conflict, prune_reclaimable, pull_image, push_image, remove_image,
-    remove_volume, resolve_push_credentials, tag_image, PruneOptions, PruneSummary,
-    PullImageResult, PullProgressEvent, PushCancellationRegistry, PushImageRequest,
+    remove_image_tags, remove_volume, resolve_push_credentials, tag_image, PruneOptions,
+    PruneSummary, PullImageResult, PullProgressEvent, PushCancellationRegistry, PushImageRequest,
     PushImageResult, PushProgressEvent, RegistryAuth, ResolvedPushAuth, DOCKER_PUSH_PROGRESS_EVENT,
 };
 pub use logs_exec::{

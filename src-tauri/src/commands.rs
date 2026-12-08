@@ -442,6 +442,27 @@ pub async fn remove_image(
 }
 
 #[tauri::command]
+pub async fn remove_image_tags(
+    state: State<'_, AppState>,
+    tags: Vec<String>,
+    noprune: Option<bool>,
+) -> KeelResult<Vec<String>> {
+    let valid_tags: Vec<String> = tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+        .collect();
+    if valid_tags.is_empty() {
+        return Err(KeelError::new(
+            "INVALID_INPUT",
+            "At least one repository tag is required",
+        ));
+    }
+    let client = state.get_docker_client().await?;
+    docker::remove_image_tags(&client, &valid_tags, noprune.unwrap_or(false)).await
+}
+
+#[tauri::command]
 pub async fn list_volumes(state: State<'_, AppState>) -> KeelResult<Vec<VolumeSummary>> {
     let client = state.get_docker_client().await?;
     docker::list_volumes(&client).await

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
-	import { AlertCircle, RefreshCw, ShieldAlert, X } from 'lucide-svelte';
+	import { AlertCircle, ChevronDown, ChevronRight, RefreshCw, ShieldAlert, X } from 'lucide-svelte';
 	import PageHeader from '$lib/components/layout/PageHeader.svelte';
 	import SkeletonRows from '$lib/components/shared/SkeletonRows.svelte';
 	import type { ImageSummary } from '$lib/ipc/contracts';
@@ -21,6 +21,73 @@
 	let pullModalOpen = $state<boolean>(false);
 	let pushTargetImage = $state<ImageSummary | null>(null);
 	let selectedIds = $state<string[]>([]);
+	let expandedTagIds = $state<string[]>([]);
+	let multiTagTarget = $state<ImageSummary | null>(null);
+	let multiTagSelected = $state<string[]>([]);
+	let removingTags = $state<boolean>(false);
+	let inUseTarget = $state<{ image: ImageSummary; blockers: string[] } | null>(null);
+
+	function isTagsExpanded(id: string): boolean {
+		return expandedTagIds.includes(id);
+	}
+
+	function toggleExpandTags(id: string): void {
+		expandedTagIds = isTagsExpanded(id)
+			? expandedTagIds.filter((item) => item !== id)
+			: [...expandedTagIds, id];
+	}
+
+	function openMultiTagDialog(image: ImageSummary): void {
+		const validTags = image.repoTags.filter((t) => t.trim() && t !== '<none>');
+		multiTagTarget = image;
+		multiTagSelected = [...validTags];
+	}
+
+	function toggleMultiTagSelection(tag: string): void {
+		multiTagSelected = multiTagSelected.includes(tag)
+			? multiTagSelected.filter((t) => t !== tag)
+			: [...multiTagSelected, tag];
+	}
+
+	async function confirmMultiTagRemoval(): Promise<void> {
+		if (!multiTagTarget || multiTagSelected.length === 0 || removingTags) return;
+		removingTags = true;
+		try {
+			const target = multiTagTarget;
+			const tagsToRemove = [...multiTagSelected];
+			const res = await imagesVolumesStore.removeImageTags(target, tagsToRemove);
+			if (res.ok) {
+				if (res.removedImage) {
+					selectedIds = selectedIds.filter((id) => id !== target.id);
+				}
+				multiTagTarget = null;
+				multiTagSelected = [];
+			}
+		} finally {
+			removingTags = false;
+		}
+	}
+
+	async function confirmForceRemoveInUse(): Promise<void> {
+		if (!inUseTarget) return;
+		const { image, blockers } = inUseTarget;
+		const parsed = parseRepoTag(image.repoTags[0], image.dangling);
+		const containerList = blockers.length > 0 ? blockers.join(', ') : 'attached containers';
+		const accepted = await navStore.confirm({
+			title: `Force remove ${parsed.fullRef}?`,
+			message: `Container(s) using this image: ${containerList}. Force removing untags/deletes references while container metadata remains broken until removed.`,
+			confirmLabel: 'Force Remove',
+			cancelLabel: 'Cancel',
+			danger: true
+		});
+		if (!accepted) return;
+
+		const outcome = await imagesVolumesStore.removeImage(image, true);
+		if (outcome === 'removed') {
+			selectedIds = selectedIds.filter((id) => id !== image.id);
+			inUseTarget = null;
+		}
+	}
 
 	onMount(() => {
 		void imagesVolumesStore.loadImages();
@@ -100,8 +167,14 @@
 	}
 
 	async function handleRemoveSingle(image: ImageSummary): Promise<void> {
-		if (image.inUse) {
-			await imagesVolumesStore.removeImage(image);
+		const blockers = imagesVolumesStore.getImageContainers(image.id);
+		if (image.inUse || blockers.length > 0) {
+			inUseTarget = { image, blockers };
+			return;
+		}
+
+		if (!image.dangling && image.repoTags.length > 1) {
+			openMultiTagDialog(image);
 			return;
 		}
 
@@ -115,9 +188,13 @@
 		});
 		if (!accepted) return;
 
-		const removed = await imagesVolumesStore.removeImage(image);
-		if (removed) {
+		const outcome = await imagesVolumesStore.removeImage(image, false);
+		if (outcome === 'removed') {
 			selectedIds = selIds.filter((id) => id !== image.id);
+		} else if (outcome === 'multi-tagged') {
+			openMultiTagDialog(image);
+		} else if (outcome === 'in-use') {
+			inUseTarget = { image, blockers: imagesVolumesStore.getImageContainers(image.id) };
 		}
 	}
 
@@ -125,7 +202,9 @@
 		const chosen = imagesVolumesStore.images.filter((img) => selIds.includes(img.id));
 		if (chosen.length === 0) return;
 
-		const removable = chosen.filter((img) => !img.inUse);
+		const removable = chosen.filter(
+			(img) => !img.inUse && imagesVolumesStore.getImageContainers(img.id).length === 0
+		);
 		const lockedCount = chosen.length - removable.length;
 		if (removable.length === 0) {
 			navStore.pushToast({
@@ -135,20 +214,26 @@
 			return;
 		}
 
+		const multiCount = removable.filter((img) => !img.dangling && img.repoTags.length > 1).length;
+		const multiNote =
+			multiCount > 0
+				? ` All tags on ${multiCount} multi-tagged image${multiCount > 1 ? 's' : ''} will be untagged.`
+				: '';
 		const skipNote = lockedCount
 			? ` ${lockedCount} in-use image${lockedCount > 1 ? 's' : ''} will be skipped.`
 			: '';
 		const accepted = await navStore.confirm({
 			title: `Remove ${removable.length} Image${removable.length > 1 ? 's' : ''}?`,
-			message: `Deletes unused selected OCI images and reclaims layer disk space.${skipNote}`,
+			message: `Deletes unused selected OCI images and reclaims layer disk space.${multiNote}${skipNote}`,
 			confirmLabel: 'Confirm',
 			cancelLabel: 'Cancel',
 			danger: true
 		});
 		if (!accepted) return;
 
-		await imagesVolumesStore.removeImagesBulk(removable.map((img) => img.id));
-		selectedIds = [];
+		const res = await imagesVolumesStore.removeImagesBulk(chosen.map((img) => img.id));
+		const removedSet = new Set(res.removedIds);
+		selectedIds = selIds.filter((id) => !removedSet.has(id));
 	}
 
 	async function handlePruneDangling(): Promise<void> {
@@ -323,6 +408,24 @@
 									<span class="truncate text-[13.5px] font-semibold">
 										{parsed.fullRef}
 									</span>
+									{#if !parsed.isDangling && img.repoTags.length > 1}
+										<button
+											type="button"
+											onclick={(e) => {
+												e.stopPropagation();
+												toggleExpandTags(img.id);
+											}}
+											class="inline-flex items-center gap-1 rounded-[6px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-2 py-0.5 text-[11px] font-medium text-[var(--k-text)] transition-colors hover:bg-[var(--k-surface-hover)]"
+											title="Show all {img.repoTags.length} repository tags"
+										>
+											{#if isTagsExpanded(img.id)}
+												<ChevronDown size={11} />
+											{:else}
+												<ChevronRight size={11} />
+											{/if}
+											{img.repoTags.length} tags
+										</button>
+									{/if}
 									{#if img.inUse}
 										<span
 											class="rounded-[6px] bg-[var(--k-running-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--k-running)]"
@@ -346,6 +449,15 @@
 										img.createdAt
 									)}
 								</div>
+								{#if !parsed.isDangling && img.repoTags.length > 1 && isTagsExpanded(img.id)}
+									<div class="mt-2 flex flex-col gap-1 border-l-2 border-[var(--k-border)] pl-3">
+										{#each img.repoTags as repoTag (repoTag)}
+											<span class="font-keel-code truncate text-[11.5px] text-[var(--k-muted)]">
+												{repoTag}
+											</span>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						</div>
 						<!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -401,3 +513,131 @@
 	image={pushTargetImage}
 	onClose={() => (pushTargetImage = null)}
 />
+
+{#if multiTagTarget}
+	<div
+		role="dialog"
+		aria-modal="true"
+		aria-label="Remove repository tags"
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+	>
+		<div class="k-modal w-full max-w-[480px] overflow-hidden">
+			<div class="flex items-center justify-between border-b border-[var(--k-border)] px-5 py-3.5">
+				<h2 class="text-[14px] font-semibold text-[var(--k-text)]">
+					Remove Multi-Tagged Image
+				</h2>
+				<button
+					type="button"
+					onclick={() => (multiTagTarget = null)}
+					class="rounded-[6px] p-1 text-[var(--k-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+					aria-label="Close"
+				>
+					<X size={14} />
+				</button>
+			</div>
+			<div class="space-y-3 px-5 py-4 text-[12.5px]">
+				<p class="text-[var(--k-muted)]">
+					Image <span class="font-keel-code text-[var(--k-text)]">{shortImageId(multiTagTarget.id)}</span>
+					has {multiTagTarget.repoTags.length} tags. Untagging every selected tag deletes the image cleanly once the final tag is removed.
+				</p>
+				<div class="k-vscroll max-h-[220px] divide-y divide-[var(--k-border)] overflow-y-auto rounded-[8px] border border-[var(--k-border)] bg-[var(--k-surface-sub)]">
+					{#each multiTagTarget.repoTags as repoTag (repoTag)}
+						<label class="flex cursor-pointer items-center gap-2.5 px-3 py-2 hover:bg-[var(--k-surface-hover)]/60">
+							<input
+								type="checkbox"
+								class="k-check"
+								checked={multiTagSelected.includes(repoTag)}
+								onchange={() => toggleMultiTagSelection(repoTag)}
+							/>
+							<span class="font-keel-code truncate text-[12px] text-[var(--k-text)]">{repoTag}</span>
+						</label>
+					{/each}
+				</div>
+			</div>
+			<div class="flex items-center justify-end gap-2 border-t border-[var(--k-border)] bg-[var(--k-surface-sub-solid)] px-5 py-3">
+				<button
+					type="button"
+					class="k-btn btn-calm px-3.5 py-1.5 text-[12.5px]"
+					onclick={() => (multiTagTarget = null)}
+				>
+					Cancel
+				</button>
+				<button
+					type="button"
+					disabled={multiTagSelected.length === 0 || removingTags}
+					class="k-btn btn-danger px-3.5 py-1.5 text-[12.5px] disabled:pointer-events-none disabled:opacity-45"
+					onclick={() => void confirmMultiTagRemoval()}
+				>
+					{removingTags ? 'Removing...' : `Remove ${multiTagSelected.length} tag${multiTagSelected.length === 1 ? '' : 's'}`}
+				</button>
+			</div>
+		</div>
+	</div>
+{/if}
+
+{#if inUseTarget}
+	<div
+		role="dialog"
+		aria-modal="true"
+		aria-label="Image in use by containers"
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+	>
+		<div class="k-modal w-full max-w-[460px] overflow-hidden">
+			<div class="flex items-center justify-between border-b border-[var(--k-border)] px-5 py-3.5">
+				<h2 class="text-[14px] font-semibold text-[var(--k-text)]">
+					Image In Use
+				</h2>
+				<button
+					type="button"
+					onclick={() => (inUseTarget = null)}
+					class="rounded-[6px] p-1 text-[var(--k-muted)] hover:bg-[var(--k-surface-hover)] hover:text-[var(--k-text)]"
+					aria-label="Close"
+				>
+					<X size={14} />
+				</button>
+			</div>
+			<div class="space-y-3 px-5 py-4 text-[12.5px]">
+				<p class="text-[var(--k-muted)]">
+					Cannot safely remove <span class="font-keel-code text-[var(--k-text)]">{shortImageId(inUseTarget.image.id)}</span>
+					while attached to existing container(s). Remove those containers first:
+				</p>
+				<div class="flex flex-wrap gap-1.5 rounded-[8px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] p-3">
+					{#if inUseTarget.blockers.length > 0}
+						{#each inUseTarget.blockers as containerName (containerName)}
+							<span class="font-keel-code rounded-[5px] bg-[var(--k-running-bg)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--k-running)]">
+								{containerName}
+							</span>
+						{/each}
+					{:else}
+						<span class="text-[12px] text-[var(--k-muted)]">One or more local containers reference this image.</span>
+					{/if}
+				</div>
+			</div>
+			<div class="flex items-center justify-between gap-2 border-t border-[var(--k-border)] bg-[var(--k-surface-sub-solid)] px-5 py-3">
+				<button
+					type="button"
+					class="k-btn btn-danger px-3 py-1.5 text-[12px]"
+					onclick={() => void confirmForceRemoveInUse()}
+				>
+					Force remove
+				</button>
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						class="k-btn btn-calm px-3 py-1.5 text-[12px]"
+						onclick={() => (inUseTarget = null)}
+					>
+						Close
+					</button>
+					<button
+						type="button"
+						disabled
+						class="k-btn btn-primary px-3 py-1.5 text-[12px] opacity-40"
+					>
+						Remove
+					</button>
+				</div>
+			</div>
+		</div>
+	</div>
+{/if}
