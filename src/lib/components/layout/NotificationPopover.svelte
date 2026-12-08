@@ -28,16 +28,50 @@
 	const items = $derived.by<NotificationItem[]>(() => {
 		const list: NotificationItem[] = [];
 
-		if (!engineStore.engineOnline) {
+		if (engineStore.cliWakeNotice) {
 			list.push({
-				id: 'engine-offline',
+				id: 'cli-wake-notice',
 				kind: 'engine',
-				title: 'Docker Engine Offline',
-				detail: 'WSL2 engine is stopped · Open Settings to start or reconnect',
+				title: 'Woken by docker CLI',
+				detail: 'keel-wsl woke on demand from sleep for an incoming CLI request',
 				route: '/settings',
 				tab: null,
-				badge: 'Engine'
+				badge: 'Wake'
 			});
+		}
+
+		if (!engineStore.engineOnline) {
+			if (engineStore.engineState === 'sleeping') {
+				list.push({
+					id: 'engine-sleeping',
+					kind: 'engine',
+					title: 'Engine Sleeping',
+					detail: 'keel-wsl RAM released · Pipe stays listening and auto-wakes on docker CLI calls',
+					route: '/settings',
+					tab: null,
+					badge: 'Sleep'
+				});
+			} else if (engineStore.engineState === 'waking') {
+				list.push({
+					id: 'engine-waking',
+					kind: 'engine',
+					title: 'Waking Engine...',
+					detail: 'Starting keel-wsl and dockerd for incoming request',
+					route: '/settings',
+					tab: null,
+					badge: 'Wake'
+				});
+			} else {
+				list.push({
+					id: 'engine-offline',
+					kind: 'engine',
+					title: 'Docker Engine Offline',
+					detail: 'WSL2 engine is stopped · Open Settings to start or reconnect',
+					route: '/settings',
+					tab: null,
+					badge: 'Engine'
+				});
+			}
 		}
 
 		const report = devRadarStore.report;

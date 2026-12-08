@@ -115,7 +115,8 @@
 	let sparseVhd = $state<boolean>(true);
 	let dnsTunnelingAndProxy = $state<boolean>(true);
 	let guiApplications = $state<boolean>(false);
-	let idleSleepOption = $state<string>('off');
+	let idleSleepOption = $state<string>('10');
+	let sleepingEngine = $state<boolean>(false);
 
 	let wslStatus = $state<WslStatus | null>(null);
 	let engineStatus = $state<EngineStatus | null>(null);
@@ -493,12 +494,40 @@
 		}
 	}
 
+	async function handleSleepEngine(): Promise<void> {
+		if (sleepingEngine) return;
+		sleepingEngine = true;
+		try {
+			const status = await keelClient.sleepEngine();
+			engineStatus = status;
+			engineStore.applyEngineStatus(status);
+			if (isTauriRuntime()) {
+				await engineStore.refresh();
+			}
+			navStore.pushToast({
+				tone: 'info',
+				title: 'Engine sleeping',
+				detail: 'WSL2 VM stopped to reclaim RAM; Named Pipe stays open and wakes on next CLI call.'
+			});
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Failed to sleep engine',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			sleepingEngine = false;
+		}
+	}
+
 	async function handleStopEngine(): Promise<void> {
 		if (stoppingEngine) return;
 		stoppingEngine = true;
 		try {
 			const status = await keelClient.stopEngine();
 			engineStatus = status;
+			engineStore.applyEngineStatus(status);
 			if (isTauriRuntime()) {
 				await engineStore.refresh();
 			} else {
@@ -506,8 +535,8 @@
 			}
 			navStore.pushToast({
 				tone: 'info',
-				title: 'Docker Engine stopped',
-				detail: 'WSL2 keepalive supervisor and bridge were shut down cleanly.'
+				title: 'Engine and CLI pipe stopped',
+				detail: 'WSL2 VM and Named Pipe bridge were both shut down.'
 			});
 		} catch (err: unknown) {
 			const normalized = normalizeKeelError(err);
@@ -1234,22 +1263,36 @@
 					<div>
 						<div class="font-semibold">Connection Endpoint</div>
 						<div class="font-keel-code mt-0.5 text-[12px] text-[var(--k-muted)]">
-							{activeEndpointLabel} &middot; {engineStore.engineOnline ? 'Connected' : 'Offline'}
+							{activeEndpointLabel} &middot; {engineStore.engineOnline
+								? 'Connected'
+								: engineStore.engineState === 'sleeping'
+									? 'Sleeping (CLI pipe open)'
+									: engineStore.engineState === 'waking'
+										? 'Waking...'
+										: 'Offline'}
 							{#if engineStatus?.wslDistro}
 								&middot; wsl://{engineStatus.wslDistro}
 							{/if}
 						</div>
 					</div>
-					<div class="flex items-center gap-2">
+					<div class="flex flex-wrap items-center gap-2">
 						{#if engineStore.engineOnline}
 							{#if isTauriRuntime()}
 								<button
 									type="button"
-									disabled={stoppingEngine}
-									onclick={() => void handleStopEngine()}
+									disabled={sleepingEngine || stoppingEngine}
+									onclick={() => void handleSleepEngine()}
 									class="k-btn btn-calm h-8 px-3 text-[12px]"
 								>
-									{stoppingEngine ? 'Stopping...' : 'Stop Engine'}
+									{sleepingEngine ? 'Sleeping...' : 'Sleep'}
+								</button>
+								<button
+									type="button"
+									disabled={stoppingEngine || sleepingEngine}
+									onclick={() => void handleStopEngine()}
+									class="k-btn btn-danger h-8 px-3 text-[12px]"
+								>
+									{stoppingEngine ? 'Stopping...' : 'Stop Engine & CLI'}
 								</button>
 							{:else}
 								<button
@@ -1260,6 +1303,23 @@
 									Simulate Offline
 								</button>
 							{/if}
+						{:else if engineStore.engineState === 'sleeping'}
+							<button
+								type="button"
+								disabled={startingEngine || engineStore.reconnecting}
+								onclick={() => void handleStartOrReconnectEngine()}
+								class="k-btn btn-calm h-8 px-3 text-[12px]"
+							>
+								{startingEngine ? 'Waking...' : 'Wake Engine'}
+							</button>
+							<button
+								type="button"
+								disabled={stoppingEngine}
+								onclick={() => void handleStopEngine()}
+								class="k-btn btn-danger h-8 px-3 text-[12px]"
+							>
+								{stoppingEngine ? 'Stopping...' : 'Stop Engine & CLI'}
+							</button>
 						{:else}
 							<button
 								type="button"

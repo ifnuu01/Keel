@@ -37,6 +37,7 @@ pub fn run() {
             setup_system_tray(app)?;
 
             let state = app.state::<AppState>();
+            state.set_app_handle(app.handle().clone());
             if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
                 state.telemetry_controller.start(app.handle().clone());
             }
@@ -61,23 +62,11 @@ pub fn run() {
                             Ok(s) => s,
                             Err(err) => {
                                 warn!(distro = %distro_name, error = %err, "WSL2 Docker bridge startup failed at launch");
-                                EngineStatus {
-                                    connected: false,
-                                    active_pipe: String::new(),
-                                    endpoint: String::new(),
-                                    wsl_distro: Some(distro_name),
-                                    message: Some(err.to_string()),
-                                }
+                                EngineStatus::offline(Some(distro_name), Some(err.to_string()))
                             }
                         }
                     } else {
-                        EngineStatus {
-                            connected: false,
-                            active_pipe: String::new(),
-                            endpoint: String::new(),
-                            wsl_distro: None,
-                            message: Some("Docker Engine is offline".to_string()),
-                        }
+                        EngineStatus::offline(None, Some("Docker Engine is offline".to_string()))
                     }
                 };
 
@@ -118,6 +107,7 @@ pub fn run() {
             commands::get_telemetry_snapshot,
             commands::get_engine_status,
             commands::start_engine,
+            commands::sleep_engine,
             commands::stop_engine,
             commands::reconnect_engine,
             commands::list_containers,

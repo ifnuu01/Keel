@@ -5,17 +5,19 @@ use crate::contracts::{
 use crate::databases::DatabaseManager;
 use crate::docker::wsl_bridge::{ensure_wsl_dockerd_ready, RelayBackend};
 use crate::docker::{
-    active_wsl_bridge_distro, discover_docker_wsl_distro_for_mode, docker_desktop_exe_exists,
-    ensure_named_pipe_bridge, ensure_wsl_docker_bridge_for_mode, spawn_event_watcher,
-    stop_named_pipe_bridge, stop_wsl_docker_bridge, BackoffPolicy, DockerClient,
-    DockerClientConfig, DockerEventBus, EngineStatus, EventWatcherHandle, LogsExecManager,
-    PushCancellationRegistry,
+    abort_named_pipe_wake, active_wsl_bridge_distro, discover_docker_wsl_distro_for_mode,
+    docker_desktop_exe_exists, ensure_named_pipe_bridge_with_wake,
+    ensure_wsl_docker_bridge_for_mode, is_named_pipe_sleeping, is_named_pipe_waking,
+    set_named_pipe_sleeping, spawn_event_watcher, stop_named_pipe_bridge, stop_wsl_docker_bridge,
+    BackoffPolicy, DockerClient, DockerClientConfig, DockerEventBus, EngineLifecycleState,
+    EngineStatus, EventWatcherHandle, LogsExecManager, PipeWakeCallback, PushCancellationRegistry,
+    DEFAULT_KEEL_PIPE,
 };
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
 use crate::wsl::supervisor::WslKeepaliveSupervisor;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -60,6 +62,9 @@ pub struct AppState {
     quitting: AtomicBool,
     startup_in_progress: AtomicBool,
     startup_notify: Notify,
+    stop_generation: AtomicU64,
+    app_handle: Mutex<Option<AppHandle>>,
+    sleep_distro: Mutex<Option<String>>,
     event_watcher: Mutex<Option<EventWatcherHandle>>,
     event_bridge_token: Mutex<Option<CancellationToken>>,
 }
@@ -99,8 +104,31 @@ impl AppState {
             quitting: AtomicBool::new(false),
             startup_in_progress: AtomicBool::new(false),
             startup_notify: Notify::new(),
+            stop_generation: AtomicU64::new(0),
+            app_handle: Mutex::new(None),
+            sleep_distro: Mutex::new(None),
             event_watcher: Mutex::new(None),
             event_bridge_token: Mutex::new(None),
+        }
+    }
+
+    pub fn set_app_handle(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(app);
+        }
+    }
+
+    fn app_handle_cloned(&self) -> Option<AppHandle> {
+        self.app_handle.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn stop_generation(&self) -> u64 {
+        self.stop_generation.load(Ordering::Acquire)
+    }
+
+    fn update_tray_lifecycle(&self, state: EngineLifecycleState) {
+        if let Some(app) = self.app_handle_cloned() {
+            crate::tray::update_tray_engine_state(&app, state);
         }
     }
 
@@ -232,20 +260,34 @@ impl AppState {
                 let online = client.ping_once().await.is_ok();
                 client.to_engine_status(online, active_wsl_bridge_distro(), None)
             }
-            None => EngineStatus {
-                connected: false,
-                active_pipe: String::new(),
-                endpoint: String::new(),
-                wsl_distro: self.wsl_supervisor.active_distro(),
-                message: Some("Docker Engine is offline".to_string()),
-            },
+            None => {
+                let sleep_distro = self
+                    .sleep_distro
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| self.wsl_supervisor.active_distro());
+                if is_named_pipe_waking() {
+                    EngineStatus::waking(sleep_distro)
+                } else if is_named_pipe_sleeping() {
+                    EngineStatus::sleeping(sleep_distro)
+                } else {
+                    EngineStatus::offline(
+                        self.wsl_supervisor.active_distro(),
+                        Some("Docker Engine is offline".to_string()),
+                    )
+                }
+            }
         }
     }
 
     /// Probes already-live local endpoints permitted by [`EngineMode`] first; if offline, discovers a
     /// Docker-capable WSL2 distro, starts the keepalive supervisor + `dockerd` + loopback bridge, and verifies `_ping`.
     pub async fn start_and_connect(&self) -> KeelResult<EngineStatus> {
-        if let Ok(client) = self.reconnect_docker_client().await {
+        if is_named_pipe_sleeping() {
+            set_named_pipe_sleeping(false);
+        } else if let Ok(client) = self.reconnect_docker_client().await {
+            self.update_tray_lifecycle(EngineLifecycleState::Running);
             return Ok(client.to_engine_status(true, active_wsl_bridge_distro(), None));
         }
 
@@ -286,6 +328,90 @@ impl AppState {
         self.start_and_connect_with_distro(&distro_name).await
     }
 
+    fn build_pipe_wake_callback(&self, distro: &str) -> Option<PipeWakeCallback> {
+        let app = self.app_handle_cloned()?;
+        let wake_distro = distro.to_string();
+        Some(Arc::new(move || {
+            let app = app.clone();
+            let distro = wake_distro.clone();
+            Box::pin(async move {
+                let state = app.state::<AppState>();
+                let gen_before = state.stop_generation();
+                let engine_mode = state.config.read().await.engine_mode;
+
+                crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Waking);
+                let waking_status = EngineStatus::waking(Some(distro.clone()));
+                let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &waking_status);
+
+                if let Err(err) = state.wsl_supervisor.start(&distro) {
+                    let offline = EngineStatus::offline(Some(distro.clone()), Some(err.to_string()));
+                    crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Stopped);
+                    let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &offline);
+                    return Err(err.message);
+                }
+
+                if let Err(err) = ensure_wsl_dockerd_ready(&distro, engine_mode).await {
+                    state.wsl_supervisor.stop();
+                    let sleeping_back = EngineStatus::sleeping(Some(distro.clone()));
+                    crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Sleeping);
+                    let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &sleeping_back);
+                    return Err(err.message);
+                }
+
+                if state.stop_generation() != gen_before {
+                    state.wsl_supervisor.stop_and_terminate(Some(&distro)).await;
+                    return Err("Keel engine was stopped".to_string());
+                }
+
+                let app_post = app.clone();
+                let distro_post = distro.clone();
+                tauri::async_runtime::spawn(async move {
+                    let post_state = app_post.state::<AppState>();
+                    if let Ok(client) = DockerClient::connect_endpoint_and_ping(
+                        DEFAULT_KEEL_PIPE,
+                        BackoffPolicy::new(3, 100, 300),
+                    )
+                    .await
+                    {
+                        {
+                            let mut guard = post_state.docker_client.write().await;
+                            *guard = Some(client.clone());
+                        }
+                        if app_post.get_webview_window("main").is_some() {
+                            post_state.start_docker_event_bridge(app_post.clone());
+                        }
+                        let mut status = client.to_engine_status(
+                            true,
+                            Some(distro_post),
+                            Some("Woken by docker CLI".to_string()),
+                        );
+                        status.woken_by_cli = true;
+                        crate::tray::update_tray_engine_state(&app_post, EngineLifecycleState::Running);
+                        let _ = app_post.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
+
+                        let configured_gb = post_state.config.read().await.wsl_memory_gb;
+                        let active_alerts = post_state.telemetry.read().await.active_alerts;
+                        let snapshot = crate::telemetry::sample_once(
+                            Some(&client),
+                            configured_gb,
+                            active_alerts,
+                        )
+                        .await;
+                        {
+                            let mut guard = post_state.telemetry.write().await;
+                            *guard = snapshot.clone();
+                        }
+                        if let Some(window) = app_post.get_webview_window("main") {
+                            let _ = window.emit(crate::telemetry::TELEMETRY_EVENT_NAME, &snapshot);
+                        }
+                    }
+                });
+
+                Ok(())
+            })
+        }))
+    }
+
     /// Starts the keepalive supervisor + `dockerd` inside a known WSL2 distro and connects via the
     /// ACL-protected Named Pipe (`\\.\pipe\keel_docker_engine`) on Windows without leaving an
     /// unauthenticated loopback HTTP bridge running (falling back to the HTTP bridge only if Named Pipe fails).
@@ -307,8 +433,10 @@ impl AppState {
         stop_wsl_docker_bridge();
 
         let client = if cfg!(windows) && relay_backend == RelayBackend::Socat {
-            match ensure_named_pipe_bridge(distro, engine_mode).await {
+            let wake_cb = self.build_pipe_wake_callback(distro);
+            match ensure_named_pipe_bridge_with_wake(distro, engine_mode, wake_cb).await {
                 Ok(pipe_endpoint) => {
+                    set_named_pipe_sleeping(false);
                     match DockerClient::connect_endpoint_and_ping(
                         pipe_endpoint,
                         BackoffPolicy::new(3, 150, 500),
@@ -348,6 +476,10 @@ impl AppState {
             let mut guard = self.docker_client.write().await;
             *guard = Some(client.clone());
         }
+        if let Ok(mut guard) = self.sleep_distro.lock() {
+            *guard = Some(distro.to_string());
+        }
+        self.update_tray_lifecycle(EngineLifecycleState::Running);
 
         Ok(client.to_engine_status(
             true,
@@ -387,14 +519,55 @@ impl AppState {
             })
     }
 
-    /// Stops the active WSL2 bridge, cancels the keepalive supervisor, terminates the active WSL2 distro,
-    /// and clears the cached Docker client.
-    pub async fn stop_engine(&self) -> EngineStatus {
+    /// Puts the WSL2 VM to sleep while keeping the Windows Named Pipe open for wake-on-demand CLI calls.
+    pub async fn sleep_engine(&self) -> EngineStatus {
         self.stop_docker_event_bridge();
+        stop_wsl_docker_bridge();
+        {
+            let mut guard = self.docker_client.write().await;
+            *guard = None;
+        }
+        let distro = self
+            .wsl_supervisor
+            .active_distro()
+            .or_else(|| self.sleep_distro.lock().ok().and_then(|g| g.clone()));
+        let fallback_distro = if self.config.read().await.engine_mode == EngineMode::KeelIsolated {
+            Some(KEEL_WSL_DISTRO)
+        } else {
+            None
+        };
+        if let Some(ref d) = distro {
+            if let Ok(mut guard) = self.sleep_distro.lock() {
+                *guard = Some(d.clone());
+            }
+        }
+        set_named_pipe_sleeping(true);
+        self.wsl_supervisor
+            .stop_and_terminate(fallback_distro)
+            .await;
+
+        if is_named_pipe_sleeping() {
+            self.update_tray_lifecycle(EngineLifecycleState::Sleeping);
+            EngineStatus::sleeping(distro.or_else(|| fallback_distro.map(str::to_string)))
+        } else {
+            self.update_tray_lifecycle(EngineLifecycleState::Stopped);
+            EngineStatus::offline(None, Some("Docker Engine stopped".to_string()))
+        }
+    }
+
+    /// Stops the active WSL2 bridge, cancels the keepalive supervisor, terminates the active WSL2 distro,
+    /// closes the Named Pipe bridge, and clears the cached Docker client.
+    pub async fn stop_engine(&self) -> EngineStatus {
+        self.stop_generation.fetch_add(1, Ordering::AcqRel);
+        self.stop_docker_event_bridge();
+        abort_named_pipe_wake();
         stop_named_pipe_bridge();
         stop_wsl_docker_bridge();
         {
             let mut guard = self.docker_client.write().await;
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.sleep_distro.lock() {
             *guard = None;
         }
         let fallback_distro = if self.config.read().await.engine_mode == EngineMode::KeelIsolated {
@@ -406,13 +579,8 @@ impl AppState {
             .stop_and_terminate(fallback_distro)
             .await;
 
-        EngineStatus {
-            connected: false,
-            active_pipe: String::new(),
-            endpoint: String::new(),
-            wsl_distro: None,
-            message: Some("Docker Engine stopped".to_string()),
-        }
+        self.update_tray_lifecycle(EngineLifecycleState::Stopped);
+        EngineStatus::offline(None, Some("Docker Engine stopped".to_string()))
     }
 
     /// Starts the Docker `/events` watcher and forwards normalized `DockerDeltaEvent`s to `"main"`.

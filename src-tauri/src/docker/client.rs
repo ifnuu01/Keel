@@ -23,6 +23,17 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 const ENDPOINT_PROBE_TIMEOUT_MS: u64 = 1_500;
 
+/// High-level lifecycle state of the Keel Docker Engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineLifecycleState {
+    #[default]
+    Stopped,
+    Running,
+    Sleeping,
+    Waking,
+}
+
 /// Live Docker Engine connection status returned to the frontend and emitted via `engine:status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +43,50 @@ pub struct EngineStatus {
     pub endpoint: String,
     pub wsl_distro: Option<String>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub state: EngineLifecycleState,
+    #[serde(default)]
+    pub woken_by_cli: bool,
+}
+
+impl EngineStatus {
+    pub fn offline(wsl_distro: Option<String>, message: Option<String>) -> Self {
+        Self {
+            connected: false,
+            active_pipe: String::new(),
+            endpoint: String::new(),
+            wsl_distro,
+            message,
+            state: EngineLifecycleState::Stopped,
+            woken_by_cli: false,
+        }
+    }
+
+    pub fn sleeping(distro: Option<String>) -> Self {
+        Self {
+            connected: false,
+            active_pipe: DEFAULT_KEEL_PIPE.to_string(),
+            endpoint: DEFAULT_KEEL_PIPE.to_string(),
+            wsl_distro: distro,
+            message: Some(
+                "Engine sleeping — will wake automatically on next docker CLI command".to_string(),
+            ),
+            state: EngineLifecycleState::Sleeping,
+            woken_by_cli: false,
+        }
+    }
+
+    pub fn waking(distro: Option<String>) -> Self {
+        Self {
+            connected: false,
+            active_pipe: DEFAULT_KEEL_PIPE.to_string(),
+            endpoint: DEFAULT_KEEL_PIPE.to_string(),
+            wsl_distro: distro,
+            message: Some("Waking keel-wsl Docker Engine...".to_string()),
+            state: EngineLifecycleState::Waking,
+            woken_by_cli: false,
+        }
+    }
 }
 
 /// Exponential backoff configuration for `_ping` probes and event stream reconnects.
@@ -434,6 +489,12 @@ impl DockerClient {
             endpoint: self.active_pipe.clone(),
             wsl_distro,
             message,
+            state: if connected {
+                EngineLifecycleState::Running
+            } else {
+                EngineLifecycleState::Stopped
+            },
+            woken_by_cli: false,
         }
     }
 

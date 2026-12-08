@@ -1,4 +1,5 @@
 use crate::contracts::TrayCloseBehavior;
+use crate::docker::EngineLifecycleState;
 use crate::state::{AppState, KEEL_APP_NAME, KEEL_WSL_DISTRO};
 use crate::telemetry::{self, TELEMETRY_EVENT_NAME};
 use crate::wsl::build_hidden_command;
@@ -18,6 +19,7 @@ const MAIN_WINDOW_MIN_HEIGHT: f64 = 640.0;
 
 const TRAY_ID: &str = "keel-tray";
 const TRAY_OPEN_ID: &str = "tray_open_keel";
+const TRAY_SLEEP_ENGINE_ID: &str = "tray_sleep_engine";
 const TRAY_RESTART_ENGINE_ID: &str = "tray_restart_engine";
 const TRAY_QUIT_ID: &str = "tray_quit_keel";
 
@@ -132,9 +134,48 @@ fn spawn_restart_engine_from_tray(app: AppHandle) {
     });
 }
 
+/// Updates the tray icon tooltip to reflect Running, Sleeping, Waking, or Stopped engine state.
+pub fn update_tray_engine_state(app: &AppHandle, state: EngineLifecycleState) {
+    let tooltip = match state {
+        EngineLifecycleState::Running => "Keel · Engine Running",
+        EngineLifecycleState::Sleeping => "Keel · Sleeping (CLI wake ready)",
+        EngineLifecycleState::Waking => "Keel · Waking Engine...",
+        EngineLifecycleState::Stopped => "Keel · Engine Stopped",
+    };
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+/// Puts `keel-wsl` to sleep while keeping the Named Pipe bridge open for CLI wake-on-demand.
+fn spawn_sleep_engine_from_tray(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let status = state.sleep_engine().await;
+        let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            let configured_gb = state.config.read().await.wsl_memory_gb;
+            let active_alerts = state.telemetry.read().await.active_alerts;
+            let snapshot = telemetry::sample_once(None, configured_gb, active_alerts).await;
+            {
+                let mut guard = state.telemetry.write().await;
+                *guard = snapshot.clone();
+            }
+            let _ = window.emit(TELEMETRY_EVENT_NAME, &snapshot);
+        }
+    });
+}
+
 /// Builds and registers Keel's Windows system tray icon and context menu.
 pub fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let open_item = MenuItem::with_id(app, TRAY_OPEN_ID, "Open Keel", true, None::<&str>)?;
+    let sleep_item = MenuItem::with_id(
+        app,
+        TRAY_SLEEP_ENGINE_ID,
+        "Sleep Engine (Keep CLI Ready)",
+        true,
+        None::<&str>,
+    )?;
     let restart_item = MenuItem::with_id(
         app,
         TRAY_RESTART_ENGINE_ID,
@@ -145,7 +186,10 @@ pub fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, "Quit Keel", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&open_item, &restart_item, &separator, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &sleep_item, &restart_item, &separator, &quit_item],
+    )?;
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -153,6 +197,7 @@ pub fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             TRAY_OPEN_ID => ensure_main_window(app),
+            TRAY_SLEEP_ENGINE_ID => spawn_sleep_engine_from_tray(app.clone()),
             TRAY_RESTART_ENGINE_ID => spawn_restart_engine_from_tray(app.clone()),
             TRAY_QUIT_ID => {
                 let state = app.state::<AppState>();

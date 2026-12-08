@@ -443,12 +443,16 @@ export const ENGINE_STATUS_EVENT = 'engine:status';
 export const DOCKER_PUSH_PROGRESS_EVENT = 'docker:push-progress';
 export const DB_CONNECTION_EVENT = 'db:connection-event';
 
+export type EngineLifecycleState = 'stopped' | 'running' | 'sleeping' | 'waking';
+
 export interface EngineStatus {
 	connected: boolean;
 	activePipe: string;
 	endpoint: string;
 	wslDistro: string | null;
 	message: string | null;
+	state?: EngineLifecycleState;
+	wokenByCli?: boolean;
 }
 
 function isTauriRuntime(): boolean {
@@ -544,6 +548,20 @@ export const keelClient = {
 		}
 		return invokeCommand<EngineStatus>('start_engine');
 	},
+	async sleepEngine(): Promise<EngineStatus> {
+		if (!isTauriRuntime()) {
+			return {
+				connected: false,
+				activePipe: '//./pipe/keel_docker_engine',
+				endpoint: '//./pipe/keel_docker_engine',
+				wslDistro: 'keel-wsl',
+				message: 'Engine sleeping (mock mode)',
+				state: 'sleeping',
+				wokenByCli: false
+			};
+		}
+		return invokeCommand<EngineStatus>('sleep_engine');
+	},
 	async stopEngine(): Promise<EngineStatus> {
 		if (!isTauriRuntime()) {
 			return {
@@ -551,7 +569,9 @@ export const keelClient = {
 				activePipe: '',
 				endpoint: '',
 				wslDistro: null,
-				message: 'Docker Engine stopped (mock mode)'
+				message: 'Docker Engine stopped (mock mode)',
+				state: 'stopped',
+				wokenByCli: false
 			};
 		}
 		return invokeCommand<EngineStatus>('stop_engine');

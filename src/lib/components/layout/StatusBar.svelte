@@ -10,7 +10,12 @@
 
 	const alertCount = $derived<number>(
 		Math.max(engineStore.activeAlerts, devRadarStore.totalAlerts) +
-			(engineStore.engineOnline ? 0 : 1)
+			(engineStore.engineOnline ||
+			engineStore.engineState === 'sleeping' ||
+			engineStore.engineState === 'waking'
+				? 0
+				: 1) +
+			(engineStore.cliWakeNotice ? 1 : 0)
 	);
 	const alertBadgeText = $derived<string>(alertCount > 99 ? '99+' : String(alertCount));
 
@@ -28,11 +33,30 @@
 			? formatSizeMb(engineStore.wslLimitMb)
 			: `${engineStore.wslMemoryLimitGb}.0 GB`
 	);
-	const engineTooltip = $derived(
-		engineStore.engineOnline
-			? `Connected via ${engineStore.activeEndpoint ?? '//./pipe/docker_engine'}`
-			: 'Docker Engine / WSL2 stopped (click Settings to start)'
-	);
+	const engineStatusLabel = $derived.by(() => {
+		if (engineStore.engineState === 'running' || engineStore.engineOnline) return 'Docker Engine';
+		if (engineStore.engineState === 'sleeping') return 'Sleeping';
+		if (engineStore.engineState === 'waking') return 'Waking...';
+		return 'Engine Offline';
+	});
+	const engineDotClass = $derived.by(() => {
+		if (engineStore.engineState === 'running' || engineStore.engineOnline) return 'bg-[var(--k-success)]';
+		if (engineStore.engineState === 'sleeping') return 'bg-[var(--k-muted)]';
+		if (engineStore.engineState === 'waking') return 'bg-[var(--k-warning)] animate-pulse';
+		return 'bg-[var(--k-warning)]';
+	});
+	const engineTooltip = $derived.by(() => {
+		if (engineStore.engineOnline) {
+			return `Connected via ${engineStore.activeEndpoint ?? '//./pipe/keel_docker_engine'}`;
+		}
+		if (engineStore.engineState === 'sleeping') {
+			return 'keel-wsl sleeping — CLI Named Pipe stays open and wakes automatically on demand';
+		}
+		if (engineStore.engineState === 'waking') {
+			return 'Waking keel-wsl Docker Engine...';
+		}
+		return 'Docker Engine / WSL2 stopped (click Settings to start)';
+	});
 	const containersRamLabel = $derived(formatSizeMb(engineStore.containersRamMb));
 	const wslMemoryHigh = $derived(
 		engineStore.engineOnline &&
@@ -62,12 +86,10 @@
 			class="inline-flex items-center gap-1.5 transition-colors hover:text-[var(--k-text-primary)]"
 		>
 			<span
-				class="h-1.5 w-1.5 shrink-0 rounded-full {engineStore.engineOnline
-					? 'bg-[var(--k-success)]'
-					: 'bg-[var(--k-warning)]'}"
+				class="h-1.5 w-1.5 shrink-0 rounded-full {engineDotClass}"
 				aria-hidden="true"
 			></span>
-			<span>{engineStore.engineOnline ? 'Docker Engine' : 'Engine Offline'}</span>
+			<span>{engineStatusLabel}</span>
 		</button>
 
 		<button

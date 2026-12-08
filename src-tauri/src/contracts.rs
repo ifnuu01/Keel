@@ -241,7 +241,7 @@ impl Default for AppConfig {
             cli_shim_enabled: false,
             wsl_memory_gb: 4,
             engine_mode: EngineMode::Auto,
-            idle_sleep_minutes: None,
+            idle_sleep_minutes: Some(10),
             onboarding_resume_pending: false,
         }
     }

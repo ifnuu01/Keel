@@ -141,18 +141,31 @@ pub async fn start_engine(app: AppHandle, state: State<'_, AppState>) -> KeelRes
             let _ = app.emit(ENGINE_STATUS_EVENT, status);
         }
         Err(err) => {
-            let offline_status = EngineStatus {
-                connected: false,
-                active_pipe: String::new(),
-                endpoint: String::new(),
-                wsl_distro: None,
-                message: Some(err.to_string()),
-            };
+            let offline_status = EngineStatus::offline(None, Some(err.to_string()));
             let _ = app.emit(ENGINE_STATUS_EVENT, &offline_status);
         }
     }
 
     result
+}
+
+#[tauri::command]
+pub async fn sleep_engine(app: AppHandle, state: State<'_, AppState>) -> KeelResult<EngineStatus> {
+    let status = state.sleep_engine().await;
+    let _ = app.emit(ENGINE_STATUS_EVENT, &status);
+
+    let configured_gb = state.config.read().await.wsl_memory_gb;
+    let active_alerts = state.telemetry.read().await.active_alerts;
+    let snapshot = telemetry::sample_once(None, configured_gb, active_alerts).await;
+    {
+        let mut guard = state.telemetry.write().await;
+        *guard = snapshot.clone();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit(TELEMETRY_EVENT_NAME, &snapshot);
+    }
+
+    Ok(status)
 }
 
 #[tauri::command]
@@ -183,13 +196,7 @@ pub async fn reconnect_engine(
         Ok(client) => client.to_engine_status(true, None, None),
         Err(_) => match state.start_and_connect().await {
             Ok(s) => s,
-            Err(err) => EngineStatus {
-                connected: false,
-                active_pipe: String::new(),
-                endpoint: String::new(),
-                wsl_distro: None,
-                message: Some(err.to_string()),
-            },
+            Err(err) => EngineStatus::offline(None, Some(err.to_string())),
         },
     };
 
