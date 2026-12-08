@@ -1,24 +1,32 @@
-use super::builds::{list_buildkit_cache_entries, prune_buildkit_cache_entries, run_image_build};
+use super::builds::{
+    list_buildkit_cache_entries, prune_buildkit_cache_entries, run_image_build_with_cancel,
+};
 use super::history_db::{
-    fetch_buildkit_cli_history, merge_build_history, persist_build_history_atomic,
+    fetch_buildkit_cli_entries, fetch_buildkit_cli_history, merge_build_history,
+    persist_build_history_atomic,
 };
 use super::networks::{
     create_docker_network, list_docker_networks, prune_docker_networks, remove_docker_network,
     remove_docker_networks_bulk, validate_create_network_spec,
 };
 use super::status_blob::{
-    fetch_cli_build_details, load_dismissed_cli_builds, record_dismissed_cli_builds,
+    fetch_cli_build_details, fetch_status_blob_details, is_cli_build_stale,
+    load_dismissed_cli_builds, record_dismissed_cli_builds,
 };
 use super::{
-    BuildCachePruneResult, BuildDetailsResponse, BuildImageSpec, BulkNetworkRemoveResult,
-    CreateNetworkSpec, NetworkPruneResult, BUILD_PROGRESS_EVENT,
+    ActiveBuildEntry, BuildCachePruneResult, BuildDetailsResponse, BuildImageSpec,
+    BulkNetworkRemoveResult, CreateNetworkSpec, NetworkPruneResult, BUILD_PROGRESS_EVENT,
 };
-use crate::contracts::{BuildKitCacheEntry, BuildRecord, KeelResult, NetworkSummary};
+use crate::contracts::{BuildKitCacheEntry, BuildRecord, BuildStatus, KeelError, KeelResult, NetworkSummary};
+use crate::docker::named_pipe_bridge::{is_named_pipe_sleeping, is_named_pipe_waking};
 use crate::docker::registry_auth::RegistryAuthManager;
 use crate::state::AppState;
 use std::collections::{HashMap, HashSet};
-use tauri::{AppHandle, Emitter, State};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const MAX_BUILD_HISTORY: usize = 50;
 
@@ -44,6 +52,9 @@ pub async fn get_build_logs(
     state: State<'_, AppState>,
     build_id: String,
 ) -> KeelResult<Vec<String>> {
+    if let Some((_, logs)) = state.live_ui_build_details(&build_id) {
+        return Ok(logs);
+    }
     let logs = state.build_logs.read().await;
     Ok(logs.get(&build_id).cloned().unwrap_or_default())
 }
@@ -53,6 +64,9 @@ pub async fn get_build_details(
     state: State<'_, AppState>,
     build_id: String,
 ) -> KeelResult<BuildDetailsResponse> {
+    if let Some((steps, logs)) = state.live_ui_build_details(&build_id) {
+        return Ok(BuildDetailsResponse { steps, logs });
+    }
     let ui_steps = {
         let history = state.build_history.read().await;
         history
@@ -72,6 +86,111 @@ pub async fn get_build_details(
         });
     }
     Ok(fetch_cli_build_details(&build_id).await)
+}
+
+fn should_skip_active_build_poll(
+    has_client: bool,
+    sleeping: bool,
+    waking: bool,
+) -> bool {
+    !has_client || sleeping || waking
+}
+
+#[tauri::command]
+pub async fn list_active_builds(state: State<'_, AppState>) -> KeelResult<Vec<ActiveBuildEntry>> {
+    let has_client = state.docker_client.read().await.is_some();
+    if should_skip_active_build_poll(
+        has_client,
+        is_named_pipe_sleeping(),
+        is_named_pipe_waking(),
+    ) {
+        return Ok(Vec::new());
+    }
+
+    let mut active: Vec<ActiveBuildEntry> = state
+        .snapshot_live_ui_builds()
+        .into_iter()
+        .map(|(record, logs, last_activity_at)| {
+            let tail_start = logs.len().saturating_sub(4);
+            ActiveBuildEntry {
+                record,
+                can_cancel: true,
+                stale: false,
+                recent_logs: logs[tail_start..].to_vec(),
+                last_activity_at,
+            }
+        })
+        .collect();
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+
+    let data_dir = state.data_dir.clone();
+    let dismissed_task = tokio::task::spawn_blocking(move || load_dismissed_cli_builds(&data_dir));
+    let (cli_entries, dismissed_res) = tokio::join!(fetch_buildkit_cli_entries(), dismissed_task);
+    let dismissed = dismissed_res.unwrap_or_default();
+
+    for mut entry in cli_entries {
+        if entry.record.status != BuildStatus::Running || dismissed.contains(&entry.record.id) {
+            continue;
+        }
+        let matches_ui_active = active
+            .iter()
+            .any(|a| a.record.tag == entry.record.tag && a.record.started_at.abs_diff(entry.record.started_at) <= 5);
+        if matches_ui_active {
+            continue;
+        }
+
+        let mut last_activity_at = entry.record.started_at;
+        let mut recent_logs = Vec::new();
+        if let Some(digest) = entry.status_digest.as_deref() {
+            let (details, max_vtx_secs) = fetch_status_blob_details(digest).await;
+            if let Some(ts) = max_vtx_secs {
+                last_activity_at = ts.max(last_activity_at);
+            }
+            if !details.steps.is_empty() {
+                let cached = u32::try_from(details.steps.iter().filter(|s| s.cached).count()).unwrap_or(0);
+                let total = u32::try_from(details.steps.len()).unwrap_or(0);
+                entry.record.steps = details.steps;
+                entry.record.cached_steps = Some(cached);
+                entry.record.total_steps = Some(total);
+            }
+            if !details.logs.is_empty() {
+                let tail_start = details.logs.len().saturating_sub(4);
+                recent_logs = details.logs[tail_start..].to_vec();
+            }
+        }
+        if now_secs >= entry.record.started_at {
+            entry.record.duration_ms = u64::try_from(now_secs - entry.record.started_at).unwrap_or(0) * 1000;
+        }
+        let stale = is_cli_build_stale(entry.record.started_at, Some(last_activity_at), now_secs);
+        active.push(ActiveBuildEntry {
+            record: entry.record,
+            can_cancel: false,
+            stale,
+            recent_logs,
+            last_activity_at,
+        });
+    }
+
+    active.sort_by(|a, b| b.record.started_at.cmp(&a.record.started_at));
+    Ok(active)
+}
+
+#[tauri::command]
+pub async fn cancel_build(state: State<'_, AppState>, build_id: String) -> KeelResult<bool> {
+    let trimmed = build_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if state.cancel_live_ui_build(trimmed) {
+        return Ok(true);
+    }
+    Err(KeelError::new(
+        "BUILD_CANCEL_TERMINAL",
+        "Started from the terminal: press Ctrl+C there",
+    ))
 }
 
 #[tauri::command]
@@ -139,10 +258,51 @@ pub async fn start_image_build(
     let registry_manager = RegistryAuthManager::new_wincred(&state.data_dir);
     let _active_build = state.begin_build();
 
-    let (record, logs) = run_image_build(&client, registry_manager, &spec, |evt| {
-        let _ = app.emit(BUILD_PROGRESS_EVENT, &evt);
-    })
+    let build_id = Uuid::new_v4().to_string();
+    let cancel_token = CancellationToken::new();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let dockerfile = spec
+        .dockerfile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Dockerfile")
+        .to_string();
+
+    let initial_record = BuildRecord {
+        id: build_id.clone(),
+        tag: spec.tag.trim().to_string(),
+        context_path: spec.context_path.trim().to_string(),
+        dockerfile,
+        status: BuildStatus::Running,
+        started_at: now_secs,
+        duration_ms: 0,
+        steps: Vec::new(),
+        error_message: None,
+        source: Some("ui".to_string()),
+        cached_steps: Some(0),
+        total_steps: Some(0),
+    };
+    state.register_live_ui_build(initial_record, cancel_token.clone());
+
+    let app_for_progress = app.clone();
+    let (record, logs) = run_image_build_with_cancel(
+        &client,
+        registry_manager,
+        &spec,
+        Some(build_id.clone()),
+        cancel_token,
+        move |evt| {
+            let st = app_for_progress.state::<AppState>();
+            st.push_live_ui_build_event(&evt);
+            let _ = app_for_progress.emit(BUILD_PROGRESS_EVENT, &evt);
+        },
+    )
     .await;
+
+    state.finish_live_ui_build(&build_id);
 
     let snapshot = record_completed_build(
         &state.build_history,
@@ -289,5 +449,13 @@ mod tests {
         for kept in 5..55 {
             assert!(logs_guard.contains_key(&format!("build-{kept}")));
         }
+    }
+
+    #[test]
+    fn active_build_poll_skips_when_offline_sleeping_or_waking() {
+        assert!(should_skip_active_build_poll(false, false, false));
+        assert!(should_skip_active_build_poll(true, true, false));
+        assert!(should_skip_active_build_poll(true, false, true));
+        assert!(!should_skip_active_build_poll(true, false, false));
     }
 }

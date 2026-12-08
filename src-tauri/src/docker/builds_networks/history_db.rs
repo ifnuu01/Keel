@@ -544,14 +544,23 @@ pub(super) async fn read_wsl_file_bytes(path: &str, max_bytes: usize) -> Option<
     Some(output.stdout)
 }
 
-/// Reads BuildKit's `history.db` from `keel-wsl` via `wsl.exe` (non-fatal if distro/file unavailable).
-pub async fn fetch_buildkit_cli_history() -> Vec<BuildRecord> {
+/// Reads BuildKit's decoded `history.db` entries (including status digest) from `keel-wsl`.
+pub(super) async fn fetch_buildkit_cli_entries() -> Vec<DecodedHistoryEntry> {
     let Some(raw) = read_wsl_file_bytes(BUILDKIT_HISTORY_DB_PATH, MAX_HISTORY_DB_BYTES).await else {
         return Vec::new();
     };
-    tokio::task::spawn_blocking(move || parse_buildkit_history_db(&raw))
+    tokio::task::spawn_blocking(move || parse_buildkit_history_entries(&raw))
         .await
         .unwrap_or_default()
+}
+
+/// Reads BuildKit's `history.db` from `keel-wsl` via `wsl.exe` (non-fatal if distro/file unavailable).
+pub async fn fetch_buildkit_cli_history() -> Vec<BuildRecord> {
+    fetch_buildkit_cli_entries()
+        .await
+        .into_iter()
+        .map(|e| e.record)
+        .collect()
 }
 
 pub(super) async fn fetch_buildkit_status_digest(build_id: &str) -> Option<String> {

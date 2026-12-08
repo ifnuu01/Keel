@@ -4,14 +4,15 @@ mod history_db;
 mod networks;
 mod status_blob;
 
-use crate::contracts::BuildStep;
+use crate::contracts::{BuildRecord, BuildStep};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub use builds::{
     apply_build_stream_line, build_context_tar, is_oom_build_error, is_path_ignored,
     list_buildkit_cache_entries, normalize_buildkit_cache_entry, parse_builder_prune_output,
-    parse_dockerignore, prune_buildkit_cache_entries, run_image_build, DockerIgnoreRule,
+    parse_dockerignore, prune_buildkit_cache_entries, run_image_build, run_image_build_with_cancel,
+    DockerIgnoreRule, MAX_BUILD_LOG_LINES,
 };
 pub use commands::*;
 pub use history_db::{
@@ -25,7 +26,8 @@ pub use networks::{
     validate_create_network_spec,
 };
 pub use status_blob::{
-    decode_status_blob, fetch_cli_build_details, load_dismissed_cli_builds,
+    decode_status_blob, decode_status_blob_with_activity, fetch_cli_build_details,
+    fetch_status_blob_details, is_cli_build_stale, load_dismissed_cli_builds,
     record_dismissed_cli_builds, validate_sha256_digest,
 };
 
@@ -39,6 +41,18 @@ pub const BUILD_PROGRESS_EVENT: &str = "keel://build-progress";
 pub struct BuildDetailsResponse {
     pub steps: Vec<BuildStep>,
     pub logs: Vec<String>,
+}
+
+/// Live active build summary combining UI-started and CLI BuildKit builds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveBuildEntry {
+    #[serde(flatten)]
+    pub record: BuildRecord,
+    pub can_cancel: bool,
+    pub stale: bool,
+    pub recent_logs: Vec<String>,
+    pub last_activity_at: i64,
 }
 
 /// Input specification for triggering a Docker / `BuildKit` image build.

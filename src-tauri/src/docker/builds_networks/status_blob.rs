@@ -12,8 +12,9 @@ use tracing::warn;
 const BUILDKIT_CONTENT_BLOB_DIR: &str = "/var/lib/docker/buildkit/content/blobs/sha256";
 const DISMISSED_CLI_BUILDS_FILE: &str = "dismissed_cli_builds.json";
 const MAX_STATUS_BLOB_BYTES: usize = 8 * 1024 * 1024;
-const MAX_LOG_LINES: usize = 4000;
+const MAX_LOG_LINES: usize = 1_000;
 const MAX_DISMISSED_CLI_BUILDS: usize = 500;
+const STALE_BUILD_SECS: i64 = 30 * 60;
 
 #[derive(Default)]
 struct RawVertex {
@@ -136,8 +137,13 @@ fn merge_vertex(existing: &mut RawVertex, incoming: RawVertex) {
 
 /// Decodes a length-prefixed BuildKit `status.v0` blob into chronological steps and stdout/stderr logs.
 pub fn decode_status_blob(raw: &[u8]) -> BuildDetailsResponse {
+    decode_status_blob_with_activity(raw).0
+}
+
+/// Decodes a BuildKit `status.v0` blob and also returns the latest vertex timestamp (Unix seconds).
+pub fn decode_status_blob_with_activity(raw: &[u8]) -> (BuildDetailsResponse, Option<i64>) {
     if raw.len() > MAX_STATUS_BLOB_BYTES {
-        return BuildDetailsResponse::default();
+        return (BuildDetailsResponse::default(), None);
     }
 
     let mut vertices: HashMap<String, RawVertex> = HashMap::new();
@@ -231,6 +237,13 @@ pub fn decode_status_blob(raw: &[u8]) -> BuildDetailsResponse {
         )
     });
 
+    let mut max_vertex_ms: Option<i64> = None;
+    for v in &ordered_vertices {
+        for ts in [v.started_ms, v.completed_ms].into_iter().flatten() {
+            max_vertex_ms = Some(max_vertex_ms.map_or(ts, |prev| prev.max(ts)));
+        }
+    }
+
     let mut vertex_errors: Vec<String> = Vec::new();
     let steps: Vec<BuildStep> = ordered_vertices
         .into_iter()
@@ -267,7 +280,31 @@ pub fn decode_status_blob(raw: &[u8]) -> BuildDetailsResponse {
         }
     }
 
-    BuildDetailsResponse { steps, logs }
+    (
+        BuildDetailsResponse { steps, logs },
+        max_vertex_ms.map(|ms| ms.div_euclid(1000)),
+    )
+}
+
+/// Returns `true` if a running CLI BuildKit build has seen no vertex activity for at least 30 minutes.
+pub fn is_cli_build_stale(started_at: i64, last_vertex_secs: Option<i64>, now_secs: i64) -> bool {
+    let last = last_vertex_secs.unwrap_or(started_at).max(started_at);
+    now_secs.saturating_sub(last) >= STALE_BUILD_SECS
+}
+
+/// Fetches and decodes `BuildDetailsResponse` + last vertex timestamp directly from a `status.v0` digest.
+pub async fn fetch_status_blob_details(digest: &str) -> (BuildDetailsResponse, Option<i64>) {
+    let Some(hex) = validate_sha256_digest(digest) else {
+        return (BuildDetailsResponse::default(), None);
+    };
+    let blob_path = format!("{BUILDKIT_CONTENT_BLOB_DIR}/{hex}");
+    let Some(raw) = read_wsl_file_bytes(&blob_path, MAX_STATUS_BLOB_BYTES).await else {
+        return (BuildDetailsResponse::default(), None);
+    };
+
+    tokio::task::spawn_blocking(move || decode_status_blob_with_activity(&raw))
+        .await
+        .unwrap_or_default()
 }
 
 /// Fetches and decodes `BuildDetailsResponse` from `keel-wsl` BuildKit content blobs for a CLI build ID.
@@ -275,17 +312,7 @@ pub async fn fetch_cli_build_details(build_id: &str) -> BuildDetailsResponse {
     let Some(digest) = fetch_buildkit_status_digest(build_id).await else {
         return BuildDetailsResponse::default();
     };
-    let Some(hex) = validate_sha256_digest(&digest) else {
-        return BuildDetailsResponse::default();
-    };
-    let blob_path = format!("{BUILDKIT_CONTENT_BLOB_DIR}/{hex}");
-    let Some(raw) = read_wsl_file_bytes(&blob_path, MAX_STATUS_BLOB_BYTES).await else {
-        return BuildDetailsResponse::default();
-    };
-
-    tokio::task::spawn_blocking(move || decode_status_blob(&raw))
-        .await
-        .unwrap_or_default()
+    fetch_status_blob_details(&digest).await.0
 }
 
 fn dismissed_cli_builds_path(data_dir: &str) -> PathBuf {
@@ -475,5 +502,14 @@ mod tests {
         assert!(list.contains(&"id-519".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_build_stale_threshold_detects_30m_inactivity() {
+        let now = 2_000_000;
+        assert!(!is_cli_build_stale(now - 60, None, now));
+        assert!(!is_cli_build_stale(now - 3600, Some(now - 120), now));
+        assert!(is_cli_build_stale(now - 1800, None, now));
+        assert!(is_cli_build_stale(now - 3600, Some(now - 1805), now));
     }
 }

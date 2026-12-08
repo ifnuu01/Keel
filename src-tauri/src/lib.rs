@@ -196,6 +196,8 @@ pub fn run() {
             databases::db_create_database,
             databases::db_drop_database,
             docker::builds_networks::list_builds,
+            docker::builds_networks::list_active_builds,
+            docker::builds_networks::cancel_build,
             docker::builds_networks::get_build_logs,
             docker::builds_networks::get_build_details,
             docker::builds_networks::delete_builds,

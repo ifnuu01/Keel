@@ -12,13 +12,14 @@ use futures_util::StreamExt;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 use uuid::Uuid;
 
 /// Hard cap on total build context size packaged into memory (512 MiB).
 pub const MAX_BUILD_CONTEXT_BYTES: u64 = 512 * 1024 * 1024;
-/// Maximum number of log lines retained per build in memory.
-pub const MAX_BUILD_LOG_LINES: usize = 5_000;
+/// Maximum number of log lines retained per build in memory (bounded 1,000-line ring).
+pub const MAX_BUILD_LOG_LINES: usize = 1_000;
 
 /// Parsed `.dockerignore` rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,12 +605,35 @@ pub async fn run_image_build<F>(
     client: &DockerClient,
     registry_manager: RegistryAuthManager,
     spec: &BuildImageSpec,
+    on_progress: F,
+) -> (BuildRecord, Vec<String>)
+where
+    F: FnMut(BuildProgressEvent),
+{
+    run_image_build_with_cancel(
+        client,
+        registry_manager,
+        spec,
+        None,
+        CancellationToken::new(),
+        on_progress,
+    )
+    .await
+}
+
+/// Cancellable variant of [`run_image_build`] supporting pre-assigned IDs and [`CancellationToken`].
+pub async fn run_image_build_with_cancel<F>(
+    client: &DockerClient,
+    registry_manager: RegistryAuthManager,
+    spec: &BuildImageSpec,
+    build_id_override: Option<String>,
+    cancel: CancellationToken,
     mut on_progress: F,
 ) -> (BuildRecord, Vec<String>)
 where
     F: FnMut(BuildProgressEvent),
 {
-    let build_id = Uuid::new_v4().to_string();
+    let build_id = build_id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
     let started_at = now_unix_secs();
     let start_instant = Instant::now();
     let tag = spec.tag.trim().to_string();
@@ -737,8 +761,24 @@ where
         .build_image(options, credentials, Some(tar_bytes.into()));
 
     let mut error_message: Option<String> = None;
+    let mut cancelled = false;
 
-    while let Some(item) = stream.next().await {
+    loop {
+        let next_item = tokio::select! {
+            () = cancel.cancelled() => {
+                cancelled = true;
+                push_capped_log_line(
+                    &mut logs,
+                    "Build cancelled by user.".to_string(),
+                    MAX_BUILD_LOG_LINES,
+                );
+                None
+            }
+            item = stream.next() => item,
+        };
+        let Some(item) = next_item else {
+            break;
+        };
         match item {
             Ok(info) => {
                 if let Some(err_text) = info.error {
@@ -798,7 +838,14 @@ where
         }
     }
 
-    let final_status = if error_message.is_some() {
+    let final_status = if cancelled {
+        for step in &mut steps {
+            if step.status == BuildStatus::Running {
+                step.status = BuildStatus::Cancelled;
+            }
+        }
+        BuildStatus::Cancelled
+    } else if error_message.is_some() {
         for step in &mut steps {
             if step.status == BuildStatus::Running {
                 step.status = BuildStatus::Failed;

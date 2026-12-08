@@ -2,6 +2,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
 	keelClient,
 	normalizeKeelError,
+	type ActiveBuildEntry,
 	type BuildCachePruneResult,
 	type BuildImageSpec,
 	type BuildProgressEvent,
@@ -10,6 +11,12 @@ import {
 	type NetworkPruneResult,
 	type RegistryLoginInput
 } from '$lib/ipc/client';
+
+const MAX_BUILD_LOG_RING = 1000;
+
+function capBuildLogLines(lines: string[]): string[] {
+	return lines.length > MAX_BUILD_LOG_RING ? lines.slice(lines.length - MAX_BUILD_LOG_RING) : lines;
+}
 import type {
 	BuildKitCacheEntry,
 	BuildRecord,
@@ -308,8 +315,10 @@ const DEMO_REGISTRIES: RegistryProfile[] = [
 
 class BuildsNetworksStore {
 	builds = $state<BuildRecord[]>([]);
+	activeBuilds = $state<ActiveBuildEntry[]>([]);
 	buildLogs = $state<Record<string, string[]>>({});
 	selectedBuildId = $state<string | null>(null);
+	cancellingBuildIds = $state<string[]>([]);
 	cacheEntries = $state<BuildKitCacheEntry[]>([]);
 	networks = $state<NetworkSummary[]>([]);
 	registries = $state<RegistryProfile[]>([]);
@@ -339,7 +348,11 @@ class BuildsNetworksStore {
 	private logFlushUsesRaf = false;
 
 	selectedBuild = $derived<BuildRecord | null>(
-		this.builds.find((b) => b.id === this.selectedBuildId) ?? this.builds[0] ?? null
+		this.activeBuilds.find((b) => b.id === this.selectedBuildId) ??
+			this.builds.find((b) => b.id === this.selectedBuildId) ??
+			this.builds[0] ??
+			this.activeBuilds[0] ??
+			null
 	);
 
 	selectedBuildLogs = $derived<string[]>(
@@ -430,9 +443,10 @@ class BuildsNetworksStore {
 		this.pendingLogBatches.delete(buildId);
 		const existing = this.buildLogs[buildId] ?? [];
 		const streamed = queued.length > 0 ? existing.concat(queued) : existing;
+		const merged = this.mergeBuildLogSnapshot(snapshot, streamed);
 		this.buildLogs = {
 			...this.buildLogs,
-			[buildId]: this.mergeBuildLogSnapshot(snapshot, streamed)
+			[buildId]: capBuildLogLines(merged)
 		};
 	}
 
@@ -445,7 +459,7 @@ class BuildsNetworksStore {
 		for (const [buildId, queued] of this.pendingLogBatches) {
 			if (queued.length === 0) continue;
 			const existing = nextBuildLogs[buildId] ?? [];
-			nextBuildLogs[buildId] = existing.concat(queued);
+			nextBuildLogs[buildId] = capBuildLogLines(existing.concat(queued));
 		}
 		this.pendingLogBatches.clear();
 		this.buildLogs = nextBuildLogs;
@@ -541,6 +555,91 @@ class BuildsNetworksStore {
 		} finally {
 			this.hasLoadedBuilds = true;
 			this.loadingBuilds = false;
+		}
+	}
+
+	async loadActiveBuilds(selectedActiveId?: string | null): Promise<void> {
+		if (!isTauriRuntime()) return;
+		const previousIds = new Set(this.activeBuilds.map((b) => b.id));
+		try {
+			const nextActive = await keelClient.listActiveBuilds();
+			this.activeBuilds = nextActive;
+
+			const activeSet = new Set(nextActive.map((b) => b.id));
+			let finishedAny = false;
+			for (const prevId of previousIds) {
+				if (!activeSet.has(prevId)) {
+					finishedAny = true;
+					this.loadedDetailsIds.delete(prevId);
+				}
+			}
+
+			for (const entry of nextActive) {
+				if (entry.recentLogs.length > 0 && !this.pendingLogBatches.has(entry.id)) {
+					const existing = this.buildLogs[entry.id] ?? [];
+					if (existing.length === 0) {
+						this.applyBuildLogSnapshot(entry.id, entry.recentLogs);
+					}
+				}
+			}
+
+			const targetId = selectedActiveId ?? this.selectedBuildId;
+			if (targetId && activeSet.has(targetId) && !this.pendingLogBatches.has(targetId)) {
+				const details = await keelClient.getBuildDetails(targetId).catch(() => null);
+				if (details) {
+					if (details.steps.length > 0) {
+						this.activeBuilds = this.activeBuilds.map((b) =>
+							b.id === targetId ? { ...b, steps: details.steps } : b
+						);
+					}
+					if (details.logs.length > 0) {
+						this.applyBuildLogSnapshot(targetId, details.logs);
+					}
+				}
+			}
+
+			if (finishedAny) {
+				await this.loadBuildsAndCache();
+			}
+		} catch {
+			// Non-fatal while polling active builds
+		}
+	}
+
+	async cancelBuild(build: ActiveBuildEntry): Promise<boolean> {
+		if (!build.canCancel || build.source === 'cli') {
+			navStore.pushToast({
+				tone: 'info',
+				title: 'CLI build running in terminal',
+				detail: 'Started from the terminal: press Ctrl+C there.'
+			});
+			return false;
+		}
+		if (this.cancellingBuildIds.includes(build.id)) return false;
+		this.cancellingBuildIds = [...this.cancellingBuildIds, build.id];
+		try {
+			if (!isTauriRuntime()) {
+				this.activeBuilds = this.activeBuilds.filter((b) => b.id !== build.id);
+				return true;
+			}
+			await keelClient.cancelBuild(build.id);
+			navStore.pushToast({
+				tone: 'info',
+				title: `Cancelling build ${build.tag}`,
+				detail: 'Waiting for BuildKit stream to finalize.'
+			});
+			await this.loadActiveBuilds();
+			return true;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'warning',
+				title: 'Could not cancel build',
+				detail: normalized.message
+			});
+			return false;
+		} finally {
+			this.cancellingBuildIds = this.cancellingBuildIds.filter((id) => id !== build.id);
 		}
 	}
 
@@ -739,6 +838,7 @@ class BuildsNetworksStore {
 			}
 
 			const record = await keelClient.startImageBuild(spec);
+			this.activeBuilds = this.activeBuilds.filter((b) => b.id !== record.id);
 			this.builds = [record, ...this.builds.filter((b) => b.id !== record.id)];
 			this.selectedBuildId = record.id;
 			const logs = await keelClient.getBuildLogs(record.id);
@@ -749,6 +849,12 @@ class BuildsNetworksStore {
 					tone: 'success',
 					title: `Built ${record.tag}`,
 					detail: `Image added to local Images (${formatDurationMs(record.durationMs)}).`
+				});
+			} else if (record.status === 'cancelled') {
+				navStore.pushToast({
+					tone: 'info',
+					title: `Build cancelled: ${record.tag}`,
+					detail: `Stopped after ${formatDurationMs(record.durationMs)}.`
 				});
 			} else {
 				const isAuthErr =
