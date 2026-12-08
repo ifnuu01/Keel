@@ -2614,7 +2614,7 @@
 					<p class="mt-0.5 text-[11.5px] text-[var(--k-muted)]">
 						Signed GitHub Releases auto-updater (minisign verified) &middot; Current version
 						<span class="font-keel-code text-[var(--k-text)]">
-							v{updateResult?.currentVersion ?? '0.1.2'}
+							v{updateResult?.currentVersion ?? '0.1.3'}
 						</span>
 					</p>
 				</div>

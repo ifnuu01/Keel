@@ -53,7 +53,14 @@ jobs:
         with:
           tagName: ${{ github.event.inputs.tag_name || github.ref_name }}
           releaseName: "Keel ${{ github.event.inputs.tag_name || github.ref_name }}"
-          releaseBody: "See CHANGELOG / release notes for details. Installer packages and latest.json are minisign-signed for Keel auto-updates."
-          releaseDraft: true
+          releaseBody: |
+            ## What's New
+            - **Wake-on-Demand Named Pipe & Idle Sleep (`TKT-KEEL-80`)**: CLI stays working while `keel-wsl` auto-sleeps cleanly.
+            - **Active Builds Live View & Cancel (`TKT-KEEL-81`)**: Live build steps/logs drawer for UI & BuildKit CLI builds plus cancellation.
+            - **Multi-Tag Image Removal (`TKT-KEEL-82`)**: Safe untagging and conflict resolution dialogs when an image has multiple tags.
+            - **Keel Doctor Diagnostics (`TKT-KEEL-83`)**: 9-part read-only system health check in Settings and `keel_cli doctor [--json]`.
+            - **Signed Auto-Updater (`TKT-KEEL-84`)**: Minisign-verified GitHub Releases updates preserving running `keel-wsl` containers.
+            - **Import from Docker Desktop (`TKT-KEEL-85`)**: Zero-temp-file streaming migration of images & volumes in Settings and `keel_cli import docker-desktop`.
+          releaseDraft: false
           prerelease: ${{ github.event.inputs.prerelease || false }}
           includeUpdaterJson: true
