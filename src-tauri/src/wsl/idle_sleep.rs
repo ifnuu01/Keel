@@ -1,5 +1,5 @@
 use crate::contracts::ContainerState;
-use crate::docker::{self, active_named_pipe_connections};
+use crate::docker::{self, active_named_pipe_connections, is_named_pipe_waking};
 use crate::state::AppState;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -17,12 +17,16 @@ pub struct EngineActivitySnapshot {
     pub running_containers: u32,
     pub active_pipe_connections: usize,
     pub active_builds: usize,
+    pub waking_in_flight: bool,
 }
 
 impl EngineActivitySnapshot {
-    /// Returns `true` when any container, build, or Named Pipe client is active.
+    /// Returns `true` when any container, build, Named Pipe client, or in-flight wake is active.
     pub fn is_busy(self) -> bool {
-        self.running_containers > 0 || self.active_pipe_connections > 0 || self.active_builds > 0
+        self.running_containers > 0
+            || self.active_pipe_connections > 0
+            || self.active_builds > 0
+            || self.waking_in_flight
     }
 }
 
@@ -161,10 +165,31 @@ impl IdleSleepMonitor {
                             IdleDecision::ShouldSleep => {
                                 info!(
                                     minutes = threshold_minutes.unwrap_or(0),
-                                    "keel-wsl reached auto-idle sleep threshold with 0 active workloads; stopping engine"
+                                    "keel-wsl reached auto-idle sleep threshold with 0 active workloads; putting engine to sleep (pipe stays open)"
                                 );
-                                let status = state.stop_engine().await;
+                                let status = state.sleep_engine().await;
                                 let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
+
+                                let configured_gb = state.config.read().await.wsl_memory_gb;
+                                let active_alerts = state.telemetry.read().await.active_alerts;
+                                let snapshot = crate::telemetry::sample_once(
+                                    None,
+                                    configured_gb,
+                                    active_alerts,
+                                )
+                                .await;
+                                {
+                                    let mut guard = state.telemetry.write().await;
+                                    *guard = snapshot.clone();
+                                }
+                                if let Some(window) =
+                                    app.get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                                {
+                                    let _ = window.emit(
+                                        crate::telemetry::TELEMETRY_EVENT_NAME,
+                                        &snapshot,
+                                    );
+                                }
                             }
                         }
                     }
@@ -175,16 +200,25 @@ impl IdleSleepMonitor {
 }
 
 async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
+    let waking_in_flight = is_named_pipe_waking();
     let client = state.docker_client.read().await.clone();
     let Some(client) = client else {
-        return EngineActivitySnapshot::default();
+        return EngineActivitySnapshot {
+            engine_online: waking_in_flight,
+            waking_in_flight,
+            ..EngineActivitySnapshot::default()
+        };
     };
 
     let ping_ok = tokio::time::timeout(Duration::from_secs(2), client.ping_once())
         .await
         .is_ok_and(|res| res.is_ok());
     if !ping_ok {
-        return EngineActivitySnapshot::default();
+        return EngineActivitySnapshot {
+            engine_online: waking_in_flight,
+            waking_in_flight,
+            ..EngineActivitySnapshot::default()
+        };
     }
 
     let active_builds = state.active_builds_count();
@@ -208,6 +242,7 @@ async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
                 running_containers: 1,
                 active_pipe_connections: active_named_pipe_connections(),
                 active_builds,
+                waking_in_flight,
             }
         }
     };
@@ -217,6 +252,7 @@ async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
         running_containers,
         active_pipe_connections: active_named_pipe_connections(),
         active_builds,
+        waking_in_flight,
     }
 }
 
@@ -234,6 +270,7 @@ mod tests {
             running_containers: 0,
             active_pipe_connections: 0,
             active_builds: 0,
+            waking_in_flight: false,
         };
         assert_eq!(
             tracker.evaluate(t0, None, idle_online),
@@ -256,6 +293,7 @@ mod tests {
             running_containers: 0,
             active_pipe_connections: 0,
             active_builds: 0,
+            waking_in_flight: false,
         };
 
         assert!(matches!(
@@ -302,6 +340,15 @@ mod tests {
         assert_eq!(
             tracker.evaluate(t_idle_start + Duration::from_secs(300), Some(5), idle),
             IdleDecision::ShouldSleep
+        );
+
+        let waking = EngineActivitySnapshot {
+            waking_in_flight: true,
+            ..idle
+        };
+        assert_eq!(
+            tracker.evaluate(t_idle_start + Duration::from_secs(301), Some(5), waking),
+            IdleDecision::ActiveReset
         );
     }
 }

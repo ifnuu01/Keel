@@ -23,8 +23,8 @@ pub use builds_networks::{
 };
 pub use client::{
     is_docker_desktop_endpoint, parse_local_docker_host, BackoffPolicy, DockerClient,
-    DockerClientConfig, EngineStatus, DEFAULT_KEEL_PIPE, DOCKER_DESKTOP_LINUX_PIPE,
-    DOCKER_ENGINE_ALIAS_PIPE, KEEL_PIPE_ENV_VAR,
+    DockerClientConfig, EngineLifecycleState, EngineStatus, DEFAULT_KEEL_PIPE,
+    DOCKER_DESKTOP_LINUX_PIPE, DOCKER_ENGINE_ALIAS_PIPE, KEEL_PIPE_ENV_VAR,
 };
 pub use containers::{
     build_recreate_spec, compose_down, compose_group_action, compose_up, create_container,
@@ -59,9 +59,11 @@ pub use logs_exec::{
     LOG_BATCH_MAX_LINES, MAX_LOG_RING_LINES,
 };
 pub use named_pipe_bridge::{
-    active_named_pipe_connections, ensure_named_pipe_bridge, is_named_pipe_bridge_running,
-    stop_named_pipe_bridge, NamedPipeBridgeConfig, NamedPipeBridgeHandle, KEEL_NAMED_PIPE_WIN,
-    MAX_CONCURRENT_PIPE_CONNECTIONS,
+    abort_named_pipe_wake, active_named_pipe_connections, ensure_named_pipe_bridge,
+    ensure_named_pipe_bridge_with_wake, format_http_503_json, is_named_pipe_bridge_running,
+    is_named_pipe_sleeping, is_named_pipe_waking, set_named_pipe_sleeping, stop_named_pipe_bridge,
+    NamedPipeBridgeConfig, NamedPipeBridgeHandle, PipeWakeCallback, WakeCoordinator,
+    KEEL_NAMED_PIPE_WIN, MAX_CONCURRENT_PIPE_CONNECTIONS,
 };
 pub use registry_auth::{
     default_registry_label, encode_registry_config_map, extract_registry_server,

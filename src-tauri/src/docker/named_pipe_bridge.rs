@@ -2,12 +2,14 @@ use crate::contracts::{EngineMode, KeelError, KeelResult};
 use crate::docker::client::DEFAULT_KEEL_PIPE;
 use crate::docker::wsl_bridge::{build_relay_command_args, RelayBackend, WSL_DOCKER_SOCKET_PATH};
 use crate::state::KEEL_WSL_DISTRO;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::{watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -25,6 +27,163 @@ const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
 
 #[cfg(windows)]
 const WIN32_ERROR_PIPE_BUSY: i32 = 231;
+
+const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Async callback invoked by the Named Pipe bridge when a CLI request arrives while sleeping.
+pub type PipeWakeCallback =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+struct ActiveWakeSlot {
+    rx: watch::Receiver<Option<Result<(), String>>>,
+    tx: watch::Sender<Option<Result<(), String>>>,
+}
+
+/// Coordinates wake-on-demand state and coalesces concurrent CLI wakes into a single VM start.
+pub struct WakeCoordinator {
+    sleeping: AtomicBool,
+    waking: AtomicBool,
+    slot: StdMutex<Option<ActiveWakeSlot>>,
+}
+
+impl std::fmt::Debug for WakeCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakeCoordinator")
+            .field("sleeping", &self.sleeping.load(Ordering::Acquire))
+            .field("waking", &self.waking.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl Default for WakeCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeCoordinator {
+    pub fn new() -> Self {
+        Self {
+            sleeping: AtomicBool::new(false),
+            waking: AtomicBool::new(false),
+            slot: StdMutex::new(None),
+        }
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Acquire)
+    }
+
+    pub fn set_sleeping(&self, sleeping: bool) {
+        self.sleeping.store(sleeping, Ordering::Release);
+    }
+
+    pub fn is_waking(&self) -> bool {
+        self.waking.load(Ordering::Acquire)
+    }
+
+    /// Ensures the engine is awake, coalescing concurrent callers onto a single `wake_fn`.
+    /// Returns `Ok(true)` if a wake was performed/joined, or `Ok(false)` if already awake.
+    pub async fn ensure_awake<F, Fut>(&self, wake_fn: F) -> Result<bool, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        if !self.is_sleeping() && !self.is_waking() {
+            return Ok(false);
+        }
+
+        enum Role {
+            Leader(watch::Sender<Option<Result<(), String>>>),
+            Follower(watch::Receiver<Option<Result<(), String>>>),
+        }
+
+        let role = {
+            let mut guard = self
+                .slot
+                .lock()
+                .map_err(|_| "Wake coordinator mutex poisoned".to_string())?;
+            if let Some(existing) = guard.as_ref() {
+                Role::Follower(existing.rx.clone())
+            } else if !self.is_sleeping() && !self.is_waking() {
+                return Ok(false);
+            } else {
+                let (tx, rx) = watch::channel(None);
+                *guard = Some(ActiveWakeSlot {
+                    rx,
+                    tx: tx.clone(),
+                });
+                self.waking.store(true, Ordering::Release);
+                Role::Leader(tx)
+            }
+        };
+
+        match role {
+            Role::Follower(mut rx) => {
+                loop {
+                    if let Some(res) = rx.borrow_and_update().clone() {
+                        return res.map(|()| true);
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err("Keel engine wake was aborted".to_string());
+                    }
+                }
+            }
+            Role::Leader(tx) => {
+                let res = wake_fn().await;
+                let still_active = {
+                    let mut guard = self
+                        .slot
+                        .lock()
+                        .map_err(|_| "Wake coordinator mutex poisoned".to_string())?;
+                    let active = guard
+                        .as_ref()
+                        .is_some_and(|s| s.tx.same_channel(&tx));
+                    if active {
+                        *guard = None;
+                        self.waking.store(false, Ordering::Release);
+                        if res.is_ok() {
+                            self.sleeping.store(false, Ordering::Release);
+                        }
+                    }
+                    active
+                };
+                if still_active {
+                    let _ = tx.send(Some(res.clone()));
+                    res.map(|()| true)
+                } else {
+                    Err("Keel engine was stopped".to_string())
+                }
+            }
+        }
+    }
+
+    /// Aborts any in-flight wake cleanly when an explicit user Stop wins.
+    pub fn abort_for_stop(&self) {
+        self.sleeping.store(false, Ordering::Release);
+        self.waking.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.slot.lock() {
+            if let Some(active) = guard.take() {
+                let _ = active
+                    .tx
+                    .send(Some(Err("Keel engine was stopped".to_string())));
+            }
+        }
+    }
+}
+
+/// Formats a clean Docker-compatible HTTP 503 JSON response when Named Pipe wake fails.
+pub fn format_http_503_json(reason: &str) -> String {
+    let body = serde_json::json!({
+        "message": format!("Keel engine could not start: {reason}")
+    })
+    .to_string();
+    format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
 
 /// Configuration for [`NamedPipeBridgeHandle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +210,7 @@ pub struct NamedPipeBridgeHandle {
     pipe_name: String,
     cancel: CancellationToken,
     active_connections: Arc<AtomicUsize>,
+    wake: Arc<WakeCoordinator>,
 }
 
 impl NamedPipeBridgeHandle {
@@ -70,7 +230,12 @@ impl NamedPipeBridgeHandle {
         self.cancel.is_cancelled()
     }
 
+    pub fn wake_coordinator(&self) -> &Arc<WakeCoordinator> {
+        &self.wake
+    }
+
     pub fn stop(&self) {
+        self.wake.abort_for_stop();
         self.cancel.cancel();
     }
 }
@@ -266,6 +431,7 @@ where
         pipe_name,
         cancel,
         active_connections,
+        wake: Arc::new(WakeCoordinator::new()),
     })
 }
 
@@ -273,6 +439,16 @@ where
 ///
 /// Returns the bollard-compatible Named Pipe endpoint (`//./pipe/keel_docker_engine`).
 pub async fn ensure_named_pipe_bridge(distro: &str, mode: EngineMode) -> KeelResult<String> {
+    ensure_named_pipe_bridge_with_wake(distro, mode, None).await
+}
+
+/// Ensures the native Windows Named Pipe bridge is active, invoking `wake_cb` when a CLI request
+/// arrives while the bridge is marked sleeping.
+pub async fn ensure_named_pipe_bridge_with_wake(
+    distro: &str,
+    mode: EngineMode,
+    wake_cb: Option<PipeWakeCallback>,
+) -> KeelResult<String> {
     let distro = distro.trim().to_string();
     if distro.is_empty() || distro.chars().any(char::is_control) {
         return Err(KeelError::new("INVALID_INPUT", "Invalid WSL2 distro name"));
@@ -291,6 +467,7 @@ pub async fn ensure_named_pipe_bridge(distro: &str, mode: EngineMode) -> KeelRes
     if let Ok(guard) = active_pipe_slot().lock() {
         if let Some(existing) = guard.as_ref() {
             if existing.distro.eq_ignore_ascii_case(&distro) && !existing.is_cancelled() {
+                existing.wake.set_sleeping(false);
                 return Ok(DEFAULT_KEEL_PIPE.to_string());
             }
         }
@@ -303,11 +480,43 @@ pub async fn ensure_named_pipe_bridge(distro: &str, mode: EngineMode) -> KeelRes
         let relay_args = build_relay_command_args(RelayBackend::Socat, WSL_DOCKER_SOCKET_PATH, "");
         let config = NamedPipeBridgeConfig::for_distro(distro.clone());
         let handler_distro = distro.clone();
+        let wake = Arc::new(WakeCoordinator::new());
+        let handler_wake = Arc::clone(&wake);
+        let handler_cb = wake_cb;
 
-        let handle = start_named_pipe_server_with_handler(config, move |pipe, cancel| {
+        let handle = start_named_pipe_server_with_handler(config, move |mut pipe, cancel| {
             let conn_distro = handler_distro.clone();
             let conn_args = relay_args.clone();
+            let conn_wake = Arc::clone(&handler_wake);
+            let conn_cb = handler_cb.clone();
             async move {
+                if conn_wake.is_sleeping() || conn_wake.is_waking() {
+                    let wake_res = conn_wake
+                        .ensure_awake(|| async {
+                            let Some(cb) = conn_cb else {
+                                return Err("No wake callback registered".to_string());
+                            };
+                            match tokio::time::timeout(WAKE_TIMEOUT, cb()).await {
+                                Ok(res) => res,
+                                Err(_) => Err("Timed out waiting for keel-wsl to wake (30 s)".to_string()),
+                            }
+                        })
+                        .await;
+                    if let Err(reason) = wake_res {
+                        let mut drain = [0u8; 4096];
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            pipe.read(&mut drain),
+                        )
+                        .await;
+                        let payload = format_http_503_json(&reason);
+                        let _ = pipe.write_all(payload.as_bytes()).await;
+                        let _ = pipe.flush().await;
+                        let _ = pipe.shutdown().await;
+                        return;
+                    }
+                }
+
                 let mut cmd = build_hidden_socat_wsl(&conn_distro, &conn_args);
                 let mut child = match cmd.spawn() {
                     Ok(child) => child,
@@ -339,8 +548,16 @@ pub async fn ensure_named_pipe_bridge(distro: &str, mode: EngineMode) -> KeelRes
             }
         })?;
 
+        let stored_handle = NamedPipeBridgeHandle {
+            distro: handle.distro,
+            pipe_name: handle.pipe_name,
+            cancel: handle.cancel,
+            active_connections: handle.active_connections,
+            wake,
+        };
+
         if let Ok(mut guard) = active_pipe_slot().lock() {
-            *guard = Some(handle);
+            *guard = Some(stored_handle);
         }
 
         info!(
@@ -354,11 +571,43 @@ pub async fn ensure_named_pipe_bridge(distro: &str, mode: EngineMode) -> KeelRes
 
     #[cfg(not(windows))]
     {
-        let _ = (distro, mode);
+        let _ = (distro, mode, wake_cb);
         Err(KeelError::new(
             "NAMED_PIPE_UNSUPPORTED",
             "Windows Named Pipe bridge is only supported on Windows",
         ))
+    }
+}
+
+/// Marks the active Named Pipe bridge as sleeping (keeping the pipe open for wake-on-demand).
+pub fn set_named_pipe_sleeping(sleeping: bool) {
+    if let Ok(guard) = active_pipe_slot().lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle.wake.set_sleeping(sleeping);
+        }
+    }
+}
+
+/// Returns whether the active Named Pipe bridge is currently sleeping.
+pub fn is_named_pipe_sleeping() -> bool {
+    active_pipe_slot()
+        .lock()
+        .is_ok_and(|guard| guard.as_ref().is_some_and(|h| h.wake.is_sleeping()))
+}
+
+/// Returns whether the active Named Pipe bridge currently has a wake in flight.
+pub fn is_named_pipe_waking() -> bool {
+    active_pipe_slot()
+        .lock()
+        .is_ok_and(|guard| guard.as_ref().is_some_and(|h| h.wake.is_waking()))
+}
+
+/// Aborts any pending wake-on-demand operation so waiting clients receive HTTP 503 cleanly.
+pub fn abort_named_pipe_wake() {
+    if let Ok(guard) = active_pipe_slot().lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle.wake.abort_for_stop();
+        }
     }
 }
 
@@ -515,5 +764,74 @@ mod tests {
 
         drop(client2);
         handle.stop();
+    }
+
+    #[tokio::test]
+    async fn wake_coordinator_coalesces_concurrent_wakes_into_single_start() {
+        let coord = Arc::new(WakeCoordinator::new());
+        coord.set_sleeping(true);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&coord);
+            let cnt = Arc::clone(&calls);
+            joins.push(tokio::spawn(async move {
+                c.ensure_awake(|| async move {
+                    cnt.fetch_add(1, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(())
+                })
+                .await
+            }));
+        }
+
+        for j in joins {
+            assert_eq!(j.await.expect("task"), Ok(true));
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(!coord.is_sleeping());
+        assert!(!coord.is_waking());
+    }
+
+    #[tokio::test]
+    async fn wake_coordinator_returns_error_and_formats_503_json_cleanly() {
+        let coord = Arc::new(WakeCoordinator::new());
+        coord.set_sleeping(true);
+
+        let res = coord
+            .ensure_awake(|| async { Err("keel-wsl VHDX missing".to_string()) })
+            .await;
+        assert_eq!(res, Err("keel-wsl VHDX missing".to_string()));
+        assert!(coord.is_sleeping());
+        assert!(!coord.is_waking());
+
+        let http = format_http_503_json("keel-wsl VHDX missing");
+        assert!(http.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(http.contains("{\"message\":\"Keel engine could not start: keel-wsl VHDX missing\"}"));
+    }
+
+    #[tokio::test]
+    async fn wake_coordinator_abort_for_stop_unblocks_waiters_with_error() {
+        let coord = Arc::new(WakeCoordinator::new());
+        coord.set_sleeping(true);
+
+        let c = Arc::clone(&coord);
+        let task = tokio::spawn(async move {
+            c.ensure_awake(|| async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(())
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(coord.is_waking());
+        coord.abort_for_stop();
+
+        let res = task.await.expect("task");
+        assert_eq!(res, Err("Keel engine was stopped".to_string()));
+        assert!(!coord.is_sleeping());
+        assert!(!coord.is_waking());
     }
 }

@@ -595,13 +595,7 @@ pub async fn compact_keel_vhdx(
             let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
         }
         Err(reconnect_err) => {
-            let offline_status = EngineStatus {
-                connected: false,
-                active_pipe: String::new(),
-                endpoint: String::new(),
-                wsl_distro: None,
-                message: Some(reconnect_err.to_string()),
-            };
+            let offline_status = EngineStatus::offline(None, Some(reconnect_err.to_string()));
             let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &offline_status);
             if compact_result.is_ok() {
                 return Err(reconnect_err);

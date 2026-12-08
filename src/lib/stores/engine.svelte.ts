@@ -3,6 +3,7 @@ import {
 	ENGINE_STATUS_EVENT,
 	keelClient,
 	normalizeKeelError,
+	type EngineLifecycleState,
 	type EngineStatus
 } from '$lib/ipc/client';
 import type { TelemetrySnapshot } from '$lib/ipc/contracts';
@@ -73,6 +74,8 @@ class EngineStore {
 	starting = $state<boolean>(false);
 	lastError = $state<string | null>(null);
 	wslMemoryLimitGb = $state<number>(4);
+	engineState = $state<EngineLifecycleState>(usePreviewDefaults ? 'running' : 'stopped');
+	cliWakeNotice = $state<{ message: string; at: number } | null>(null);
 
 	engineOnline = $derived<boolean>(this.telemetry.engineOnline);
 	keelRamMb = $derived<number>(this.telemetry.keelRamMb);
@@ -91,7 +94,11 @@ class EngineStore {
 		if (!snap.engineOnline) {
 			this.runningContainers = 0;
 			this.totalContainers = 0;
+			if (this.engineState === 'running') {
+				this.engineState = 'stopped';
+			}
 		} else {
+			this.engineState = 'running';
 			if (typeof snap.runningContainers === 'number') {
 				this.runningContainers = Math.max(0, Math.floor(snap.runningContainers));
 			}
@@ -100,6 +107,45 @@ class EngineStore {
 			}
 		}
 		this.lastError = null;
+	}
+
+	applyEngineStatus(status: EngineStatus): void {
+		const nextState: EngineLifecycleState =
+			status.state ?? (status.connected ? 'running' : 'stopped');
+		this.engineState = nextState;
+		this.telemetry = {
+			...this.telemetry,
+			engineOnline: status.connected,
+			activeEndpoint: status.connected
+				? status.endpoint || status.activePipe || this.telemetry.activeEndpoint || null
+				: null,
+			wslDistro: status.wslDistro ?? this.telemetry.wslDistro ?? null,
+			sampledAt: Date.now()
+		};
+		if (nextState === 'sleeping' || nextState === 'stopped') {
+			this.cliWakeNotice = null;
+		}
+		if (status.wokenByCli && nextState === 'running') {
+			this.cliWakeNotice = {
+				message: 'Woken by docker CLI',
+				at: Date.now()
+			};
+		}
+		if (!status.connected) {
+			this.runningContainers = 0;
+			this.totalContainers = 0;
+			if (nextState === 'stopped' && status.message) {
+				this.lastError = status.message;
+			} else {
+				this.lastError = null;
+			}
+		} else {
+			this.lastError = null;
+		}
+	}
+
+	dismissCliWakeNotice(): void {
+		this.cliWakeNotice = null;
 	}
 
 	async refresh(): Promise<void> {
@@ -149,24 +195,8 @@ class EngineStore {
 
 		void listen<EngineStatus>(ENGINE_STATUS_EVENT, (event) => {
 			if (!active || !event.payload) return;
-			const status = event.payload;
-			this.telemetry = {
-				...this.telemetry,
-				engineOnline: status.connected,
-				activeEndpoint: status.connected
-					? status.endpoint || status.activePipe || this.telemetry.activeEndpoint || null
-					: null,
-				wslDistro: status.wslDistro ?? this.telemetry.wslDistro ?? null,
-				sampledAt: Date.now()
-			};
-			if (!status.connected) {
-				this.runningContainers = 0;
-				this.totalContainers = 0;
-				if (status.message) {
-					this.lastError = status.message;
-				}
-			} else {
-				this.lastError = null;
+			this.applyEngineStatus(event.payload);
+			if (event.payload.connected) {
 				void this.refresh();
 			}
 		})
@@ -179,6 +209,12 @@ class EngineStore {
 			})
 			.catch(() => {});
 
+		void keelClient
+			.getEngineStatus()
+			.then((status) => {
+				if (active && status) this.applyEngineStatus(status);
+			})
+			.catch(() => {});
 		void this.refresh();
 		const handle = window.setInterval(() => {
 			void this.refresh();
