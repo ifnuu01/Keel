@@ -2,7 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    if let Some(exit_code) = keel_lib::diagnostics::maybe_handle_cli_args(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(exit_code) = keel_lib::dispatch_cli_args(&args) {
         std::process::exit(exit_code);
     }
     keel_lib::run();

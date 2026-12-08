@@ -28,6 +28,13 @@ import type {
 	DiagnosticSeverity,
 	DiagnosticsReport,
 	DockerContextSetupResult,
+	DockerDesktopImageItem,
+	DockerDesktopImportInventory,
+	DockerDesktopImportItemResult,
+	DockerDesktopImportProgressEvent,
+	DockerDesktopImportRequest,
+	DockerDesktopImportSummary,
+	DockerDesktopVolumeItem,
 	DockerDaemonConfig,
 	DockerDaemonConfigUpdate,
 	DropDatabaseRequest,
@@ -1183,7 +1190,42 @@ export const keelClient = {
 			};
 		}
 		return invokeCommand<DiagnosticsReport>('run_diagnostics');
+	},
+	async inspectDockerDesktopImport(): Promise<DockerDesktopImportInventory> {
+		if (!isTauriRuntime()) {
+			return {
+				sourceAvailable: false,
+				sourceEndpoint: null,
+				sourceError: 'Docker Desktop import requires the Tauri desktop runtime',
+				keelOnline: true,
+				keelFreeBytes: 64 * 1024 * 1024 * 1024,
+				images: [],
+				volumes: []
+			};
+		}
+		return invokeCommand<DockerDesktopImportInventory>('inspect_docker_desktop_import');
+	},
+	async startDockerDesktopImport(
+		request: DockerDesktopImportRequest
+	): Promise<DockerDesktopImportSummary> {
+		return invokeCommand<DockerDesktopImportSummary>('start_docker_desktop_import', { request });
+	},
+	async cancelDockerDesktopImport(importId: string): Promise<boolean> {
+		if (!isTauriRuntime()) return true;
+		return invokeCommand<boolean>('cancel_docker_desktop_import', { importId });
 	}
 };
 
-export type { DiagnosticCheck, DiagnosticFixKind, DiagnosticSeverity, DiagnosticsReport };
+export type {
+	DiagnosticCheck,
+	DiagnosticFixKind,
+	DiagnosticSeverity,
+	DiagnosticsReport,
+	DockerDesktopImageItem,
+	DockerDesktopImportInventory,
+	DockerDesktopImportItemResult,
+	DockerDesktopImportProgressEvent,
+	DockerDesktopImportRequest,
+	DockerDesktopImportSummary,
+	DockerDesktopVolumeItem
+};
