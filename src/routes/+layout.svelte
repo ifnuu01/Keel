@@ -108,11 +108,30 @@
 		return Boolean(target.closest('.xterm, [data-pty-focus="true"]'));
 	}
 
+	async function checkUpdatesOnStartup(): Promise<void> {
+		if (!isDesktopTauriSession()) return;
+		try {
+			const res = await keelClient.checkForUpdates(false);
+			if (res.status === 'available' && res.latestVersion) {
+				navStore.pushToast({
+					tone: 'info',
+					title: `Keel v${res.latestVersion} available`,
+					detail: res.isPortable
+						? 'Portable build: open Settings -> Updates & About to download the release.'
+						: 'Open Settings -> Updates & About to view release notes and install.'
+				});
+			}
+		} catch {
+			// Offline, rate-limited, or missing manifest on startup stays quiet until user clicks Check
+		}
+	}
+
 	onMount(() => {
 		const cleanupTheme = themeStore.init();
 		navStore.initSidebar();
 		const cleanupEngine = engineStore.startPolling(5000);
 		void evaluateFirstRunOnboarding();
+		void checkUpdatesOnStartup();
 
 		const onKeyDown = (event: KeyboardEvent): void => {
 			if (event.key === 'Escape') {
