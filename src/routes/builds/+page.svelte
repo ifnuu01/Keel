@@ -6,7 +6,7 @@
 	import EmptyState from '$lib/components/shared/EmptyState.svelte';
 	import SkeletonRows from '$lib/components/shared/SkeletonRows.svelte';
 	import SplitPane from '$lib/components/shared/SplitPane.svelte';
-	import { keelClient, normalizeKeelError, type BuildImageSpec } from '$lib/ipc/client';
+	import { keelClient, normalizeKeelError, type ActiveBuildEntry, type BuildImageSpec } from '$lib/ipc/client';
 	import type { BuildRecord, BuildStatus, WslStatus } from '$lib/ipc/contracts';
 	import { buildsNetworksStore } from '$lib/stores/buildsNetworks.svelte';
 	import { engineStore } from '$lib/stores/engine.svelte';
@@ -20,7 +20,7 @@
 	let wslStatus = $state<WslStatus | null>(null);
 	let raisingMemory = $state<boolean>(false);
 
-	type BuildsViewTab = 'history' | 'cache';
+	type BuildsViewTab = 'active' | 'history' | 'cache';
 	type BuildsDrawerDock = 'bottom' | 'right';
 	type OutputViewMode = 'steps' | 'logs';
 
@@ -33,6 +33,7 @@
 	let activeTab = $state<BuildsViewTab>('history');
 	let outputViewMode = $state<OutputViewMode>('steps');
 	let selectedIds = $state<string[]>([]);
+	let nowSec = $state<number>(Math.floor(Date.now() / 1000));
 	let drawerCollapsed = $state<boolean>(false);
 	let drawerDock = $state<BuildsDrawerDock>('bottom');
 	let drawerHeight = $state<number>(DRAWER_DEFAULT_HEIGHT);
@@ -45,6 +46,7 @@
 
 	// Segmented control thumb measurement (matches prototype data-seg-id="builds-tab")
 	let segTrackEl = $state<HTMLDivElement | null>(null);
+	let segBtnActive = $state<HTMLButtonElement | null>(null);
 	let segBtnHistory = $state<HTMLButtonElement | null>(null);
 	let segBtnCache = $state<HTMLButtonElement | null>(null);
 	let thumbLeft = $state<number>(0);
@@ -65,6 +67,7 @@
 		}
 
 		void buildsNetworksStore.loadBuildsAndCache();
+		void buildsNetworksStore.loadActiveBuilds();
 		if (isTauriRuntime()) {
 			void keelClient
 				.getWslStatus()
@@ -74,6 +77,22 @@
 				.catch(() => {});
 		}
 		return buildsNetworksStore.subscribeBuildProgress();
+	});
+
+	$effect(() => {
+		const shouldPoll = activeTab === 'active' || buildsNetworksStore.activeBuilds.length > 0;
+		if (!shouldPoll) return;
+		const activeIdSnapshot = activeTab === 'active' ? buildsNetworksStore.selectedBuildId : null;
+		const pollTimer = setInterval(() => {
+			void buildsNetworksStore.loadActiveBuilds(activeIdSnapshot);
+		}, 2000);
+		const tickTimer = setInterval(() => {
+			nowSec = Math.floor(Date.now() / 1000);
+		}, 1000);
+		return () => {
+			clearInterval(pollTimer);
+			clearInterval(tickTimer);
+		};
 	});
 
 	function toggleDrawerDock(): void {
@@ -89,7 +108,12 @@
 
 	function measureSegThumb(): void {
 		if (!segTrackEl) return;
-		const btn = activeTab === 'history' ? segBtnHistory : segBtnCache;
+		const btn =
+			activeTab === 'active'
+				? segBtnActive
+				: activeTab === 'history'
+					? segBtnHistory
+					: segBtnCache;
 		if (!btn) {
 			thumbReady = false;
 			return;
@@ -102,6 +126,7 @@
 	$effect(() => {
 		void activeTab;
 		void buildsNetworksStore.builds.length;
+		void buildsNetworksStore.activeBuilds.length;
 		measureSegThumb();
 
 		let rafId = 0;
@@ -128,6 +153,13 @@
 	const activeQuery = $derived(navStore.getPageFilter('builds'));
 	const normalizedQuery = $derived(activeQuery.trim().toLowerCase());
 
+	const filteredActiveBuilds = $derived.by(() => {
+		if (!normalizedQuery) return buildsNetworksStore.activeBuilds;
+		return buildsNetworksStore.activeBuilds.filter((b) =>
+			`${b.tag} ${b.contextPath} ${b.dockerfile} ${b.source ?? ''}`.toLowerCase().includes(normalizedQuery)
+		);
+	});
+
 	const filteredBuilds = $derived.by(() => {
 		if (!normalizedQuery) return buildsNetworksStore.builds;
 		return buildsNetworksStore.builds.filter((b) =>
@@ -144,6 +176,12 @@
 
 	const selectedBuild = $derived.by(() => {
 		const current = buildsNetworksStore.selectedBuild;
+		if (activeTab === 'active') {
+			if (current && filteredActiveBuilds.some((b) => b.id === current.id)) {
+				return current;
+			}
+			return filteredActiveBuilds[0] ?? null;
+		}
 		if (current && filteredBuilds.some((b) => b.id === current.id)) {
 			return current;
 		}
@@ -340,16 +378,46 @@
 		return 'Failed';
 	}
 
+	function formatActiveElapsed(startedAt: number, currentSec: number): string {
+		const diff = Math.max(0, currentSec - startedAt);
+		if (diff < 60) return `${diff}s`;
+		const mins = Math.floor(diff / 60);
+		const secs = diff % 60;
+		return `${mins}m ${secs}s`;
+	}
+
 	function handleSegKeydown(event: KeyboardEvent): void {
-		if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+		const order: BuildsViewTab[] = ['active', 'history', 'cache'];
+		const idx = order.indexOf(activeTab);
+		if (event.key === 'ArrowRight') {
 			event.preventDefault();
-			activeTab = activeTab === 'history' ? 'cache' : 'history';
-			if (activeTab === 'history') {
-				segBtnHistory?.focus();
-			} else {
-				segBtnCache?.focus();
-			}
+			activeTab = order[(idx + 1) % order.length]!;
+		} else if (event.key === 'ArrowLeft') {
+			event.preventDefault();
+			activeTab = order[(idx - 1 + order.length) % order.length]!;
+		} else {
+			return;
 		}
+		if (activeTab === 'active') {
+			segBtnActive?.focus();
+			void buildsNetworksStore.loadActiveBuilds(selectedBuild?.id ?? null);
+		} else if (activeTab === 'history') {
+			segBtnHistory?.focus();
+		} else {
+			segBtnCache?.focus();
+		}
+	}
+
+	async function handleCancelActiveBuild(b: ActiveBuildEntry): Promise<void> {
+		const accepted = await navStore.confirm({
+			title: `Cancel active build ${b.tag}?`,
+			message: 'Stops the running Docker build stream and marks the History entry as Cancelled.',
+			confirmLabel: 'Cancel Build',
+			cancelLabel: 'Keep Running',
+			danger: true
+		});
+		if (!accepted) return;
+		await buildsNetworksStore.cancelBuild(b);
 	}
 
 	function openNewBuildModal(): void {
@@ -361,9 +429,12 @@
 
 	async function handleStartBuild(spec: BuildImageSpec): Promise<void> {
 		buildModalOpen = false;
-		activeTab = 'history';
+		activeTab = 'active';
 		drawerCollapsed = false;
-		await buildsNetworksStore.startBuild(spec);
+		const promise = buildsNetworksStore.startBuild(spec);
+		setTimeout(() => void buildsNetworksStore.loadActiveBuilds(), 150);
+		await promise;
+		activeTab = 'history';
 	}
 
 	async function handleRebuild(record: BuildRecord): Promise<void> {
@@ -457,6 +528,21 @@
 						style="left: 0; width: {thumbWidth}px; transform: translateX({thumbLeft}px);"
 					></span>
 				{/if}
+				<button
+					bind:this={segBtnActive}
+					type="button"
+					role="radio"
+					aria-checked={activeTab === 'active'}
+					tabindex={activeTab === 'active' ? 0 : -1}
+					onclick={() => {
+						activeTab = 'active';
+						void buildsNetworksStore.loadActiveBuilds();
+					}}
+					onkeydown={handleSegKeydown}
+					class="k-seg-item tabular-nums {activeTab === 'active' ? 'is-active' : ''}"
+				>
+					Active ({buildsNetworksStore.activeBuilds.length})
+				</button>
 				<button
 					bind:this={segBtnHistory}
 					type="button"
@@ -609,6 +695,121 @@
 		</div>
 	</div>
 {:else}
+	{#snippet buildsActivePrimary()}
+		<div class="k-vscroll min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-6 md:px-10">
+			<div class="k-card divide-y divide-[var(--k-border)] overflow-hidden">
+				{#if filteredActiveBuilds.length > 0}
+					{#each filteredActiveBuilds as b (b.id)}
+						{@const isSel = selectedBuild?.id === b.id}
+						{@const total = b.totalSteps ?? b.steps.length}
+						{@const doneCount = b.steps.filter((s) => s.status === 'succeeded' || s.cached).length}
+						{@const isCancelling = buildsNetworksStore.cancellingBuildIds.includes(b.id)}
+						<!-- svelte-ignore a11y_click_events_have_key_events -->
+						<!-- svelte-ignore a11y_no_static_element_interactions -->
+						<div
+							onclick={() => void buildsNetworksStore.selectBuild(b.id)}
+							ondblclick={() => {
+								drawerCollapsed = false;
+								void buildsNetworksStore.selectBuild(b.id);
+							}}
+							class="flex cursor-pointer flex-wrap items-center justify-between gap-4 px-5 py-4 transition-colors {isSel
+								? 'bg-[var(--k-row-selected)]'
+								: 'hover:bg-[var(--k-surface-hover)]/65'}"
+						>
+							<div class="min-w-0 flex-1 space-y-1.5">
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="h-[7px] w-[7px] shrink-0 rounded-full {b.stale ? 'bg-[var(--k-warning)]' : 'bg-[var(--k-paused)] animate-pulse'}"></span>
+									<span class="truncate text-[13.5px] font-semibold">{b.tag}</span>
+									<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--k-muted)]">
+										{b.source === 'cli' ? 'CLI' : 'Keel'}
+									</span>
+									{#if total > 0}
+										<span class="rounded-[5px] border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-1.5 py-0.5 text-[11px] tabular-nums text-[var(--k-muted)]">
+											Step {doneCount}/{total} · {b.cachedSteps ?? 0} cached
+										</span>
+									{/if}
+									{#if b.stale}
+										<span class="rounded-[5px] bg-[var(--k-warning-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--k-warning)]">
+											Stale (&gt;30m idle)
+										</span>
+									{/if}
+								</div>
+								{#if b.recentLogs.length > 0}
+									<div class="font-keel-code truncate text-[11.5px] text-[var(--k-muted)]">
+										{b.recentLogs[b.recentLogs.length - 1]}
+									</div>
+								{:else}
+									<div class="truncate text-[12px] text-[var(--k-muted)]">
+										{b.contextPath} &middot; {b.dockerfile}
+									</div>
+								{/if}
+							</div>
+							<div class="flex shrink-0 items-center gap-3">
+								<div class="text-right tabular-nums">
+									<div class="text-[12.5px] font-semibold">
+										{formatActiveElapsed(b.startedAt, nowSec)}
+									</div>
+									<div class="mt-0.5 text-[11px] text-[var(--k-muted)]">
+										{formatRelativeTime(b.startedAt)}
+									</div>
+								</div>
+								{#if b.canCancel}
+									<button
+										type="button"
+										disabled={isCancelling}
+										onclick={(e) => {
+											e.stopPropagation();
+											void handleCancelActiveBuild(b);
+										}}
+										class="k-btn btn-danger h-7 px-2.5 text-[11.5px] disabled:opacity-45"
+									>
+										{isCancelling ? 'Cancelling...' : 'Cancel'}
+									</button>
+								{:else}
+									<span class="text-[11px] text-[var(--k-muted)]">
+										Started from the terminal: press Ctrl+C there
+									</span>
+								{/if}
+							</div>
+						</div>
+					{/each}
+				{:else}
+					<EmptyState
+						compact={true}
+						title={activeQuery ? 'No matching active builds' : 'No builds running right now'}
+						description={activeQuery
+							? 'Try clearing your search filter.'
+							: 'Builds started from Keel or the terminal (docker build / compose build) appear here live with steps, logs, and elapsed time.'}
+					>
+						{#snippet icon()}
+							<Hammer size={20} />
+						{/snippet}
+						{#snippet actions()}
+							{#if activeQuery}
+								<button
+									type="button"
+									class="k-btn btn-calm px-3.5 py-1.5 text-[12.5px]"
+									onclick={() => navStore.clearPageFilter('builds')}
+								>
+									Clear Filter
+								</button>
+							{:else}
+								<button
+									type="button"
+									class="k-btn btn-primary px-3.5 py-1.5 text-[12.5px]"
+									onclick={openNewBuildModal}
+								>
+									<Plus size={14} />
+									New Build
+								</button>
+							{/if}
+						{/snippet}
+					</EmptyState>
+				{/if}
+			</div>
+		</div>
+	{/snippet}
+
 	{#snippet buildsHistoryPrimary()}
 		<div class="k-vscroll min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-6 md:px-10">
 			{#if activeQuery}
@@ -995,7 +1196,7 @@
 			collapseLabel="Hide Build Output bottom drawer"
 			expandLabel="Show Build Output bottom drawer"
 			storageKey={DRAWER_HEIGHT_STORAGE_KEY}
-			primary={buildsHistoryPrimary}
+			primary={activeTab === 'active' ? buildsActivePrimary : buildsHistoryPrimary}
 			secondary={buildOutputSecondary}
 		/>
 	{:else}
@@ -1012,7 +1213,7 @@
 			collapseLabel="Hide Build Output right panel"
 			expandLabel="Show Build Output right panel"
 			storageKey={DRAWER_WIDTH_STORAGE_KEY}
-			primary={buildsHistoryPrimary}
+			primary={activeTab === 'active' ? buildsActivePrimary : buildsHistoryPrimary}
 			secondary={buildOutputSecondary}
 		/>
 	{/if}

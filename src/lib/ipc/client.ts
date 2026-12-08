@@ -182,6 +182,13 @@ export interface BuildDetailsResponse {
 	logs: string[];
 }
 
+export interface ActiveBuildEntry extends BuildRecord {
+	canCancel: boolean;
+	stale: boolean;
+	recentLogs: string[];
+	lastActivityAt: number;
+}
+
 export interface PruneSummary {
 	containersDeleted: number;
 	imagesDeleted: number;
@@ -1065,6 +1072,12 @@ export const keelClient = {
 	},
 	listBuilds(): Promise<BuildRecord[]> {
 		return invokeCommand<BuildRecord[]>('list_builds');
+	},
+	listActiveBuilds(): Promise<ActiveBuildEntry[]> {
+		return invokeCommand<ActiveBuildEntry[]>('list_active_builds');
+	},
+	cancelBuild(buildId: string): Promise<boolean> {
+		return invokeCommand<boolean>('cancel_build', { buildId });
 	},
 	getBuildLogs(buildId: string): Promise<string[]> {
 		return invokeCommand<string[]>('get_build_logs', { buildId });

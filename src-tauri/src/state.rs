@@ -1,8 +1,10 @@
 use crate::config;
 use crate::contracts::{
-    AppConfig, BuildRecord, EngineMode, KeelError, KeelResult, TelemetrySnapshot, TrayCloseBehavior,
+    AppConfig, BuildRecord, BuildStatus, BuildStep, EngineMode, KeelError, KeelResult,
+    TelemetrySnapshot, TrayCloseBehavior,
 };
 use crate::databases::DatabaseManager;
+use crate::docker::builds_networks::{BuildProgressEvent, MAX_BUILD_LOG_LINES};
 use crate::docker::wsl_bridge::{ensure_wsl_dockerd_ready, RelayBackend};
 use crate::docker::{
     abort_named_pipe_wake, active_wsl_bridge_distro, discover_docker_wsl_distro_for_mode,
@@ -16,14 +18,23 @@ use crate::docker::{
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
 use crate::wsl::supervisor::WslKeepaliveSupervisor;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+/// Live in-flight UI build state tracked with a bounded 1,000-line ring buffer.
+#[derive(Debug, Clone)]
+pub struct LiveUiBuildState {
+    pub record: BuildRecord,
+    pub logs: VecDeque<String>,
+    pub cancel: CancellationToken,
+    pub last_activity_at: i64,
+}
 
 pub const KEEL_APP_NAME: &str = "Keel";
 pub const KEEL_WSL_DISTRO: &str = "keel-wsl";
@@ -55,6 +66,7 @@ pub struct AppState {
     pub window_lifecycle_lock: Mutex<()>,
     pub build_history: RwLock<Vec<BuildRecord>>,
     pub build_logs: RwLock<HashMap<String, Vec<String>>>,
+    pub live_ui_builds: Mutex<HashMap<String, LiveUiBuildState>>,
     pub active_builds: Arc<AtomicUsize>,
     pub data_dir: String,
     minimize_to_tray: AtomicBool,
@@ -97,6 +109,7 @@ impl AppState {
             window_lifecycle_lock: Mutex::new(()),
             build_history: RwLock::new(initial_builds),
             build_logs: RwLock::new(HashMap::new()),
+            live_ui_builds: Mutex::new(HashMap::new()),
             active_builds: Arc::new(AtomicUsize::new(0)),
             data_dir,
             minimize_to_tray: AtomicBool::new(minimize_to_tray),
@@ -180,6 +193,113 @@ impl AppState {
     /// Returns the number of currently active in-flight image builds.
     pub fn active_builds_count(&self) -> usize {
         self.active_builds.load(Ordering::Acquire)
+    }
+
+    /// Registers a new running UI build so Active Builds sees it immediately and Cancel can abort it.
+    pub fn register_live_ui_build(&self, record: BuildRecord, cancel: CancellationToken) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(record.started_at, |d| i64::try_from(d.as_secs()).unwrap_or(record.started_at));
+        let build_id = record.id.clone();
+        if let Ok(mut guard) = self.live_ui_builds.lock() {
+            guard.insert(
+                build_id,
+                LiveUiBuildState {
+                    record,
+                    logs: VecDeque::new(),
+                    cancel,
+                    last_activity_at: now,
+                },
+            );
+        }
+    }
+
+    /// Appends a streamed line/step event to the active UI build state (bounded 1,000-line ring).
+    pub fn push_live_ui_build_event(&self, evt: &BuildProgressEvent) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        if let Ok(mut guard) = self.live_ui_builds.lock() {
+            if let Some(entry) = guard.get_mut(&evt.build_id) {
+                entry.last_activity_at = now.max(entry.last_activity_at);
+                if !evt.line.is_empty() {
+                    if entry.logs.len() >= MAX_BUILD_LOG_LINES {
+                        entry.logs.pop_front();
+                    }
+                    entry.logs.push_back(evt.line.clone());
+                }
+                if let Some(step) = &evt.step {
+                    if let Some(existing) =
+                        entry.record.steps.iter_mut().find(|s| s.index == step.index)
+                    {
+                        *existing = step.clone();
+                    } else {
+                        entry.record.steps.push(step.clone());
+                    }
+                    entry.record.cached_steps = Some(
+                        u32::try_from(entry.record.steps.iter().filter(|s| s.cached).count())
+                            .unwrap_or(0),
+                    );
+                    entry.record.total_steps =
+                        Some(u32::try_from(entry.record.steps.len()).unwrap_or(0));
+                }
+                entry.record.status = evt.status;
+                if now >= entry.record.started_at {
+                    entry.record.duration_ms =
+                        u64::try_from(now - entry.record.started_at).unwrap_or(0) * 1000;
+                }
+            }
+        }
+    }
+
+    /// Removes a finished UI build from live tracking.
+    pub fn finish_live_ui_build(&self, build_id: &str) {
+        if let Ok(mut guard) = self.live_ui_builds.lock() {
+            guard.remove(build_id);
+        }
+    }
+
+    /// Cancels an active UI build via its [`CancellationToken`]; returns `false` if not found.
+    pub fn cancel_live_ui_build(&self, build_id: &str) -> bool {
+        if let Ok(guard) = self.live_ui_builds.lock() {
+            if let Some(entry) = guard.get(build_id) {
+                entry.cancel.cancel();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Snapshots all active UI builds along with their live logs and steps.
+    pub fn snapshot_live_ui_builds(&self) -> Vec<(BuildRecord, Vec<String>, i64)> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        self.live_ui_builds
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .map(|entry| {
+                        let mut rec = entry.record.clone();
+                        if now >= rec.started_at && rec.status == BuildStatus::Running {
+                            rec.duration_ms = u64::try_from(now - rec.started_at).unwrap_or(0) * 1000;
+                        }
+                        (rec, Vec::from(entry.logs.clone()), entry.last_activity_at)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns live steps and logs for an in-flight UI build if currently running.
+    pub fn live_ui_build_details(&self, build_id: &str) -> Option<(Vec<BuildStep>, Vec<String>)> {
+        self.live_ui_builds.lock().ok().and_then(|guard| {
+            guard
+                .get(build_id)
+                .map(|entry| (entry.record.steps.clone(), Vec::from(entry.logs.clone())))
+        })
     }
 
     pub fn begin_startup_connect(&self) {
@@ -673,6 +793,11 @@ impl AppState {
     /// Cleanly cancels all background tasks, tunnels, bridges, and WSL keepalive on application exit.
     pub fn shutdown_all_background_services(&self) {
         self.stop_background_ui_tasks();
+        if let Ok(guard) = self.live_ui_builds.lock() {
+            for entry in guard.values() {
+                entry.cancel.cancel();
+            }
+        }
         self.idle_sleep_monitor.stop();
         self.databases.import_cancels.cancel_all();
         self.databases.sql_sessions.cancel_all();
@@ -739,5 +864,52 @@ mod tests {
         }
 
         assert_eq!(state.active_builds_count(), 0);
+    }
+
+    #[test]
+    fn live_ui_build_bounds_log_ring_to_1000_lines_and_cancels() {
+        let dir = std::env::temp_dir().join(format!("keel_live_build_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.to_string_lossy().to_string());
+
+        let token = CancellationToken::new();
+        let rec = BuildRecord {
+            id: "ui-bld-1".to_string(),
+            tag: "demo:dev".to_string(),
+            context_path: ".".to_string(),
+            dockerfile: "Dockerfile".to_string(),
+            status: BuildStatus::Running,
+            started_at: 1_700_000_000,
+            duration_ms: 0,
+            steps: Vec::new(),
+            error_message: None,
+            source: Some("ui".to_string()),
+            cached_steps: Some(0),
+            total_steps: Some(0),
+        };
+        state.register_live_ui_build(rec, token.clone());
+
+        for i in 0..1_050 {
+            state.push_live_ui_build_event(&BuildProgressEvent {
+                build_id: "ui-bld-1".to_string(),
+                line: format!("line-{i}"),
+                step: None,
+                status: BuildStatus::Running,
+            });
+        }
+
+        let (_, logs) = state
+            .live_ui_build_details("ui-bld-1")
+            .expect("live build present");
+        assert_eq!(logs.len(), MAX_BUILD_LOG_LINES);
+        assert_eq!(logs.first().map(String::as_str), Some("line-50"));
+        assert_eq!(logs.last().map(String::as_str), Some("line-1049"));
+
+        assert!(state.cancel_live_ui_build("ui-bld-1"));
+        assert!(token.is_cancelled());
+        assert!(!state.cancel_live_ui_build("missing-build"));
+
+        state.finish_live_ui_build("ui-bld-1");
+        assert!(state.live_ui_build_details("ui-bld-1").is_none());
     }
 }

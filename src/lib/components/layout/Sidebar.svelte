@@ -13,6 +13,7 @@
 		Settings
 	} from 'lucide-svelte';
 	import BrandMark from '$lib/components/shared/BrandMark.svelte';
+	import { buildsNetworksStore } from '$lib/stores/buildsNetworks.svelte';
 	import { engineStore } from '$lib/stores/engine.svelte';
 	import {
 		NAV_ROUTES,
@@ -89,6 +90,7 @@
 {#snippet navItem(route: NavRouteMeta)}
 	{@const active = currentRouteId === route.id}
 	{@const hasRadarAlerts = route.id === 'dev-radar' && engineStore.activeAlerts > 0}
+	{@const hasActiveBuilds = route.id === 'builds' && buildsNetworksStore.activeBuilds.length > 0}
 	{@const tipText = getDynamicTip(route)}
 	<a
 		href={route.href}
@@ -115,6 +117,13 @@
 				class="{collapsed
 					? 'absolute top-1.5 right-2'
 					: 'ml-auto'} h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--k-warning)]"
+				aria-hidden="true"
+			></span>
+		{:else if hasActiveBuilds}
+			<span
+				class="{collapsed
+					? 'absolute top-1.5 right-2'
+					: 'ml-auto'} h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--k-paused)]"
 				aria-hidden="true"
 			></span>
 		{/if}
