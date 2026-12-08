@@ -5,6 +5,9 @@
 	import type {
 		AppConfig,
 		AutoMemoryReclaimMode,
+		DiagnosticCheck,
+		DiagnosticSeverity,
+		DiagnosticsReport,
 		DockerDaemonConfig,
 		EngineMode,
 		RegistryProfile,
@@ -177,6 +180,9 @@
 	let caValidationError = $state<string | null>(null);
 	let daemonSectionEl = $state<HTMLElement | null>(null);
 	let registriesSectionEl = $state<HTMLElement | null>(null);
+	let diagnosticsReport = $state<DiagnosticsReport | null>(null);
+	let runningDiagnostics = $state<boolean>(false);
+	let fixingDiagnosticId = $state<string | null>(null);
 
 	function currentConfigSnapshot(overrides?: Partial<AppConfig>): AppConfig {
 		const trayBehavior: TrayCloseBehavior =
@@ -775,6 +781,99 @@
 			});
 		} finally {
 			configuringContext = false;
+		}
+	}
+
+	function diagnosticBadgeClass(severity: DiagnosticSeverity): string {
+		switch (severity) {
+			case 'OK':
+				return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400';
+			case 'INFO':
+				return 'border-sky-500/35 bg-sky-500/15 text-sky-400';
+			case 'WARN':
+				return 'border-amber-500/35 bg-amber-500/15 text-amber-400';
+			case 'FAIL':
+				return 'border-rose-500/35 bg-rose-500/15 text-rose-400';
+		}
+	}
+
+	function formatDiagnosticsReportText(report: DiagnosticsReport): string {
+		const header = `Keel Doctor Report — OK: ${report.okCount} | INFO: ${report.infoCount} | WARN: ${report.warnCount} | FAIL: ${report.failCount}`;
+		const body = report.checks.map((check, index) => {
+			const parts = [`${index + 1}. [${check.severity}] ${check.title} — ${check.summary}`];
+			if (check.detail) parts.push(`   Detail: ${check.detail}`);
+			if (check.fixCommand) parts.push(`   Fix: ${check.fixCommand.replace(/\n+/g, ' / ')}`);
+			return parts.join('\n');
+		});
+		return [header, '', ...body].join('\n');
+	}
+
+	async function handleRunDiagnostics(): Promise<void> {
+		if (runningDiagnostics) return;
+		runningDiagnostics = true;
+		try {
+			diagnosticsReport = await keelClient.runDiagnostics();
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Keel Doctor failed',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			runningDiagnostics = false;
+		}
+	}
+
+	async function handleCopyDiagnosticsReport(): Promise<void> {
+		if (!diagnosticsReport) return;
+		try {
+			await navigator.clipboard.writeText(formatDiagnosticsReportText(diagnosticsReport));
+			navStore.pushToast({
+				tone: 'success',
+				title: 'Diagnostics report copied',
+				detail: 'Sensitive values redacted'
+			});
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'warning',
+				title: 'Could not copy report to clipboard',
+				detail: normalized.detail ?? normalized.message
+			});
+		}
+	}
+
+	async function handleDiagnosticFix(check: DiagnosticCheck): Promise<void> {
+		if (!check.fixKind || fixingDiagnosticId) return;
+		if (check.fixKind === 'copyCommand') {
+			if (!check.fixCommand) return;
+			try {
+				await navigator.clipboard.writeText(check.fixCommand);
+				navStore.pushToast({
+					tone: 'success',
+					title: 'Fix command copied',
+					detail: check.title
+				});
+			} catch {
+				navStore.pushToast({
+					tone: 'warning',
+					title: 'Clipboard unavailable'
+				});
+			}
+			return;
+		}
+
+		fixingDiagnosticId = check.id;
+		try {
+			if (check.fixKind === 'switchContextKeel') {
+				await handleSetupDockerContextKeel();
+			} else if (check.fixKind === 'startEngine') {
+				await handleStartOrReconnectEngine();
+			}
+			await handleRunDiagnostics();
+		} finally {
+			fixingDiagnosticId = null;
 		}
 	}
 
@@ -1905,6 +2004,112 @@
 						onchange={(next) => void handleSparseVhdChange(next)}
 					/>
 				</div>
+			</div>
+		</section>
+
+		<section class="space-y-2" aria-labelledby="settings-diagnostics-heading">
+			<div class="flex flex-wrap items-center justify-between gap-3">
+				<div>
+					<h2 id="settings-diagnostics-heading" class="text-[13px] font-bold">
+						Diagnostics (Keel Doctor)
+					</h2>
+					<p class="mt-0.5 text-[11.5px] text-[var(--k-muted)]">
+						Non-destructive read-only check across WSL2, pipe health, context, and disk space. CLI:
+						<span class="font-keel-code">keel doctor --json</span>
+					</p>
+				</div>
+				<div class="flex flex-wrap items-center gap-2">
+					{#if diagnosticsReport}
+						<button
+							type="button"
+							onclick={() => void handleCopyDiagnosticsReport()}
+							class="k-btn btn-calm h-8 px-3 text-[12px]"
+						>
+							Copy Report
+						</button>
+					{/if}
+					<button
+						type="button"
+						disabled={runningDiagnostics}
+						onclick={() => void handleRunDiagnostics()}
+						class="k-btn btn-primary h-8 px-3 text-[12px]"
+					>
+						{runningDiagnostics ? 'Running Doctor...' : 'Run Doctor'}
+					</button>
+				</div>
+			</div>
+
+			<div class="k-card divide-y divide-[var(--k-border)] overflow-hidden text-[13px]">
+				{#if !diagnosticsReport}
+					<div class="px-5 py-4 text-[12.5px] text-[var(--k-muted)]">
+						Click <span class="font-semibold text-[var(--k-text)]">Run Doctor</span> to inspect
+						WSL2, <span class="font-keel-code">keel-wsl</span>, named pipe, active context,
+						<span class="font-keel-code">DOCKER_HOST</span> overrides, and VHDX disk space.
+					</div>
+				{:else}
+					<div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-[12px]">
+						<div class="font-medium">
+							{diagnosticsReport.passed
+								? 'All critical checks passed'
+								: 'One or more checks need attention'}
+						</div>
+						<div class="font-keel-code flex flex-wrap items-center gap-2 text-[11px]">
+							<span class="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-emerald-400">
+								OK {diagnosticsReport.okCount}
+							</span>
+							<span class="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-sky-400">
+								INFO {diagnosticsReport.infoCount}
+							</span>
+							<span class="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-amber-400">
+								WARN {diagnosticsReport.warnCount}
+							</span>
+							<span class="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-0.5 text-rose-400">
+								FAIL {diagnosticsReport.failCount}
+							</span>
+						</div>
+					</div>
+
+					{#each diagnosticsReport.checks as check (check.id)}
+						<div class="flex flex-wrap items-start justify-between gap-4 px-5 py-3.5">
+							<div class="min-w-0 flex-1 space-y-1">
+								<div class="flex flex-wrap items-center gap-2">
+									<span
+										class={`font-keel-code inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${diagnosticBadgeClass(check.severity)}`}
+									>
+										{check.severity}
+									</span>
+									<span class="font-medium text-[var(--k-text)]">{check.title}</span>
+								</div>
+								<div class="text-[12.5px] text-[var(--k-muted)]">{check.summary}</div>
+								{#if check.detail}
+									<div class="font-keel-code break-all text-[11px] text-[var(--k-muted)]">
+										{check.detail}
+									</div>
+								{/if}
+								{#if check.fixCommand}
+									<div class="font-keel-code mt-1 overflow-x-auto rounded border border-[var(--k-border)] bg-[var(--k-surface-sub)] px-2.5 py-1.5 text-[11px] text-[var(--k-text)]">
+										{check.fixCommand}
+									</div>
+								{/if}
+							</div>
+
+							{#if check.fixKind}
+								<button
+									type="button"
+									disabled={fixingDiagnosticId === check.id || runningDiagnostics}
+									onclick={() => void handleDiagnosticFix(check)}
+									class="k-btn btn-calm h-8 shrink-0 px-3 text-[12px]"
+								>
+									{#if fixingDiagnosticId === check.id}
+										Applying...
+									{:else}
+										{check.fixLabel ?? 'Fix'}
+									{/if}
+								</button>
+							{/if}
+						</div>
+					{/each}
+				{/if}
 			</div>
 		</section>
 	</div>

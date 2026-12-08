@@ -23,6 +23,10 @@ import type {
 	DbTableStructure,
 	DdlExecutionResult,
 	DevRadarReport,
+	DiagnosticCheck,
+	DiagnosticFixKind,
+	DiagnosticSeverity,
+	DiagnosticsReport,
 	DockerContextSetupResult,
 	DockerDaemonConfig,
 	DockerDaemonConfigUpdate,
@@ -1154,5 +1158,32 @@ export const keelClient = {
 	},
 	stopStream(sessionId: string): Promise<void> {
 		return invokeCommand<void>('stop_stream', { sessionId });
+	},
+	async runDiagnostics(): Promise<DiagnosticsReport> {
+		if (!isTauriRuntime()) {
+			return {
+				generatedAtMs: Date.now(),
+				passed: true,
+				okCount: 9,
+				infoCount: 0,
+				warnCount: 0,
+				failCount: 0,
+				checks: [
+					{
+						id: 'wsl2_installed',
+						title: 'WSL2 Platform',
+						severity: 'OK',
+						summary: 'WSL2 is installed and ready (preview mock)',
+						detail: null,
+						fixKind: null,
+						fixLabel: null,
+						fixCommand: null
+					}
+				]
+			};
+		}
+		return invokeCommand<DiagnosticsReport>('run_diagnostics');
 	}
 };
+
+export type { DiagnosticCheck, DiagnosticFixKind, DiagnosticSeverity, DiagnosticsReport };

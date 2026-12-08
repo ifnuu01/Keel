@@ -2,6 +2,7 @@ pub mod commands;
 pub mod config;
 pub mod contracts;
 pub mod databases;
+pub mod diagnostics;
 pub mod docker;
 pub mod radar;
 pub mod state;
@@ -220,6 +221,7 @@ pub fn run() {
             docker::logs_exec::resize_exec_session,
             docker::logs_exec::stop_exec_session,
             docker::logs_exec::stop_stream,
+            diagnostics::run_diagnostics,
         ]);
 
     match builder.build(tauri::generate_context!()) {

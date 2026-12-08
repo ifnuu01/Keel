@@ -810,3 +810,32 @@ export interface DropDatabaseResult {
 	message: string;
 	nextActiveDatabase: string | null;
 }
+
+// ============================================================================
+// Keel Doctor Diagnostics (TKT-KEEL-83)
+// ============================================================================
+
+export type DiagnosticSeverity = 'OK' | 'INFO' | 'WARN' | 'FAIL';
+
+export type DiagnosticFixKind = 'switchContextKeel' | 'startEngine' | 'copyCommand';
+
+export interface DiagnosticCheck {
+	id: string;
+	title: string;
+	severity: DiagnosticSeverity;
+	summary: string;
+	detail: string | null;
+	fixKind: DiagnosticFixKind | null;
+	fixLabel: string | null;
+	fixCommand: string | null;
+}
+
+export interface DiagnosticsReport {
+	generatedAtMs: number;
+	passed: boolean;
+	okCount: number;
+	infoCount: number;
+	warnCount: number;
+	failCount: number;
+	checks: DiagnosticCheck[];
+}

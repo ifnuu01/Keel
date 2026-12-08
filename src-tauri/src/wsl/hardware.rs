@@ -77,7 +77,8 @@ pub fn detect_wsl_recommendation(data_dir: &str) -> WslRecommendedProfile {
     compute_wsl_recommendation(total_ram_bytes, available_disk_bytes)
 }
 
-fn find_available_disk_bytes(target_path: &Path) -> Option<u64> {
+/// Resolve available free bytes on the filesystem containing `target_path`.
+pub fn find_available_disk_bytes(target_path: &Path) -> Option<u64> {
     let target_norm = target_path.to_string_lossy().to_ascii_lowercase();
     let disks = Disks::new_with_refreshed_list();
     let mut best_match: Option<(usize, u64)> = None;
