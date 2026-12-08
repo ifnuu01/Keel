@@ -263,6 +263,19 @@ function mapImageContainers(
 	return map;
 }
 
+function summarizeImageRemoveEntries(entries: string[]): { untagged: number; deleted: number } {
+	let untagged = 0;
+	let deleted = 0;
+	for (const entry of entries) {
+		if (entry.startsWith('untagged:')) {
+			untagged += 1;
+		} else if (entry.startsWith('deleted:')) {
+			deleted += 1;
+		}
+	}
+	return { untagged, deleted };
+}
+
 class ImagesVolumesStore {
 	images = $state<ImageSummary[]>([]);
 	imageContainers = $state<Record<string, string[]>>({});
@@ -693,11 +706,14 @@ class ImagesVolumesStore {
 		}
 	}
 
-	async removeImage(image: ImageSummary): Promise<boolean> {
+	async removeImage(
+		image: ImageSummary,
+		force = false
+	): Promise<'removed' | 'multi-tagged' | 'in-use' | 'error'> {
 		const parsed = parseRepoTag(image.repoTags[0], image.dangling);
 		const blockers = this.getImageContainers(image.id);
 
-		if (image.inUse) {
+		if ((image.inUse || blockers.length > 0) && !force) {
 			const blockerLabel =
 				blockers.length > 0 ? blockers.join(', ') : 'an attached container';
 			const detail = `In Use · ${blockerLabel}. Stop and remove the container(s) before deleting ${parsed.fullRef}.`;
@@ -708,7 +724,7 @@ class ImagesVolumesStore {
 				detail,
 				durationMs: 5200
 			});
-			return false;
+			return 'in-use';
 		}
 
 		if (!isTauriRuntime()) {
@@ -722,22 +738,30 @@ class ImagesVolumesStore {
 				title: `Removed ${parsed.fullRef}`,
 				detail: `Freed ${formatReclaimedSpace(image.sizeBytes)}.`
 			});
-			return true;
+			return 'removed';
 		}
 
 		try {
-			await keelClient.removeImage(image.id, false, false);
+			const entries = await keelClient.removeImage(image.id, force, false);
+			const summary = summarizeImageRemoveEntries(entries);
 			this.images = this.images.filter((item) => item.id !== image.id);
 			this.blockingImageError = null;
 			void engineStore.refresh();
+			const countsNote =
+				summary.untagged > 0 || summary.deleted > 0
+					? `${summary.untagged} untagged · ${summary.deleted} deleted · `
+					: '';
 			navStore.pushToast({
 				tone: 'success',
-				title: `Removed ${parsed.fullRef}`,
-				detail: `Freed ${formatReclaimedSpace(image.sizeBytes)}.`
+				title: `${force ? 'Force removed' : 'Removed'} ${parsed.fullRef}`,
+				detail: `${countsNote}Freed ${formatReclaimedSpace(image.sizeBytes)}.`
 			});
-			return true;
+			return 'removed';
 		} catch (err: unknown) {
 			const normalized = normalizeKeelError(err);
+			if (normalized.code === 'IMAGE_MULTI_TAGGED') {
+				return 'multi-tagged';
+			}
 			if (normalized.code === 'IMAGE_IN_USE') {
 				const detail =
 					normalized.detail ??
@@ -749,14 +773,83 @@ class ImagesVolumesStore {
 					detail,
 					durationMs: 5200
 				});
-			} else {
-				navStore.pushToast({
-					tone: 'danger',
-					title: `Failed to remove ${parsed.fullRef}`,
-					detail: normalized.detail ?? normalized.message
-				});
+				return 'in-use';
 			}
-			return false;
+			navStore.pushToast({
+				tone: 'danger',
+				title: `Failed to remove ${parsed.fullRef}`,
+				detail: normalized.detail ?? normalized.message
+			});
+			return 'error';
+		}
+	}
+
+	async removeImageTags(
+		image: ImageSummary,
+		tags: string[]
+	): Promise<{ ok: boolean; removedImage: boolean; untagged: number; deleted: number }> {
+		const targetTags = [...new Set(tags.map((t) => t.trim()).filter((t) => t && t !== '<none>'))];
+		if (targetTags.length === 0) {
+			return { ok: false, removedImage: false, untagged: 0, deleted: 0 };
+		}
+
+		if (!isTauriRuntime()) {
+			const tagSet = new Set(targetTags);
+			const remaining = image.repoTags.filter((t) => !tagSet.has(t));
+			if (remaining.length === 0) {
+				this.images = this.images.filter((item) => item.id !== image.id);
+			} else {
+				this.images = this.images.map((item) =>
+					item.id === image.id ? { ...item, repoTags: remaining } : item
+				);
+			}
+			const removedImage = remaining.length === 0;
+			navStore.pushToast({
+				tone: 'success',
+				title: removedImage
+					? `Removed all ${targetTags.length} tags and deleted image`
+					: `Untagged ${targetTags.length} tag${targetTags.length === 1 ? '' : 's'}`,
+				detail: removedImage
+					? `Freed ${formatReclaimedSpace(image.sizeBytes)}.`
+					: `${remaining.length} tag${remaining.length === 1 ? '' : 's'} kept.`
+			});
+			return { ok: true, removedImage, untagged: targetTags.length, deleted: removedImage ? 1 : 0 };
+		}
+
+		try {
+			const entries = await keelClient.removeImageTags(targetTags, false);
+			const summary = summarizeImageRemoveEntries(entries);
+			const tagSet = new Set(targetTags);
+			const remaining = image.repoTags.filter((t) => !tagSet.has(t));
+			const removedImage = remaining.length === 0 || summary.deleted > 0;
+			if (removedImage) {
+				this.images = this.images.filter((item) => item.id !== image.id);
+			} else {
+				await this.loadImages(true);
+			}
+			this.blockingImageError = null;
+			void engineStore.refresh();
+			navStore.pushToast({
+				tone: 'success',
+				title: removedImage
+					? `Untagged ${summary.untagged || targetTags.length} & deleted image`
+					: `Untagged ${summary.untagged || targetTags.length} tag(s)`,
+				detail: `${summary.untagged || targetTags.length} untagged · ${summary.deleted} deleted${removedImage ? ` · Freed ${formatReclaimedSpace(image.sizeBytes)}` : ''}.`
+			});
+			return {
+				ok: true,
+				removedImage,
+				untagged: summary.untagged || targetTags.length,
+				deleted: summary.deleted
+			};
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: `Failed to untag ${image.repoTags[0] ?? image.id}`,
+				detail: normalized.detail ?? normalized.message
+			});
+			return { ok: false, removedImage: false, untagged: 0, deleted: 0 };
 		}
 	}
 
@@ -764,6 +857,8 @@ class ImagesVolumesStore {
 		const removedIds: string[] = [];
 		const blockedNames: string[] = [];
 		let freedBytes = 0;
+		let totalUntagged = 0;
+		let totalDeleted = 0;
 
 		for (const id of ids) {
 			const img = this.images.find((item) => item.id === id);
@@ -771,7 +866,7 @@ class ImagesVolumesStore {
 			const parsed = parseRepoTag(img.repoTags[0], img.dangling);
 			const blockers = this.getImageContainers(img.id);
 
-			if (img.inUse) {
+			if (img.inUse || blockers.length > 0) {
 				blockedNames.push(
 					blockers.length > 0
 						? `${parsed.fullRef} (In Use · ${blockers.join(', ')})`
@@ -783,9 +878,17 @@ class ImagesVolumesStore {
 			if (!isTauriRuntime()) {
 				removedIds.push(img.id);
 				freedBytes += img.sizeBytes;
+				totalUntagged += img.dangling ? 0 : img.repoTags.length;
+				totalDeleted += 1;
 			} else {
 				try {
-					await keelClient.removeImage(img.id, false, false);
+					const entries =
+						!img.dangling && img.repoTags.length > 1
+							? await keelClient.removeImageTags(img.repoTags, false)
+							: await keelClient.removeImage(img.id, false, false);
+					const summary = summarizeImageRemoveEntries(entries);
+					totalUntagged += summary.untagged;
+					totalDeleted += summary.deleted;
 					removedIds.push(img.id);
 					freedBytes += img.sizeBytes;
 				} catch (err: unknown) {
@@ -810,18 +913,19 @@ class ImagesVolumesStore {
 			}
 		}
 
+		const countDetail = `${totalUntagged} untagged · ${totalDeleted} deleted · Freed ${formatReclaimedSpace(freedBytes)}.`;
 		if (blockedNames.length > 0) {
 			this.blockingImageError = {
 				imageRef: `${blockedNames.length} image(s)`,
-				detail: `Protected from removal (409 In Use): ${blockedNames.join('; ')}`
+				detail: `Skipped in-use image(s): ${blockedNames.join('; ')}`
 			};
 			navStore.pushToast({
 				tone: removedIds.length > 0 ? 'warning' : 'danger',
 				title:
 					removedIds.length > 0
-						? `Removed ${removedIds.length} image(s); ${blockedNames.length} blocked`
-						: `Blocked ${blockedNames.length} in-use image(s)`,
-				detail: blockedNames.join(', '),
+						? `Removed ${removedIds.length} image(s); ${blockedNames.length} in-use skipped`
+						: `Skipped ${blockedNames.length} in-use image(s)`,
+				detail: removedIds.length > 0 ? `${countDetail} Skipped: ${blockedNames.join(', ')}` : blockedNames.join(', '),
 				durationMs: 5200
 			});
 		} else if (removedIds.length > 0) {
@@ -829,7 +933,7 @@ class ImagesVolumesStore {
 			navStore.pushToast({
 				tone: 'success',
 				title: `Removed ${removedIds.length} image(s)`,
-				detail: `Freed ${formatReclaimedSpace(freedBytes)}.`
+				detail: countDetail
 			});
 		}
 

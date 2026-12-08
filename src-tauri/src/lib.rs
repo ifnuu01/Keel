@@ -131,6 +131,7 @@ pub fn run() {
             commands::push_image,
             commands::cancel_image_push,
             commands::remove_image,
+            commands::remove_image_tags,
             commands::list_volumes,
             commands::remove_volume,
             commands::prune_reclaimable,

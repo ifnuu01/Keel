@@ -653,6 +653,9 @@ export const keelClient = {
 	removeImage(imageId: string, force = false, noprune = false): Promise<string[]> {
 		return invokeCommand<string[]>('remove_image', { imageId, force, noprune });
 	},
+	removeImageTags(tags: string[], noprune = false): Promise<string[]> {
+		return invokeCommand<string[]>('remove_image_tags', { tags, noprune });
+	},
 	getDockerDaemonConfig(): Promise<DockerDaemonConfig> {
 		return invokeCommand<DockerDaemonConfig>('get_docker_daemon_config');
 	},

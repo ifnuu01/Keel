@@ -237,52 +237,52 @@ pub fn extract_blocking_containers(message: &str) -> Vec<String> {
     containers
 }
 
-/// Parses a `bollard` error from `remove_image`, converting HTTP `409 Conflict` / container-in-use
-/// responses into `KeelError { code: "IMAGE_IN_USE", detail }` naming the blocking container(s).
+fn classify_image_409_message(image_id: &str, message: &str) -> KeelError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("referenced in multiple repositories") {
+        return KeelError::with_detail(
+            "IMAGE_MULTI_TAGGED",
+            format!("Image '{image_id}' is referenced in multiple repositories"),
+            message.to_string(),
+        );
+    }
+
+    let blockers = extract_blocking_containers(message);
+    let detail = if blockers.is_empty() {
+        message.to_string()
+    } else {
+        format!(
+            "Blocking container(s): {} ({})",
+            blockers.join(", "),
+            message
+        )
+    };
+
+    KeelError::with_detail(
+        "IMAGE_IN_USE",
+        format!(
+            "Image '{image_id}' cannot be removed because it is in use by one or more containers"
+        ),
+        detail,
+    )
+}
+
+/// Parses a `bollard` error from `remove_image`, classifying HTTP `409 Conflict` responses into
+/// `IMAGE_MULTI_TAGGED` (multiple repo tags) or `IMAGE_IN_USE` (naming blocking container(s)).
 pub fn parse_image_remove_conflict(image_id: &str, err: BollardError) -> KeelError {
     match &err {
         BollardError::DockerResponseServerError {
             status_code: 409,
             message,
-        } => {
-            let blockers = extract_blocking_containers(message);
-            let detail = if blockers.is_empty() {
-                message.clone()
-            } else {
-                format!(
-                    "Blocking container(s): {} ({})",
-                    blockers.join(", "),
-                    message
-                )
-            };
-
-            KeelError::with_detail(
-                "IMAGE_IN_USE",
-                format!(
-                    "Image '{image_id}' cannot be removed because it is in use by one or more containers"
-                ),
-                detail,
-            )
-        }
+        } => classify_image_409_message(image_id, message),
         other => {
             let text = other.to_string();
             let lower = text.to_ascii_lowercase();
-            if lower.contains("image is being used by")
-                || lower.contains("409") && lower.contains("conflict")
+            if lower.contains("referenced in multiple repositories")
+                || lower.contains("image is being used by")
+                || (lower.contains("409") && lower.contains("conflict"))
             {
-                let blockers = extract_blocking_containers(&text);
-                let detail = if blockers.is_empty() {
-                    text
-                } else {
-                    format!("Blocking container(s): {} ({})", blockers.join(", "), text)
-                };
-                KeelError::with_detail(
-                    "IMAGE_IN_USE",
-                    format!(
-                        "Image '{image_id}' cannot be removed because it is in use by one or more containers"
-                    ),
-                    detail,
-                )
+                classify_image_409_message(image_id, &text)
             } else {
                 map_bollard_error("remove_image", err)
             }
@@ -454,6 +454,43 @@ pub async fn remove_image(
     Ok(deleted)
 }
 
+/// Untags each specified repository tag sequentially (`force=false`) so the underlying image is
+/// deleted cleanly once its final tag is removed.
+pub async fn remove_image_tags(
+    client: &DockerClient,
+    tags: &[String],
+    noprune: bool,
+) -> KeelResult<Vec<String>> {
+    let mut entries = Vec::new();
+    for raw_tag in tags {
+        let trimmed = raw_tag.trim();
+        if trimmed.is_empty() || trimmed == "<none>" || trimmed == "<none>:<none>" {
+            continue;
+        }
+        let responses = client
+            .docker()
+            .remove_image(
+                trimmed,
+                Some(RemoveImageOptions {
+                    force: false,
+                    noprune,
+                }),
+                None,
+            )
+            .await
+            .map_err(|err| parse_image_remove_conflict(trimmed, err))?;
+        for item in responses {
+            if let Some(untagged) = item.untagged {
+                entries.push(format!("untagged:{untagged}"));
+            }
+            if let Some(removed) = item.deleted {
+                entries.push(format!("deleted:{removed}"));
+            }
+        }
+    }
+    Ok(entries)
+}
+
 pub async fn list_volumes(client: &DockerClient) -> KeelResult<Vec<VolumeSummary>> {
     let containers = client
         .docker()
@@ -577,13 +614,26 @@ mod tests {
     fn parses_409_conflict_with_running_container_name() {
         let bollard_err = BollardError::DockerResponseServerError {
             status_code: 409,
-            message: "conflict: unable to remove repository reference \"postgres:16\" (must force) - container pg-dev is using its referenced image".to_string(),
+            message: "conflict: unable to remove repository reference \"postgres:16\" (must force) - container abc123 is using its referenced image".to_string(),
         };
 
         let keel_err = parse_image_remove_conflict("postgres:16", bollard_err);
         assert_eq!(keel_err.code, "IMAGE_IN_USE");
         let detail = keel_err.detail.unwrap_or_default();
-        assert!(detail.contains("pg-dev"));
+        assert!(detail.contains("abc123"));
+    }
+
+    #[test]
+    fn parses_409_conflict_for_multi_tagged_image_as_image_multi_tagged() {
+        let bollard_err = BollardError::DockerResponseServerError {
+            status_code: 409,
+            message: "unable to delete 02d1d9aaa63e (must be forced) - image is referenced in multiple repositories".to_string(),
+        };
+
+        let keel_err = parse_image_remove_conflict("02d1d9aaa63e", bollard_err);
+        assert_eq!(keel_err.code, "IMAGE_MULTI_TAGGED");
+        let detail = keel_err.detail.unwrap_or_default();
+        assert!(detail.contains("referenced in multiple repositories"));
     }
 
     #[test]
