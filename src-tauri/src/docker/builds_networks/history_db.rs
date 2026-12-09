@@ -380,7 +380,8 @@ pub(super) struct DecodedHistoryEntry {
     pub status_digest: Option<String>,
 }
 
-fn decode_buildkit_entry(record_key: &str, raw: &[u8]) -> Option<DecodedHistoryEntry> {
+/// Decodes one protobuf `BuildHistoryRecord` (shared by `history.db` and the live gRPC stream).
+pub(super) fn decode_buildkit_entry(record_key: &str, raw: &[u8]) -> Option<DecodedHistoryEntry> {
     let mut idx = 0;
     let mut ref_id = record_key.to_string();
     let mut dockerfile = String::from("Dockerfile");
@@ -441,7 +442,9 @@ fn decode_buildkit_entry(record_key: &str, raw: &[u8]) -> Option<DecodedHistoryE
         Some(end) if end >= started_at => u64::try_from(end - started_at).unwrap_or(0) * 1000,
         _ => 0,
     };
-    let status = if error_message.is_some() {
+    let status = if error_message.as_deref().is_some_and(is_cancelled_build_error) {
+        BuildStatus::Cancelled
+    } else if error_message.is_some() {
         BuildStatus::Failed
     } else if completed_at.is_some() {
         BuildStatus::Succeeded
@@ -470,6 +473,18 @@ fn decode_buildkit_entry(record_key: &str, raw: &[u8]) -> Option<DecodedHistoryE
         },
         status_digest,
     })
+}
+
+/// Returns `true` when a `BuildKit` error means the client aborted the build (e.g. `Ctrl+C`).
+fn is_cancelled_build_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("context canceled") || lower.contains("context cancelled")
+}
+
+/// Returns `true` when a CLI `BuildKit` record is the same build as a Keel UI build
+/// (same tag, started within 5 seconds), so it is never listed twice.
+pub fn is_same_build_window(ui: &BuildRecord, cli: &BuildRecord) -> bool {
+    ui.tag == cli.tag && ui.started_at.abs_diff(cli.started_at) <= 5
 }
 
 pub(super) fn parse_buildkit_history_entries(buf: &[u8]) -> Vec<DecodedHistoryEntry> {
@@ -509,7 +524,7 @@ pub(super) fn parse_buildkit_history_entries(buf: &[u8]) -> Vec<DecodedHistoryEn
         .iter()
         .filter_map(|(k, v)| decode_buildkit_entry(k, v))
         .collect();
-    entries.sort_by(|a, b| b.record.started_at.cmp(&a.record.started_at));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.record.started_at));
     entries.truncate(MAX_CLI_BUILD_RECORDS);
     entries
 }
@@ -544,7 +559,7 @@ pub(super) async fn read_wsl_file_bytes(path: &str, max_bytes: usize) -> Option<
     Some(output.stdout)
 }
 
-/// Reads BuildKit's decoded `history.db` entries (including status digest) from `keel-wsl`.
+/// Reads `BuildKit`'s decoded `history.db` entries (including status digest) from `keel-wsl`.
 pub(super) async fn fetch_buildkit_cli_entries() -> Vec<DecodedHistoryEntry> {
     let Some(raw) = read_wsl_file_bytes(BUILDKIT_HISTORY_DB_PATH, MAX_HISTORY_DB_BYTES).await else {
         return Vec::new();
@@ -554,7 +569,7 @@ pub(super) async fn fetch_buildkit_cli_entries() -> Vec<DecodedHistoryEntry> {
         .unwrap_or_default()
 }
 
-/// Reads BuildKit's `history.db` from `keel-wsl` via `wsl.exe` (non-fatal if distro/file unavailable).
+/// Reads `BuildKit`'s `history.db` from `keel-wsl` via `wsl.exe` (non-fatal if distro/file unavailable).
 pub async fn fetch_buildkit_cli_history() -> Vec<BuildRecord> {
     fetch_buildkit_cli_entries()
         .await
@@ -623,7 +638,7 @@ pub fn persist_build_history_atomic(data_dir: &str, records: &[BuildRecord]) {
     }
 }
 
-/// Merges persisted UI builds and live BuildKit CLI builds, deduplicating overlapping entries.
+/// Merges persisted UI builds and live `BuildKit` CLI builds, deduplicating overlapping entries.
 pub fn merge_build_history(
     ui_records: &[BuildRecord],
     cli_records: &[BuildRecord],
@@ -646,9 +661,7 @@ pub fn merge_build_history(
         if seen_ids.contains(&cli.id) {
             continue;
         }
-        let matches_ui_window = ui_records.iter().any(|ui| {
-            ui.tag == cli.tag && ui.started_at.abs_diff(cli.started_at) <= 5
-        });
+        let matches_ui_window = ui_records.iter().any(|ui| is_same_build_window(ui, cli));
         if matches_ui_window {
             continue;
         }
@@ -659,7 +672,7 @@ pub fn merge_build_history(
         }
     }
 
-    merged.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    merged.sort_by_key(|r| std::cmp::Reverse(r.started_at));
     merged.truncate(limit);
     merged
 }
@@ -687,7 +700,7 @@ mod tests {
     }
 
     fn pb_varint(fn_num: u32, v: u64, out: &mut Vec<u8>) {
-        encode_varint((u64::from(fn_num) << 3) | 0, out);
+        encode_varint(u64::from(fn_num) << 3, out);
         encode_varint(v, out);
     }
 
@@ -831,9 +844,28 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_context_canceled_record_maps_to_cancelled_status() {
+        let rec = build_pb_history_record(
+            "ref-cancel",
+            "app:dev",
+            1_796_617_000,
+            1_796_617_010,
+            Some("context canceled"),
+            None,
+            4,
+        );
+        let entry = decode_buildkit_entry("ref-cancel", &rec).expect("decodes");
+        assert_eq!(entry.record.status, BuildStatus::Cancelled);
+        assert_eq!(entry.record.duration_ms, 10_000);
+    }
+
+    #[test]
     fn corrupt_or_empty_history_db_returns_empty_safely() {
-        assert!(parse_buildkit_history_db(&[]).is_empty());
-        assert!(parse_buildkit_history_db(b"not a bbolt db at all").is_empty());
+        assert_eq!(parse_buildkit_history_db(&[]), Vec::<BuildRecord>::new());
+        assert_eq!(
+            parse_buildkit_history_db(b"not a bbolt db at all"),
+            Vec::<BuildRecord>::new()
+        );
     }
 
     #[test]

@@ -1,9 +1,10 @@
 use super::builds::{
     list_buildkit_cache_entries, prune_buildkit_cache_entries, run_image_build_with_cancel,
 };
+use super::grpc_stream::emit_active_builds_changed;
 use super::history_db::{
-    fetch_buildkit_cli_entries, fetch_buildkit_cli_history, merge_build_history,
-    persist_build_history_atomic,
+    fetch_buildkit_cli_entries, fetch_buildkit_cli_history, is_same_build_window,
+    merge_build_history, persist_build_history_atomic,
 };
 use super::networks::{
     create_docker_network, list_docker_networks, prune_docker_networks, remove_docker_network,
@@ -40,11 +41,23 @@ pub async fn list_builds(state: State<'_, AppState>) -> KeelResult<Vec<BuildReco
     let dismissed_task = tokio::task::spawn_blocking(move || load_dismissed_cli_builds(&data_dir));
     let (cli_raw, dismissed_res) = tokio::join!(fetch_buildkit_cli_history(), dismissed_task);
     let dismissed = dismissed_res.unwrap_or_default();
-    let cli_records: Vec<BuildRecord> = cli_raw
-        .into_iter()
-        .filter(|r| !dismissed.contains(&r.id))
-        .collect();
+    let cli_records = merge_recent_cli_records(state.recent_cli_build_records(), cli_raw, &dismissed);
     Ok(merge_build_history(&ui_records, &cli_records, MAX_BUILD_HISTORY))
+}
+
+/// Combines just-completed CLI builds (live stream cache, which has steps) with `history.db`
+/// records; the cache wins on the same ID so History never flickers or duplicates.
+fn merge_recent_cli_records(
+    recent: Vec<BuildRecord>,
+    from_history_db: Vec<BuildRecord>,
+    dismissed: &HashSet<String>,
+) -> Vec<BuildRecord> {
+    let mut seen: HashSet<String> = HashSet::new();
+    recent
+        .into_iter()
+        .chain(from_history_db)
+        .filter(|r| !dismissed.contains(&r.id) && seen.insert(r.id.clone()))
+        .collect()
 }
 
 #[tauri::command]
@@ -52,7 +65,11 @@ pub async fn get_build_logs(
     state: State<'_, AppState>,
     build_id: String,
 ) -> KeelResult<Vec<String>> {
-    if let Some((_, logs)) = state.live_ui_build_details(&build_id) {
+    if let Some((_, logs)) = state
+        .live_ui_build_details(&build_id)
+        .or_else(|| state.live_cli_build_details(&build_id))
+        .or_else(|| state.recent_cli_build_details(&build_id))
+    {
         return Ok(logs);
     }
     let logs = state.build_logs.read().await;
@@ -64,16 +81,23 @@ pub async fn get_build_details(
     state: State<'_, AppState>,
     build_id: String,
 ) -> KeelResult<BuildDetailsResponse> {
-    if let Some((steps, logs)) = state.live_ui_build_details(&build_id) {
+    if let Some((steps, logs)) = state
+        .live_ui_build_details(&build_id)
+        .or_else(|| state.live_cli_build_details(&build_id))
+    {
         return Ok(BuildDetailsResponse { steps, logs });
+    }
+    if let Some((steps, logs)) = state.recent_cli_build_details(&build_id) {
+        if !steps.is_empty() || !logs.is_empty() {
+            return Ok(BuildDetailsResponse { steps, logs });
+        }
     }
     let ui_steps = {
         let history = state.build_history.read().await;
         history
             .iter()
             .find(|r| r.id == build_id)
-            .map(|r| r.steps.clone())
-            .unwrap_or_default()
+            .map_or_default(|r| r.steps.clone())
     };
     let ui_logs = {
         let logs = state.build_logs.read().await;
@@ -126,6 +150,26 @@ pub async fn list_active_builds(state: State<'_, AppState>) -> KeelResult<Vec<Ac
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
 
+    // Live gRPC path (TKT-KEEL-86): CLI builds pushed by BuildKit `ListenBuildHistory` + `Status`.
+    for (record, recent_logs, last_activity_at) in state.snapshot_live_cli_builds(4) {
+        if active.iter().any(|a| is_same_build_window(&a.record, &record)) {
+            continue;
+        }
+        let stale = is_cli_build_stale(record.started_at, Some(last_activity_at), now_secs);
+        active.push(ActiveBuildEntry {
+            record,
+            can_cancel: false,
+            stale,
+            recent_logs,
+            last_activity_at,
+        });
+    }
+    if state.is_buildkit_stream_connected() {
+        active.sort_by_key(|a| std::cmp::Reverse(a.record.started_at));
+        return Ok(active);
+    }
+
+    // Fallback (stream unavailable): poll BuildKit's `history.db` through `wsl.exe`.
     let data_dir = state.data_dir.clone();
     let dismissed_task = tokio::task::spawn_blocking(move || load_dismissed_cli_builds(&data_dir));
     let (cli_entries, dismissed_res) = tokio::join!(fetch_buildkit_cli_entries(), dismissed_task);
@@ -135,10 +179,10 @@ pub async fn list_active_builds(state: State<'_, AppState>) -> KeelResult<Vec<Ac
         if entry.record.status != BuildStatus::Running || dismissed.contains(&entry.record.id) {
             continue;
         }
-        let matches_ui_active = active
-            .iter()
-            .any(|a| a.record.tag == entry.record.tag && a.record.started_at.abs_diff(entry.record.started_at) <= 5);
-        if matches_ui_active {
+        let already_listed = active.iter().any(|a| {
+            a.record.id == entry.record.id || is_same_build_window(&a.record, &entry.record)
+        });
+        if already_listed {
             continue;
         }
 
@@ -174,7 +218,7 @@ pub async fn list_active_builds(state: State<'_, AppState>) -> KeelResult<Vec<Ac
         });
     }
 
-    active.sort_by(|a, b| b.record.started_at.cmp(&a.record.started_at));
+    active.sort_by_key(|a| std::cmp::Reverse(a.record.started_at));
     Ok(active)
 }
 
@@ -232,6 +276,7 @@ pub async fn delete_builds(
         .filter(|id| !removed_ui_ids.contains(*id))
         .cloned()
         .collect();
+    state.forget_recent_cli_builds(&cli_dismiss_ids);
     let persist_ui = !removed_ui_ids.is_empty();
     let data_dir = state.data_dir.clone();
 
@@ -286,6 +331,7 @@ pub async fn start_image_build(
         total_steps: Some(0),
     };
     state.register_live_ui_build(initial_record, cancel_token.clone());
+    emit_active_builds_changed(&app, "started", Some(build_id.clone()), Some("ui"), None);
 
     let app_for_progress = app.clone();
     let (record, logs) = run_image_build_with_cancel(
@@ -303,6 +349,7 @@ pub async fn start_image_build(
     .await;
 
     state.finish_live_ui_build(&build_id);
+    emit_active_builds_changed(&app, "completed", Some(build_id.clone()), Some("ui"), Some(record.clone()));
 
     let snapshot = record_completed_build(
         &state.build_history,
@@ -449,6 +496,44 @@ mod tests {
         for kept in 5..55 {
             assert!(logs_guard.contains_key(&format!("build-{kept}")));
         }
+    }
+
+    fn cli(id: &str, started_at: i64) -> BuildRecord {
+        BuildRecord {
+            id: id.to_string(),
+            tag: "web:dev".to_string(),
+            context_path: "CLI BuildKit session".to_string(),
+            dockerfile: "Dockerfile".to_string(),
+            status: BuildStatus::Succeeded,
+            started_at,
+            duration_ms: 1_000,
+            steps: Vec::new(),
+            error_message: None,
+            source: Some("cli".to_string()),
+            cached_steps: None,
+            total_steps: None,
+        }
+    }
+
+    #[test]
+    fn recent_cli_cache_wins_over_history_db_and_respects_dismissed() {
+        let mut recent = cli("bk-1", 100);
+        recent.steps = vec![crate::contracts::BuildStep {
+            index: 1,
+            command: "RUN echo hi".to_string(),
+            cached: false,
+            duration_ms: 5,
+            status: BuildStatus::Succeeded,
+        }];
+        let dismissed: HashSet<String> = std::iter::once("bk-gone".to_string()).collect();
+        let merged = merge_recent_cli_records(
+            vec![recent, cli("bk-gone", 90)],
+            vec![cli("bk-1", 100), cli("bk-2", 50)],
+            &dismissed,
+        );
+        let ids: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["bk-1", "bk-2"]);
+        assert_eq!(merged[0].steps.len(), 1, "live cache copy (with steps) is kept");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod builds;
 mod commands;
+mod grpc_stream;
 mod history_db;
 mod networks;
 mod status_blob;
@@ -15,9 +16,13 @@ pub use builds::{
     DockerIgnoreRule, MAX_BUILD_LOG_LINES,
 };
 pub use commands::*;
+pub use grpc_stream::{
+    emit_active_builds_changed, spawn_buildkit_history_watcher, ACTIVE_BUILDS_CHANGED_EVENT,
+    CLI_BUILD_PROGRESS_EVENT,
+};
 pub use history_db::{
-    fetch_buildkit_cli_history, load_persisted_build_history, merge_build_history,
-    parse_buildkit_history_db, persist_build_history_atomic,
+    fetch_buildkit_cli_history, is_same_build_window, load_persisted_build_history,
+    merge_build_history, parse_buildkit_history_db, persist_build_history_atomic,
 };
 pub use networks::{
     check_network_deletable, create_docker_network, is_built_in_network_name, list_docker_networks,
@@ -43,7 +48,7 @@ pub struct BuildDetailsResponse {
     pub logs: Vec<String>,
 }
 
-/// Live active build summary combining UI-started and CLI BuildKit builds.
+/// Live active build summary combining UI-started and CLI `BuildKit` builds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveBuildEntry {
@@ -74,6 +79,37 @@ pub struct BuildProgressEvent {
     pub line: String,
     pub step: Option<BuildStep>,
     pub status: crate::contracts::BuildStatus,
+}
+
+/// Global notification that the set of active builds changed (drives the `Active (N)` badge
+/// and the Sidebar pulse on every page, not only on `/builds`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveBuildsChangedEvent {
+    /// `connected` | `disconnected` | `started` | `completed` | `deleted`.
+    pub reason: String,
+    pub build_id: Option<String>,
+    /// `ui` or `cli` when `build_id` is set.
+    pub source: Option<String>,
+    /// Live UI builds + live CLI builds known to the backend right now.
+    pub active_count: usize,
+    /// `true` while the `BuildKit` `ListenBuildHistory` gRPC stream is open.
+    pub stream_connected: bool,
+    /// Final record for `completed`, so History can show it before `history.db` is re-read.
+    pub record: Option<BuildRecord>,
+}
+
+/// Throttled live progress for a CLI `BuildKit` build (from `Control/Status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliBuildProgressEvent {
+    pub build_id: String,
+    pub steps: Vec<BuildStep>,
+    /// Only the lines produced since the previous event for this build.
+    pub lines: Vec<String>,
+    pub cached_steps: u32,
+    pub total_steps: u32,
+    pub last_activity_at: i64,
 }
 
 /// Summary returned after pruning `BuildKit` cache entries.

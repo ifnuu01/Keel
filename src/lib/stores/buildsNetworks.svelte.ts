@@ -20,6 +20,7 @@ function capBuildLogLines(lines: string[]): string[] {
 import type {
 	BuildKitCacheEntry,
 	BuildRecord,
+	BuildStep,
 	DockerDeltaEvent,
 	NetworkSummary,
 	RegistryProfile
@@ -32,6 +33,44 @@ function isTauriRuntime(): boolean {
 }
 
 const BUILT_IN_NETWORKS = new Set(['bridge', 'host', 'none']);
+
+/** Backend event names for live builds (TKT-KEEL-86). */
+const ACTIVE_BUILDS_CHANGED_EVENT = 'keel://active-builds-changed';
+const CLI_BUILD_PROGRESS_EVENT = 'keel://cli-build-progress';
+/** Only used while the BuildKit gRPC stream is down (history.db fallback via wsl.exe). */
+const ACTIVE_FALLBACK_POLL_MS = 10_000;
+const ACTIVE_RECENT_LOG_TAIL = 4;
+
+/** `keel://active-builds-changed`: global trigger for the `Active (N)` badge + sidebar pulse. */
+export interface ActiveBuildsChangedEvent {
+	reason: 'connected' | 'disconnected' | 'started' | 'completed' | 'deleted';
+	buildId: string | null;
+	source: 'ui' | 'cli' | null;
+	activeCount: number;
+	streamConnected: boolean;
+	record: BuildRecord | null;
+}
+
+/** `keel://cli-build-progress`: throttled live BuildKit `Status` update for one CLI build. */
+export interface CliBuildProgressEvent {
+	buildId: string;
+	steps: BuildStep[];
+	lines: string[];
+	cachedSteps: number;
+	totalSteps: number;
+	lastActivityAt: number;
+}
+
+function upsertStep(steps: BuildStep[], step: BuildStep): BuildStep[] {
+	const next = [...steps];
+	const pos = next.findIndex((s) => s.index === step.index);
+	if (pos >= 0) {
+		next[pos] = step;
+	} else {
+		next.push(step);
+	}
+	return next;
+}
 
 export function validateCidrClient(cidr: string): string | null {
 	const trimmed = cidr.trim();
@@ -337,6 +376,9 @@ class BuildsNetworksStore {
 	hasLoadedRegistries = $state<boolean>(false);
 	savingRegistry = $state<boolean>(false);
 
+	/** `true` while the backend BuildKit `ListenBuildHistory` gRPC stream is open. */
+	buildStreamConnected = $state<boolean>(false);
+
 	lastBuildsError = $state<string | null>(null);
 	lastNetworksError = $state<string | null>(null);
 
@@ -346,6 +388,8 @@ class BuildsNetworksStore {
 	private logFlushHandle: ReturnType<typeof requestAnimationFrame> | ReturnType<typeof setTimeout> | null =
 		null;
 	private logFlushUsesRaf = false;
+	/** Set while `startImageBuild` is in flight so the new UI build gets auto-selected. */
+	private pendingUiBuildSelect = false;
 
 	selectedBuild = $derived<BuildRecord | null>(
 		this.activeBuilds.find((b) => b.id === this.selectedBuildId) ??
@@ -474,6 +518,142 @@ class BuildsNetworksStore {
 			this.logFlushUsesRaf = false;
 			this.logFlushHandle = setTimeout(this.flushPendingBuildLogs, 16);
 		}
+	}
+
+	private queueBuildLogLines(buildId: string, lines: string[]): void {
+		if (lines.length === 0) return;
+		const queue = this.pendingLogBatches.get(buildId);
+		if (queue) {
+			queue.push(...lines);
+			if (queue.length > MAX_BUILD_LOG_RING) {
+				queue.splice(0, queue.length - MAX_BUILD_LOG_RING);
+			}
+		} else {
+			this.pendingLogBatches.set(buildId, capBuildLogLines([...lines]));
+		}
+		this.scheduleLogFlush();
+	}
+
+	/** Selects a freshly started UI build so the Steps | Logs drawer follows it live. */
+	private claimPendingUiBuild(buildId: string): void {
+		if (!this.pendingUiBuildSelect) return;
+		if (this.builds.some((b) => b.id === buildId)) return;
+		this.pendingUiBuildSelect = false;
+		this.selectedBuildId = buildId;
+	}
+
+	/** Applies a live CLI `Status` update; returns `false` when the build is not listed yet. */
+	private applyCliBuildProgress(payload: CliBuildProgressEvent): boolean {
+		this.queueBuildLogLines(payload.buildId, payload.lines);
+		const idx = this.activeBuilds.findIndex((b) => b.id === payload.buildId);
+		if (idx < 0) return false;
+		const target = this.activeBuilds[idx]!;
+		const next = [...this.activeBuilds];
+		next[idx] = {
+			...target,
+			steps: payload.steps.length > 0 ? payload.steps : target.steps,
+			cachedSteps: payload.cachedSteps,
+			totalSteps: payload.totalSteps,
+			lastActivityAt: payload.lastActivityAt,
+			stale: false,
+			recentLogs:
+				payload.lines.length > 0
+					? [...target.recentLogs, ...payload.lines].slice(-ACTIVE_RECENT_LOG_TAIL)
+					: target.recentLogs
+		};
+		this.activeBuilds = next;
+		return true;
+	}
+
+	/** Moves a finished build out of Active and (for CLI) straight into History. */
+	private applyBuildCompleted(payload: ActiveBuildsChangedEvent): void {
+		const id = payload.buildId;
+		if (!id) return;
+		this.activeBuilds = this.activeBuilds.filter((b) => b.id !== id);
+		if (payload.source !== 'cli' || !payload.record) return;
+		const existing = this.builds.find((b) => b.id === id);
+		const steps = payload.record.steps.length > 0 ? payload.record.steps : (existing?.steps ?? []);
+		this.builds = [{ ...payload.record, steps }, ...this.builds.filter((b) => b.id !== id)];
+		this.loadedDetailsIds.delete(id);
+		if (this.selectedBuildId === id) {
+			void this.hydrateBuildDetails(id);
+		}
+	}
+
+	/**
+	 * Global (layout-level) live-build subscription: keeps `activeBuilds` (badge + sidebar pulse)
+	 * current on every page, event-driven while the BuildKit gRPC stream is up and with a slow
+	 * `history.db` poll only while it is down.
+	 */
+	subscribeActiveBuildsGlobal(): () => void {
+		if (!isTauriRuntime()) return () => {};
+		let disposed = false;
+		const unlisteners: UnlistenFn[] = [];
+		let activeTimer: ReturnType<typeof setTimeout> | null = null;
+		let historyTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const scheduleActiveRefresh = (): void => {
+			if (activeTimer) return;
+			activeTimer = setTimeout(() => {
+				activeTimer = null;
+				if (!disposed) void this.loadActiveBuilds();
+			}, 120);
+		};
+		const scheduleHistoryRefresh = (): void => {
+			if (historyTimer) clearTimeout(historyTimer);
+			historyTimer = setTimeout(() => {
+				historyTimer = null;
+				if (!disposed && this.hasLoadedBuilds) void this.loadBuildsAndCache();
+			}, 400);
+		};
+		const track = (pending: Promise<UnlistenFn>): void => {
+			void pending
+				.then((fn) => {
+					if (disposed) {
+						fn();
+					} else {
+						unlisteners.push(fn);
+					}
+				})
+				.catch(() => {});
+		};
+
+		track(
+			listen<ActiveBuildsChangedEvent>(ACTIVE_BUILDS_CHANGED_EVENT, (event) => {
+				if (disposed) return;
+				const payload = event.payload;
+				this.buildStreamConnected = payload.streamConnected;
+				if (payload.reason === 'started' && payload.source === 'ui' && payload.buildId) {
+					this.claimPendingUiBuild(payload.buildId);
+				}
+				if (payload.reason === 'completed') {
+					this.applyBuildCompleted(payload);
+					if (payload.source === 'cli') scheduleHistoryRefresh();
+				}
+				scheduleActiveRefresh();
+			})
+		);
+		track(
+			listen<CliBuildProgressEvent>(CLI_BUILD_PROGRESS_EVENT, (event) => {
+				if (disposed) return;
+				if (!this.applyCliBuildProgress(event.payload)) scheduleActiveRefresh();
+			})
+		);
+
+		void this.loadActiveBuilds();
+		const fallbackPoll = setInterval(() => {
+			if (disposed || this.buildStreamConnected || engineStore.engineState !== 'running') return;
+			void this.loadActiveBuilds();
+		}, ACTIVE_FALLBACK_POLL_MS);
+
+		return () => {
+			disposed = true;
+			if (activeTimer) clearTimeout(activeTimer);
+			if (historyTimer) clearTimeout(historyTimer);
+			clearInterval(fallbackPoll);
+			for (const fn of unlisteners) fn();
+			unlisteners.length = 0;
+		};
 	}
 
 	private cancelScheduledLogFlush(): void {
@@ -702,6 +882,7 @@ class BuildsNetworksStore {
 			deltaTimer = setTimeout(() => {
 				if (!disposed) {
 					void this.loadBuildsAndCache();
+					void this.loadActiveBuilds();
 				}
 			}, 450);
 		})
@@ -717,29 +898,36 @@ class BuildsNetworksStore {
 		void listen<BuildProgressEvent>('keel://build-progress', (event) => {
 			if (disposed) return;
 			const payload = event.payload;
-			const queue = this.pendingLogBatches.get(payload.buildId);
-			if (queue) {
-				queue.push(payload.line);
-			} else {
-				this.pendingLogBatches.set(payload.buildId, [payload.line]);
+			this.claimPendingUiBuild(payload.buildId);
+			if (payload.line) {
+				this.queueBuildLogLines(payload.buildId, [payload.line]);
 			}
-			this.scheduleLogFlush();
 
-			if (payload.step) {
+			const step = payload.step;
+			if (step) {
+				const activeIdx = this.activeBuilds.findIndex((b) => b.id === payload.buildId);
+				if (activeIdx >= 0) {
+					const target = this.activeBuilds[activeIdx]!;
+					const steps = upsertStep(target.steps, step);
+					const nextActive = [...this.activeBuilds];
+					nextActive[activeIdx] = {
+						...target,
+						status: payload.status,
+						steps,
+						cachedSteps: steps.filter((s) => s.cached).length,
+						totalSteps: steps.length,
+						lastActivityAt: Math.floor(Date.now() / 1000)
+					};
+					this.activeBuilds = nextActive;
+				}
+
 				const idx = this.builds.findIndex((b) => b.id === payload.buildId);
 				if (idx >= 0) {
 					const target = this.builds[idx]!;
-					const nextSteps = [...target.steps];
-					const stepPos = nextSteps.findIndex((s) => s.index === payload.step!.index);
-					if (stepPos >= 0) {
-						nextSteps[stepPos] = payload.step;
-					} else {
-						nextSteps.push(payload.step);
-					}
 					const updated: BuildRecord = {
 						...target,
 						status: payload.status,
-						steps: nextSteps
+						steps: upsertStep(target.steps, step)
 					};
 					const nextBuilds = [...this.builds];
 					nextBuilds[idx] = updated;
@@ -837,7 +1025,9 @@ class BuildsNetworksStore {
 				return record;
 			}
 
+			this.pendingUiBuildSelect = true;
 			const record = await keelClient.startImageBuild(spec);
+			this.pendingUiBuildSelect = false;
 			this.activeBuilds = this.activeBuilds.filter((b) => b.id !== record.id);
 			this.builds = [record, ...this.builds.filter((b) => b.id !== record.id)];
 			this.selectedBuildId = record.id;
@@ -884,6 +1074,7 @@ class BuildsNetworksStore {
 			});
 			return null;
 		} finally {
+			this.pendingUiBuildSelect = false;
 			this.building = false;
 		}
 	}
