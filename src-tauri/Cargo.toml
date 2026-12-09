@@ -37,6 +37,9 @@ mongodb = "3.2"
 uuid = { version = "1", features = ["v4"] }
 keyring = { version = "3", features = ["windows-native"] }
 tar = "0.4"
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

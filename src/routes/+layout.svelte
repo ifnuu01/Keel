@@ -10,6 +10,7 @@
 	import ToastHost from '$lib/components/shared/ToastHost.svelte';
 	import { keelClient } from '$lib/ipc/client';
 	import type { WslStatus } from '$lib/ipc/contracts';
+	import { buildsNetworksStore } from '$lib/stores/buildsNetworks.svelte';
 	import { engineStore } from '$lib/stores/engine.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
 	import { themeStore } from '$lib/stores/theme.svelte';
@@ -130,6 +131,8 @@
 		const cleanupTheme = themeStore.init();
 		navStore.initSidebar();
 		const cleanupEngine = engineStore.startPolling(5000);
+		// Live CLI/UI builds drive the sidebar pulse + `Active (N)` badge on every page.
+		const cleanupActiveBuilds = buildsNetworksStore.subscribeActiveBuildsGlobal();
 		void evaluateFirstRunOnboarding();
 		void checkUpdatesOnStartup();
 
@@ -168,6 +171,7 @@
 			window.removeEventListener('keydown', onKeyDown);
 			cleanupTheme();
 			cleanupEngine();
+			cleanupActiveBuilds();
 		};
 	});
 </script>

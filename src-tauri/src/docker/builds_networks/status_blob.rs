@@ -5,7 +5,7 @@ use super::history_db::{
 use super::BuildDetailsResponse;
 use crate::config::write_string_atomic;
 use crate::contracts::{BuildStatus, BuildStep};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -13,6 +13,7 @@ const BUILDKIT_CONTENT_BLOB_DIR: &str = "/var/lib/docker/buildkit/content/blobs/
 const DISMISSED_CLI_BUILDS_FILE: &str = "dismissed_cli_builds.json";
 const MAX_STATUS_BLOB_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 1_000;
+const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 const MAX_DISMISSED_CLI_BUILDS: usize = 500;
 const STALE_BUILD_SECS: i64 = 30 * 60;
 
@@ -26,7 +27,7 @@ struct RawVertex {
     error: String,
 }
 
-/// Validates a `sha256:<64-hex>` BuildKit content digest and returns the lowercase hex string.
+/// Validates a `sha256:<64-hex>` `BuildKit` content digest and returns the lowercase hex string.
 pub fn validate_sha256_digest(digest: &str) -> Option<String> {
     let hex = digest.trim().strip_prefix("sha256:")?;
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -135,23 +136,204 @@ fn merge_vertex(existing: &mut RawVertex, incoming: RawVertex) {
     }
 }
 
-/// Decodes a length-prefixed BuildKit `status.v0` blob into chronological steps and stdout/stderr logs.
+/// Incremental decoder for `BuildKit` `StatusResponse` messages.
+///
+/// Shared by the finalized `status.v0` content blob (History) and the live
+/// `moby.buildkit.v1.Control/Status` gRPC stream (Active). Logs are kept in a bounded
+/// ring of [`MAX_LOG_LINES`] lines, so a chatty build (`npm ci`, `cargo build`) keeps
+/// memory flat and the newest output (usually the error) is never dropped.
+#[derive(Default)]
+pub(super) struct StatusAccumulator {
+    vertices: HashMap<String, RawVertex>,
+    vertex_seq: usize,
+    pending_by_vertex: HashMap<String, String>,
+    buffer_order: Vec<String>,
+    logs: VecDeque<String>,
+    total_lines: u64,
+}
+
+impl StatusAccumulator {
+    /// Applies one protobuf-encoded `StatusResponse` (vertexes = 1, logs = 3).
+    pub(super) fn apply_status_response(&mut self, frame: &[u8]) {
+        let mut pb_idx = 0usize;
+        while let Some((fn_num, field)) = next_pb_field(frame, &mut pb_idx) {
+            let PbField::Bytes(bytes) = field else {
+                continue;
+            };
+            match fn_num {
+                1 => self.apply_vertex(bytes),
+                3 => self.apply_vertex_log(bytes),
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_vertex(&mut self, bytes: &[u8]) {
+        let (mut digest, mut vertex) = decode_vertex(bytes);
+        if digest.is_empty() {
+            digest = format!("__anon_{}", self.vertex_seq);
+        }
+        if let Some(existing) = self.vertices.get_mut(&digest) {
+            merge_vertex(existing, vertex);
+        } else {
+            vertex.order = self.vertex_seq;
+            self.vertex_seq = self.vertex_seq.saturating_add(1);
+            self.vertices.insert(digest, vertex);
+        }
+    }
+
+    fn apply_vertex_log(&mut self, bytes: &[u8]) {
+        let (vertex_digest, chunk) = decode_vertex_log(bytes);
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.pending_by_vertex.contains_key(&vertex_digest) {
+            self.buffer_order.push(vertex_digest.clone());
+        }
+        let text = String::from_utf8_lossy(chunk).replace("\r\n", "\n");
+        let mut ready: Vec<String> = Vec::new();
+        {
+            let buf = self.pending_by_vertex.entry(vertex_digest).or_default();
+            buf.push_str(&text);
+            while let Some(nl_pos) = buf.find('\n') {
+                ready.push(buf.drain(..=nl_pos).collect());
+            }
+            // A `\r` progress bar without newline must not grow unbounded.
+            if buf.len() > MAX_PENDING_LINE_BYTES {
+                ready.push(std::mem::take(buf));
+            }
+        }
+        for line_raw in ready {
+            if let Some(cleaned) = sanitize_log_line(line_raw.trim_end_matches('\n')) {
+                self.push_line(cleaned);
+            }
+        }
+    }
+
+    fn push_line(&mut self, line: String) {
+        if self.logs.len() >= MAX_LOG_LINES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
+        self.total_lines = self.total_lines.saturating_add(1);
+    }
+
+    fn ordered_vertices(&self) -> Vec<&RawVertex> {
+        let mut ordered: Vec<&RawVertex> =
+            self.vertices.values().filter(|v| !v.name.is_empty()).collect();
+        ordered.sort_by_key(|v| {
+            (
+                v.started_ms.unwrap_or(i64::MAX),
+                v.completed_ms.unwrap_or(i64::MAX),
+                v.order,
+            )
+        });
+        ordered
+    }
+
+    /// Returns the chronological step list for the vertices seen so far.
+    pub(super) fn steps(&self) -> Vec<BuildStep> {
+        self.ordered_vertices()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let duration_ms = match (v.started_ms, v.completed_ms) {
+                    (Some(s), Some(e)) if e >= s => u64::try_from(e - s).unwrap_or(0),
+                    _ => 0,
+                };
+                let status = if !v.error.is_empty() {
+                    BuildStatus::Failed
+                } else if v.completed_ms.is_some() || v.cached {
+                    BuildStatus::Succeeded
+                } else {
+                    BuildStatus::Running
+                };
+                BuildStep {
+                    index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                    command: v.name.clone(),
+                    cached: v.cached,
+                    duration_ms,
+                    status,
+                }
+            })
+            .collect()
+    }
+
+    /// Latest vertex start/completion timestamp in Unix seconds.
+    pub(super) fn max_vertex_secs(&self) -> Option<i64> {
+        self.vertices
+            .values()
+            .flat_map(|v| [v.started_ms, v.completed_ms])
+            .flatten()
+            .max()
+            .map(|ms| ms.div_euclid(1000))
+    }
+
+    /// Monotonic count of every log line ever accepted (including ones rotated out).
+    pub(super) fn total_lines(&self) -> u64 {
+        self.total_lines
+    }
+
+    /// Returns the lines accepted after `emitted_total`, bounded by what the ring still holds.
+    pub(super) fn lines_since(&self, emitted_total: u64) -> Vec<String> {
+        let fresh = self.total_lines.saturating_sub(emitted_total);
+        let take = usize::try_from(fresh).unwrap_or(usize::MAX).min(self.logs.len());
+        self.logs
+            .iter()
+            .skip(self.logs.len() - take)
+            .cloned()
+            .collect()
+    }
+
+    /// Flushes partial (newline-less) lines and appends vertex errors not already logged.
+    pub(super) fn flush_pending(&mut self) {
+        for key in std::mem::take(&mut self.buffer_order) {
+            if let Some(rem) = self.pending_by_vertex.remove(&key) {
+                if let Some(cleaned) = sanitize_log_line(&rem) {
+                    self.push_line(cleaned);
+                }
+            }
+        }
+        let errors: Vec<String> = self
+            .ordered_vertices()
+            .into_iter()
+            .filter(|v| !v.error.is_empty())
+            .map(|v| v.error.clone())
+            .collect();
+        for err in errors {
+            if !self.logs.iter().any(|l| l.contains(&err)) {
+                self.push_line(format!("ERROR: {err}"));
+            }
+        }
+    }
+
+    /// Finalizes into steps + logs + latest vertex activity (Unix seconds).
+    pub(super) fn into_details(mut self) -> (BuildDetailsResponse, Option<i64>) {
+        self.flush_pending();
+        let steps = self.steps();
+        let activity = self.max_vertex_secs();
+        (
+            BuildDetailsResponse {
+                steps,
+                logs: Vec::from(self.logs),
+            },
+            activity,
+        )
+    }
+}
+
+/// Decodes a length-prefixed `BuildKit` `status.v0` blob into chronological steps and stdout/stderr logs.
 pub fn decode_status_blob(raw: &[u8]) -> BuildDetailsResponse {
     decode_status_blob_with_activity(raw).0
 }
 
-/// Decodes a BuildKit `status.v0` blob and also returns the latest vertex timestamp (Unix seconds).
+/// Decodes a `BuildKit` `status.v0` blob and also returns the latest vertex timestamp (Unix seconds).
 pub fn decode_status_blob_with_activity(raw: &[u8]) -> (BuildDetailsResponse, Option<i64>) {
     if raw.len() > MAX_STATUS_BLOB_BYTES {
         return (BuildDetailsResponse::default(), None);
     }
 
-    let mut vertices: HashMap<String, RawVertex> = HashMap::new();
-    let mut vertex_seq: usize = 0;
-    let mut pending_by_vertex: HashMap<String, String> = HashMap::new();
-    let mut buffer_order: Vec<String> = Vec::new();
-    let mut logs: Vec<String> = Vec::new();
-
+    let mut acc = StatusAccumulator::default();
     let mut offset = 0usize;
     while let Some(frame_len_u32) = read_u32_le(raw, offset) {
         let Some(frame_start) = offset.checked_add(4) else {
@@ -167,126 +349,12 @@ pub fn decode_status_blob_with_activity(raw: &[u8]) -> (BuildDetailsResponse, Op
             break;
         };
         offset = frame_end;
-
-        let mut pb_idx = 0usize;
-        while let Some((fn_num, field)) = next_pb_field(frame, &mut pb_idx) {
-            let PbField::Bytes(bytes) = field else {
-                continue;
-            };
-            match fn_num {
-                1 => {
-                    let (mut digest, mut vertex) = decode_vertex(bytes);
-                    if digest.is_empty() {
-                        digest = format!("__anon_{vertex_seq}");
-                    }
-                    if let Some(existing) = vertices.get_mut(&digest) {
-                        merge_vertex(existing, vertex);
-                    } else {
-                        vertex.order = vertex_seq;
-                        vertex_seq = vertex_seq.saturating_add(1);
-                        vertices.insert(digest, vertex);
-                    }
-                }
-                3 => {
-                    let (vertex_digest, chunk) = decode_vertex_log(bytes);
-                    if chunk.is_empty() || logs.len() >= MAX_LOG_LINES {
-                        continue;
-                    }
-                    if !pending_by_vertex.contains_key(&vertex_digest) {
-                        buffer_order.push(vertex_digest.clone());
-                    }
-                    let buf = pending_by_vertex.entry(vertex_digest).or_default();
-                    let text = String::from_utf8_lossy(chunk).replace("\r\n", "\n");
-                    buf.push_str(&text);
-
-                    while let Some(nl_pos) = buf.find('\n') {
-                        let line_raw: String = buf.drain(..=nl_pos).collect();
-                        let line_body = line_raw.trim_end_matches('\n');
-                        if let Some(cleaned) = sanitize_log_line(line_body) {
-                            if logs.len() < MAX_LOG_LINES {
-                                logs.push(cleaned);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        acc.apply_status_response(frame);
     }
-
-    for key in buffer_order {
-        if logs.len() >= MAX_LOG_LINES {
-            break;
-        }
-        if let Some(rem) = pending_by_vertex.remove(&key) {
-            if let Some(cleaned) = sanitize_log_line(&rem) {
-                logs.push(cleaned);
-            }
-        }
-    }
-
-    let mut ordered_vertices: Vec<RawVertex> = vertices
-        .into_values()
-        .filter(|v| !v.name.is_empty())
-        .collect();
-    ordered_vertices.sort_by_key(|v| {
-        (
-            v.started_ms.unwrap_or(i64::MAX),
-            v.completed_ms.unwrap_or(i64::MAX),
-            v.order,
-        )
-    });
-
-    let mut max_vertex_ms: Option<i64> = None;
-    for v in &ordered_vertices {
-        for ts in [v.started_ms, v.completed_ms].into_iter().flatten() {
-            max_vertex_ms = Some(max_vertex_ms.map_or(ts, |prev| prev.max(ts)));
-        }
-    }
-
-    let mut vertex_errors: Vec<String> = Vec::new();
-    let steps: Vec<BuildStep> = ordered_vertices
-        .into_iter()
-        .enumerate()
-        .map(|(idx, v)| {
-            let duration_ms = match (v.started_ms, v.completed_ms) {
-                (Some(s), Some(e)) if e >= s => u64::try_from(e - s).unwrap_or(0),
-                _ => 0,
-            };
-            let status = if !v.error.is_empty() {
-                vertex_errors.push(v.error);
-                BuildStatus::Failed
-            } else if v.completed_ms.is_some() || v.cached {
-                BuildStatus::Succeeded
-            } else {
-                BuildStatus::Running
-            };
-            BuildStep {
-                index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
-                command: v.name,
-                cached: v.cached,
-                duration_ms,
-                status,
-            }
-        })
-        .collect();
-
-    for err in vertex_errors {
-        if logs.len() >= MAX_LOG_LINES {
-            break;
-        }
-        if !logs.iter().any(|l| l.contains(&err)) {
-            logs.push(format!("ERROR: {err}"));
-        }
-    }
-
-    (
-        BuildDetailsResponse { steps, logs },
-        max_vertex_ms.map(|ms| ms.div_euclid(1000)),
-    )
+    acc.into_details()
 }
 
-/// Returns `true` if a running CLI BuildKit build has seen no vertex activity for at least 30 minutes.
+/// Returns `true` if a running CLI `BuildKit` build has seen no vertex activity for at least 30 minutes.
 pub fn is_cli_build_stale(started_at: i64, last_vertex_secs: Option<i64>, now_secs: i64) -> bool {
     let last = last_vertex_secs.unwrap_or(started_at).max(started_at);
     now_secs.saturating_sub(last) >= STALE_BUILD_SECS
@@ -307,7 +375,7 @@ pub async fn fetch_status_blob_details(digest: &str) -> (BuildDetailsResponse, O
         .unwrap_or_default()
 }
 
-/// Fetches and decodes `BuildDetailsResponse` from `keel-wsl` BuildKit content blobs for a CLI build ID.
+/// Fetches and decodes `BuildDetailsResponse` from `keel-wsl` `BuildKit` content blobs for a CLI build ID.
 pub async fn fetch_cli_build_details(build_id: &str) -> BuildDetailsResponse {
     let Some(digest) = fetch_buildkit_status_digest(build_id).await else {
         return BuildDetailsResponse::default();
@@ -336,7 +404,7 @@ fn load_dismissed_cli_build_list(data_dir: &str) -> Vec<String> {
     }
 }
 
-/// Loads dismissed BuildKit CLI build IDs from `%LOCALAPPDATA%\Keel\dismissed_cli_builds.json`.
+/// Loads dismissed `BuildKit` CLI build IDs from `%LOCALAPPDATA%\Keel\dismissed_cli_builds.json`.
 pub fn load_dismissed_cli_builds(data_dir: &str) -> HashSet<String> {
     load_dismissed_cli_build_list(data_dir)
         .into_iter()
@@ -377,6 +445,7 @@ pub fn record_dismissed_cli_builds(data_dir: &str, ids: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
         while v >= 0x80 {
@@ -480,6 +549,81 @@ mod tests {
                 "ERROR: exit code: 134".to_string(),
             ]
         );
+    }
+
+    fn status_log_frame(vertex: &[u8], msg: &[u8]) -> Vec<u8> {
+        let mut log = Vec::new();
+        encode_pb_bytes(1, vertex, &mut log);
+        encode_pb_bytes(4, msg, &mut log);
+        let mut frame = Vec::new();
+        encode_pb_bytes(3, &log, &mut frame);
+        frame
+    }
+
+    #[test]
+    fn live_status_accumulator_merges_vertices_and_streams_new_lines_incrementally() {
+        let mut acc = StatusAccumulator::default();
+
+        let mut v_running = Vec::new();
+        encode_pb_bytes(1, b"vtx-a", &mut v_running);
+        encode_pb_bytes(3, b"[2/3] RUN sleep 3 && echo step1", &mut v_running);
+        encode_pb_bytes(5, &encode_ts(200, 0), &mut v_running);
+        let mut frame = Vec::new();
+        encode_pb_bytes(1, &v_running, &mut frame);
+        acc.apply_status_response(&frame);
+
+        let steps = acc.steps();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, BuildStatus::Running);
+
+        acc.apply_status_response(&status_log_frame(b"vtx-a", b"step1\npartial"));
+        assert_eq!(acc.lines_since(0), vec!["step1".to_string()]);
+        let emitted = acc.total_lines();
+
+        acc.apply_status_response(&status_log_frame(b"vtx-a", b" done\n"));
+        assert_eq!(acc.lines_since(emitted), vec!["partial done".to_string()]);
+
+        let mut v_done = Vec::new();
+        encode_pb_bytes(1, b"vtx-a", &mut v_done);
+        encode_pb_bytes(6, &encode_ts(203, 0), &mut v_done);
+        let mut frame_done = Vec::new();
+        encode_pb_bytes(1, &v_done, &mut frame_done);
+        acc.apply_status_response(&frame_done);
+
+        let steps = acc.steps();
+        assert_eq!(steps.len(), 1, "same digest must merge, not duplicate");
+        assert_eq!(steps[0].status, BuildStatus::Succeeded);
+        assert_eq!(steps[0].duration_ms, 3_000);
+        assert_eq!(acc.max_vertex_secs(), Some(203));
+    }
+
+    #[test]
+    fn live_status_ring_caps_at_1000_lines_and_sanitizes_ansi_and_carriage_returns() {
+        let mut acc = StatusAccumulator::default();
+        let mut chunk = String::new();
+        for i in 0..1_500 {
+            let _ = writeln!(chunk, "\x1b[33mline-{i}\x1b[0m");
+        }
+        acc.apply_status_response(&status_log_frame(b"vtx-npm", chunk.as_bytes()));
+        acc.apply_status_response(&status_log_frame(b"vtx-npm", b"10%\r50%\r100% done\n"));
+
+        assert_eq!(acc.total_lines(), 1_501);
+        let (details, _) = acc.into_details();
+        assert_eq!(details.logs.len(), MAX_LOG_LINES);
+        assert_eq!(details.logs.first().map(String::as_str), Some("line-501"));
+        assert_eq!(details.logs.last().map(String::as_str), Some("100% done"));
+        assert!(details.logs.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn unterminated_progress_output_is_bounded_and_flushed() {
+        let mut acc = StatusAccumulator::default();
+        let big = "x".repeat(MAX_PENDING_LINE_BYTES + 10);
+        acc.apply_status_response(&status_log_frame(b"vtx-big", big.as_bytes()));
+        assert_eq!(acc.total_lines(), 1);
+        acc.apply_status_response(&status_log_frame(b"vtx-big", b"tail-without-newline"));
+        let (details, _) = acc.into_details();
+        assert_eq!(details.logs.last().map(String::as_str), Some("tail-without-newline"));
     }
 
     #[test]
