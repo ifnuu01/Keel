@@ -140,6 +140,7 @@ pub struct AppState {
     buildkit_watcher_token: Mutex<Option<CancellationToken>>,
     buildkit_watcher_generation: AtomicU64,
     buildkit_stream_connected: AtomicBool,
+    disk_usage_dirty: AtomicBool,
 }
 
 impl AppState {
@@ -189,6 +190,7 @@ impl AppState {
             buildkit_watcher_token: Mutex::new(None),
             buildkit_watcher_generation: AtomicU64::new(0),
             buildkit_stream_connected: AtomicBool::new(false),
+            disk_usage_dirty: AtomicBool::new(false),
         }
     }
 
@@ -247,6 +249,22 @@ impl AppState {
 
     pub fn mark_quitting(&self) {
         self.quitting.store(true, Ordering::Release);
+    }
+
+    /// Marks the cached `Docker` `/system/df` disk usage probe as stale so the next
+    /// telemetry tick refreshes it immediately instead of waiting for the 60-second interval.
+    pub fn mark_disk_usage_dirty(&self) {
+        self.disk_usage_dirty.store(true, Ordering::Release);
+    }
+
+    /// Consumes and clears the pending disk usage dirty flag.
+    pub fn take_disk_usage_dirty(&self) -> bool {
+        self.disk_usage_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Exposes the `AtomicBool` dirty flag for the background telemetry sampler loop.
+    pub fn disk_usage_dirty_flag(&self) -> &AtomicBool {
+        &self.disk_usage_dirty
     }
 
     /// Marks an image build as in flight and returns an RAII guard that decrements on drop.
@@ -319,11 +337,12 @@ impl AppState {
         }
     }
 
-    /// Removes a finished UI build from live tracking.
+    /// Removes a finished UI build from live tracking and marks disk usage dirty.
     pub fn finish_live_ui_build(&self, build_id: &str) {
         if let Ok(mut guard) = self.live_ui_builds.lock() {
             guard.remove(build_id);
         }
+        self.mark_disk_usage_dirty();
     }
 
     /// Cancels an active UI build via its [`CancellationToken`]; returns `false` if not found.
@@ -528,6 +547,7 @@ impl AppState {
             recent.push_front(done);
             recent.truncate(MAX_RECENT_CLI_BUILDS);
         }
+        self.mark_disk_usage_dirty();
         Some(record)
     }
 
@@ -747,6 +767,7 @@ impl AppState {
                             let mut guard = post_state.docker_client.write().await;
                             *guard = Some(client.clone());
                         }
+                        post_state.mark_disk_usage_dirty();
                         if app_post.get_webview_window("main").is_some() {
                             post_state.start_docker_event_bridge(app_post.clone());
                         }
@@ -994,6 +1015,9 @@ impl AppState {
                     msg = rx.recv() => {
                         match msg {
                             Ok(delta) => {
+                                if crate::telemetry::is_disk_mutating_docker_event(&delta) {
+                                    app.state::<AppState>().mark_disk_usage_dirty();
+                                }
                                 if let Some(window) = app.get_webview_window("main") {
                                     if let Err(err) = window.emit(DOCKER_DELTA_EVENT_NAME, &delta) {
                                         warn!(error = %err, "Failed to emit DockerDeltaEvent to main window");
@@ -1004,6 +1028,7 @@ impl AppState {
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                 debug!(skipped, "DockerDeltaEvent receiver lagged");
+                                app.state::<AppState>().mark_disk_usage_dirty();
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                 break;
@@ -1334,5 +1359,17 @@ mod tests {
 
         state.finish_live_ui_build("ui-bld-1");
         assert!(state.live_ui_build_details("ui-bld-1").is_none());
+    }
+
+    #[test]
+    fn disk_usage_dirty_flag_marks_and_clears_atomically() {
+        let dir = std::env::temp_dir().join(format!("keel_disk_dirty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.to_string_lossy().to_string());
+
+        assert!(!state.take_disk_usage_dirty());
+        state.mark_disk_usage_dirty();
+        assert!(state.take_disk_usage_dirty());
+        assert!(!state.take_disk_usage_dirty());
     }
 }
