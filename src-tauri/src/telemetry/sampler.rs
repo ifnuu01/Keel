@@ -1,8 +1,13 @@
-use crate::contracts::{ContainerState, TelemetrySnapshot};
+use crate::contracts::{ContainerState, DockerDeltaEvent, TelemetrySnapshot};
 use crate::docker::{self, DockerClient};
 use crate::state::{AppState, KEEL_WSL_DISTRO};
-use crate::wsl::{build_hidden_command, decode_windows_output};
+use crate::wsl::decode_windows_output;
+#[cfg(windows)]
+use crate::wsl::CREATE_NO_WINDOW;
 use bollard::models::SystemDataUsageResponse;
+use std::future::Future;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{CpuRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
@@ -18,6 +23,9 @@ pub const TELEMETRY_INTERVAL_SECS: u64 = 3;
 
 /// Decoupled WSL2 `/proc/meminfo` probe cadence in seconds (avoids spawning `wsl.exe` every 3s).
 pub const WSL_PROBE_INTERVAL_SECS: u64 = 12;
+
+/// Decoupled `Docker` `/system/df` probe cadence in seconds (avoids heavy VHDX disk scans every 3s).
+pub const DISK_USAGE_PROBE_INTERVAL_SECS: u64 = 60;
 
 /// Pure cadence guard ensuring `wsl.exe` `/proc/meminfo` probes run at most once per [`WSL_PROBE_INTERVAL_SECS`].
 #[derive(Debug, Default)]
@@ -45,6 +53,74 @@ impl WslProbeCache {
     pub fn cached(&self) -> Option<(String, f64, f64)> {
         self.cached.clone()
     }
+
+    /// Clears cached WSL memory metrics and probe timestamp (used on engine offline/sleep).
+    pub fn reset(&mut self) {
+        self.last_probed_at = None;
+        self.cached = None;
+    }
+}
+
+/// Pure cadence guard ensuring `Docker` `GET /system/df` runs at most once per
+/// [`DISK_USAGE_PROBE_INTERVAL_SECS`] unless invalidated by a disk-mutating `DockerDeltaEvent`.
+#[derive(Debug, Default)]
+pub struct DiskUsageProbeCache {
+    last_probed_at: Option<Instant>,
+    cached: Option<(f64, f64)>,
+}
+
+impl DiskUsageProbeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn should_probe(&self, now: Instant, dirty: bool) -> bool {
+        dirty
+            || self.last_probed_at.is_none_or(|last| {
+                now.saturating_duration_since(last)
+                    >= Duration::from_secs(DISK_USAGE_PROBE_INTERVAL_SECS)
+            })
+    }
+
+    pub fn record_success(&mut self, now: Instant, disk_used_gb: f64, reclaimable_mb: f64) {
+        self.last_probed_at = Some(now);
+        self.cached = Some((disk_used_gb, reclaimable_mb));
+    }
+
+    /// Records a failed or timed-out `/system/df` probe without clobbering the last valid
+    /// cached metrics and advances the probe timestamp to prevent 3-second retry storms.
+    pub fn record_failure(&mut self, now: Instant) {
+        self.last_probed_at = Some(now);
+    }
+
+    pub fn cached(&self) -> Option<(f64, f64)> {
+        self.cached
+    }
+
+    pub fn cached_or_zero(&self) -> (f64, f64) {
+        self.cached.unwrap_or((0.0, 0.0))
+    }
+
+    /// Clears cached disk usage metrics and probe timestamp (used on engine offline/sleep).
+    pub fn reset(&mut self) {
+        self.last_probed_at = None;
+        self.cached = None;
+    }
+}
+
+/// Returns `true` when a `DockerDeltaEvent` can change image, volume, `BuildKit` cache, or
+/// container writable-layer disk usage and should invalidate [`DiskUsageProbeCache`].
+pub fn is_disk_mutating_docker_event(event: &DockerDeltaEvent) -> bool {
+    if event.entity_type.eq_ignore_ascii_case("image")
+        || event.entity_type.eq_ignore_ascii_case("volume")
+        || event.entity_type.eq_ignore_ascii_case("builder")
+    {
+        return true;
+    }
+
+    event.entity_type.eq_ignore_ascii_case("container")
+        && (event.action.eq_ignore_ascii_case("create")
+            || event.action.eq_ignore_ascii_case("destroy"))
 }
 
 const WSL_PROBE_TIMEOUT_MS: u64 = 1_500;
@@ -226,34 +302,57 @@ pub fn parse_running_wsl_distro(raw_output: &str) -> Option<String> {
     running_distros.into_iter().next()
 }
 
+fn is_engine_sleeping_or_waking() -> bool {
+    docker::is_named_pipe_sleeping() || docker::is_named_pipe_waking()
+}
+
+fn build_hidden_async_command(program: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 /// Resolves the active running WSL2 distro via `wsl.exe -l -v` and reads `/proc/meminfo` from it
-/// using `wsl.exe` with `CREATE_NO_WINDOW` (`0x08000000`).
-/// Never flashes a console window and never blocks longer than `WSL_PROBE_TIMEOUT_MS`.
+/// using `tokio::process::Command` with `CREATE_NO_WINDOW` (`0x08000000`) and `kill_on_drop(true)`.
+/// Never spawns `wsl.exe` while sleeping or waking and never blocks longer than `WSL_PROBE_TIMEOUT_MS`.
 async fn probe_wsl_meminfo() -> Option<(String, f64, f64)> {
-    let task = tokio::task::spawn_blocking(|| {
-        let mut list_cmd = build_hidden_command("wsl.exe");
+    if is_engine_sleeping_or_waking() {
+        return None;
+    }
+
+    let fut = async {
+        let mut list_cmd = build_hidden_async_command("wsl.exe");
         list_cmd.args(["-l", "-v"]);
-        let list_output = list_cmd.output().ok()?;
+        let list_output = list_cmd.output().await.ok()?;
         if !list_output.status.success() {
             return None;
         }
         let distro = parse_running_wsl_distro_bytes(&list_output.stdout)?;
 
-        let mut mem_cmd = build_hidden_command("wsl.exe");
+        if is_engine_sleeping_or_waking() {
+            return None;
+        }
+
+        let mut mem_cmd = build_hidden_async_command("wsl.exe");
         mem_cmd.args(["-d", &distro, "--", "cat", "/proc/meminfo"]);
-        let mem_output = mem_cmd.output().ok()?;
+        let mem_output = mem_cmd.output().await.ok()?;
         if !mem_output.status.success() {
             return None;
         }
         let text = decode_windows_output(&mem_output.stdout);
         let (used_mb, limit_mb) = parse_proc_meminfo(&text)?;
         Some((distro, used_mb, limit_mb))
-    });
+    };
 
-    match tokio::time::timeout(Duration::from_millis(WSL_PROBE_TIMEOUT_MS), task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) | Err(_) => None,
-    }
+    tokio::time::timeout(Duration::from_millis(WSL_PROBE_TIMEOUT_MS), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug, Default)]
@@ -267,18 +366,21 @@ struct DockerTelemetryProbe {
     active_endpoint: Option<String>,
 }
 
-/// Probes Docker Engine liveness, disk usage (`/system/df`), and container counts with strict timeouts.
-async fn probe_docker_telemetry(client: Option<&DockerClient>) -> DockerTelemetryProbe {
-    let owned_fallback;
-    let active_client = match client {
-        Some(c) => c,
-        None => match DockerClient::connect_default() {
-            Ok(c) => {
-                owned_fallback = c;
-                &owned_fallback
-            }
-            Err(_) => return DockerTelemetryProbe::default(),
-        },
+/// Probes `Docker` Engine liveness, cached `/system/df` disk usage, and container counts with strict timeouts.
+/// Never falls back to `DockerClient::connect_default()` and never probes while sleeping or waking.
+async fn probe_docker_telemetry(
+    client: Option<&DockerClient>,
+    disk_cache: &mut DiskUsageProbeCache,
+    disk_dirty: Option<&AtomicBool>,
+) -> DockerTelemetryProbe {
+    if is_engine_sleeping_or_waking() {
+        disk_cache.reset();
+        return DockerTelemetryProbe::default();
+    }
+
+    let Some(active_client) = client else {
+        disk_cache.reset();
+        return DockerTelemetryProbe::default();
     };
 
     let ping_res = tokio::time::timeout(
@@ -289,32 +391,55 @@ async fn probe_docker_telemetry(client: Option<&DockerClient>) -> DockerTelemetr
 
     let engine_online = matches!(ping_res, Ok(Ok(_)));
     if !engine_online {
+        disk_cache.reset();
         return DockerTelemetryProbe::default();
     }
 
+    let now = Instant::now();
+    let dirty = disk_dirty.is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+    let should_probe_df = disk_cache.should_probe(now, dirty);
     let active_endpoint = Some(active_client.active_endpoint());
+
     let (df_res, containers_res) = tokio::join!(
-        tokio::time::timeout(
-            Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
-            active_client.docker().df(),
-        ),
+        async {
+            if should_probe_df {
+                Some(
+                    tokio::time::timeout(
+                        Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
+                        active_client.docker().df(),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        },
         tokio::time::timeout(
             Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
             docker::list_containers(active_client, true),
         )
     );
 
-    let (disk_used_gb, reclaimable_mb) = match df_res {
-        Ok(Ok(df)) => compute_docker_disk_usage(&df),
-        Ok(Err(err)) => {
-            debug!(error = %err, "Docker /system/df failed while engine is online");
-            (0.0, 0.0)
+    match df_res {
+        Some(Ok(Ok(df))) => {
+            let (disk_used_gb, reclaimable_mb) = compute_docker_disk_usage(&df);
+            disk_cache.record_success(now, disk_used_gb, reclaimable_mb);
         }
-        Err(_) => {
-            debug!("Docker /system/df timed out");
-            (0.0, 0.0)
+        Some(Ok(Err(err))) => {
+            debug!(
+                error = %err,
+                "Docker /system/df failed while engine is online; preserving cached disk metrics"
+            );
+            disk_cache.record_failure(now);
         }
-    };
+        Some(Err(_)) => {
+            debug!("Docker /system/df timed out; preserving cached disk metrics");
+            disk_cache.record_failure(now);
+        }
+        None => {}
+    }
+
+    let (disk_used_gb, reclaimable_mb) = disk_cache.cached_or_zero();
 
     let (running_containers, total_containers, containers_ram_mb) = match containers_res {
         Ok(Ok(list)) => {
@@ -407,39 +532,173 @@ impl HostMetricsSampler {
     }
 }
 
-/// Collects a single `TelemetrySnapshot` cleanly, even when Docker Engine or WSL2 is offline.
+#[derive(Debug, Clone, Copy)]
+struct SampleParams {
+    configured_wsl_memory_gb: u32,
+    active_alerts: u32,
+    skip_engine_probes: bool,
+}
+
+fn build_host_only_snapshot(
+    keel_ram_mb: f64,
+    cpu_pct: f64,
+    configured_wsl_memory_gb: u32,
+    active_alerts: u32,
+) -> TelemetrySnapshot {
+    TelemetrySnapshot {
+        engine_online: false,
+        keel_ram_mb,
+        wsl_used_mb: 0.0,
+        wsl_limit_mb: f64::from(configured_wsl_memory_gb.max(1)) * 1024.0,
+        cpu_pct,
+        disk_used_gb: 0.0,
+        reclaimable_mb: 0.0,
+        active_alerts,
+        sampled_at: unix_epoch_secs(),
+        running_containers: 0,
+        total_containers: 0,
+        active_endpoint: None,
+        wsl_distro: None,
+        containers_ram_mb: 0.0,
+    }
+}
+
+/// Collects a host-only `TelemetrySnapshot` (`keel_ram_mb`, `cpu_pct`, `wsl_limit_mb`) with
+/// `engine_online: false` and `wsl_used_mb: 0.0`, executing zero `Docker` calls and zero `wsl.exe` spawns.
+pub async fn sample_host_only(
+    configured_wsl_memory_gb: u32,
+    active_alerts: u32,
+) -> TelemetrySnapshot {
+    let mut host = HostMetricsSampler::new();
+    let cpu_warmup = host.remaining_cpu_warmup();
+    if !cpu_warmup.is_zero() {
+        tokio::time::sleep(cpu_warmup).await;
+    }
+    let (keel_ram_mb, cpu_pct) = host.sample_keel_ram_and_cpu();
+    build_host_only_snapshot(
+        keel_ram_mb,
+        cpu_pct,
+        configured_wsl_memory_gb,
+        active_alerts,
+    )
+}
+
+/// Collects a single `TelemetrySnapshot` cleanly, even when `Docker` Engine or WSL2 is offline/sleeping.
 pub async fn sample_once(
     docker_client: Option<&DockerClient>,
     configured_wsl_memory_gb: u32,
     active_alerts: u32,
 ) -> TelemetrySnapshot {
+    if is_engine_sleeping_or_waking() || docker_client.is_none() {
+        return sample_host_only(configured_wsl_memory_gb, active_alerts).await;
+    }
     let mut host = HostMetricsSampler::new();
     let mut wsl_cache = WslProbeCache::new();
+    let mut disk_cache = DiskUsageProbeCache::new();
     sample_with_host(
         &mut host,
         &mut wsl_cache,
+        &mut disk_cache,
         docker_client,
+        None,
         configured_wsl_memory_gb,
         active_alerts,
     )
     .await
 }
 
+trait TelemetryProbes {
+    fn probe_docker(
+        &self,
+        disk_cache: &mut DiskUsageProbeCache,
+    ) -> impl Future<Output = DockerTelemetryProbe>;
+
+    fn probe_wsl(&self) -> impl Future<Output = Option<(String, f64, f64)>>;
+}
+
+struct LiveTelemetryProbes<'a> {
+    docker_client: Option<&'a DockerClient>,
+    disk_dirty: Option<&'a AtomicBool>,
+}
+
+impl TelemetryProbes for LiveTelemetryProbes<'_> {
+    fn probe_docker(
+        &self,
+        disk_cache: &mut DiskUsageProbeCache,
+    ) -> impl Future<Output = DockerTelemetryProbe> {
+        probe_docker_telemetry(self.docker_client, disk_cache, self.disk_dirty)
+    }
+
+    fn probe_wsl(&self) -> impl Future<Output = Option<(String, f64, f64)>> {
+        probe_wsl_meminfo()
+    }
+}
+
 async fn sample_with_host(
     host: &mut HostMetricsSampler,
     wsl_cache: &mut WslProbeCache,
+    disk_cache: &mut DiskUsageProbeCache,
     docker_client: Option<&DockerClient>,
+    disk_dirty: Option<&AtomicBool>,
     configured_wsl_memory_gb: u32,
     active_alerts: u32,
 ) -> TelemetrySnapshot {
+    let params = SampleParams {
+        configured_wsl_memory_gb,
+        active_alerts,
+        skip_engine_probes: is_engine_sleeping_or_waking() || docker_client.is_none(),
+    };
+    let probes = LiveTelemetryProbes {
+        docker_client,
+        disk_dirty,
+    };
+    let snapshot = sample_with_probes(host, wsl_cache, disk_cache, params, &probes).await;
+
+    if is_engine_sleeping_or_waking() {
+        wsl_cache.reset();
+        disk_cache.reset();
+        return build_host_only_snapshot(
+            snapshot.keel_ram_mb,
+            snapshot.cpu_pct,
+            configured_wsl_memory_gb,
+            active_alerts,
+        );
+    }
+
+    snapshot
+}
+
+async fn sample_with_probes<P: TelemetryProbes>(
+    host: &mut HostMetricsSampler,
+    wsl_cache: &mut WslProbeCache,
+    disk_cache: &mut DiskUsageProbeCache,
+    params: SampleParams,
+    probes: &P,
+) -> TelemetrySnapshot {
+    if params.skip_engine_probes {
+        wsl_cache.reset();
+        disk_cache.reset();
+        let cpu_warmup = host.remaining_cpu_warmup();
+        if !cpu_warmup.is_zero() {
+            tokio::time::sleep(cpu_warmup).await;
+        }
+        let (keel_ram_mb, cpu_pct) = host.sample_keel_ram_and_cpu();
+        return build_host_only_snapshot(
+            keel_ram_mb,
+            cpu_pct,
+            params.configured_wsl_memory_gb,
+            params.active_alerts,
+        );
+    }
+
     let now = Instant::now();
     let should_probe_wsl = wsl_cache.should_probe(now);
     let cpu_warmup = host.remaining_cpu_warmup();
     let (docker_probe, wsl_mem_fresh, ()) = tokio::join!(
-        probe_docker_telemetry(docker_client),
+        probes.probe_docker(disk_cache),
         async {
             if should_probe_wsl {
-                Some(probe_wsl_meminfo().await)
+                Some(probes.probe_wsl().await)
             } else {
                 None
             }
@@ -450,13 +709,26 @@ async fn sample_with_host(
             }
         }
     );
+
+    if !docker_probe.engine_online {
+        wsl_cache.reset();
+        disk_cache.reset();
+        let (keel_ram_mb, cpu_pct) = host.sample_keel_ram_and_cpu();
+        return build_host_only_snapshot(
+            keel_ram_mb,
+            cpu_pct,
+            params.configured_wsl_memory_gb,
+            params.active_alerts,
+        );
+    }
+
     if let Some(fresh) = wsl_mem_fresh {
         wsl_cache.record(Instant::now(), fresh);
     }
     let wsl_mem = wsl_cache.cached();
     let (keel_ram_mb, cpu_pct) = host.sample_keel_ram_and_cpu();
 
-    let configured_limit_mb = f64::from(configured_wsl_memory_gb.max(1)) * 1024.0;
+    let configured_limit_mb = f64::from(params.configured_wsl_memory_gb.max(1)) * 1024.0;
     let (wsl_used_mb, wsl_limit_mb, wsl_distro) = match wsl_mem {
         Some((distro, used, limit)) => (used, limit, Some(distro)),
         None => (0.0, configured_limit_mb, None),
@@ -470,7 +742,7 @@ async fn sample_with_host(
         cpu_pct,
         disk_used_gb: docker_probe.disk_used_gb,
         reclaimable_mb: docker_probe.reclaimable_mb,
-        active_alerts,
+        active_alerts: params.active_alerts,
         sampled_at: unix_epoch_secs(),
         running_containers: docker_probe.running_containers,
         total_containers: docker_probe.total_containers,
@@ -532,6 +804,7 @@ impl TelemetryController {
         let _handle = tauri::async_runtime::spawn(async move {
             let mut host = HostMetricsSampler::new();
             let mut wsl_cache = WslProbeCache::new();
+            let mut disk_cache = DiskUsageProbeCache::new();
             let mut interval = tokio::time::interval(Duration::from_secs(TELEMETRY_INTERVAL_SECS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -560,7 +833,9 @@ impl TelemetryController {
                         let snapshot = sample_with_host(
                             &mut host,
                             &mut wsl_cache,
+                            &mut disk_cache,
                             client.as_ref(),
+                            Some(state.disk_usage_dirty_flag()),
                             configured_gb,
                             active_alerts,
                         )
@@ -870,5 +1145,269 @@ Cached:           262144 kB
             cache.cached(),
             Some(("keel-wsl".to_string(), 512.0, 4096.0))
         );
+
+        cache.reset();
+        assert!(cache.should_probe(t0 + Duration::from_secs(3)));
+        assert_eq!(cache.cached(), None);
+    }
+
+    #[test]
+    fn disk_usage_probe_cache_enforces_sixty_second_cadence_and_dirty_invalidation() {
+        let mut cache = DiskUsageProbeCache::new();
+        let t0 = Instant::now();
+        assert!(cache.should_probe(t0, false));
+
+        cache.record_success(t0, 4.2, 512.0);
+        assert_eq!(cache.cached(), Some((4.2, 512.0)));
+        assert_eq!(cache.cached_or_zero(), (4.2, 512.0));
+        assert!(!cache.should_probe(t0 + Duration::from_secs(3), false));
+        assert!(!cache.should_probe(t0 + Duration::from_secs(59), false));
+        assert!(cache.should_probe(t0 + Duration::from_secs(3), true));
+        assert!(cache.should_probe(
+            t0 + Duration::from_secs(DISK_USAGE_PROBE_INTERVAL_SECS),
+            false
+        ));
+
+        cache.reset();
+        assert_eq!(cache.cached(), None);
+        assert_eq!(cache.cached_or_zero(), (0.0, 0.0));
+        assert!(cache.should_probe(t0 + Duration::from_secs(3), false));
+    }
+
+    #[test]
+    fn disk_usage_probe_cache_preserves_last_valid_values_on_timeout_or_error() {
+        let mut cache = DiskUsageProbeCache::new();
+        let t0 = Instant::now();
+        cache.record_success(t0, 4.2, 512.0);
+
+        let t_fail = t0 + Duration::from_secs(DISK_USAGE_PROBE_INTERVAL_SECS);
+        assert!(cache.should_probe(t_fail, false));
+        cache.record_failure(t_fail);
+
+        assert_eq!(cache.cached(), Some((4.2, 512.0)));
+        assert_eq!(cache.cached_or_zero(), (4.2, 512.0));
+        assert!(!cache.should_probe(t_fail + Duration::from_secs(3), false));
+        assert!(cache.should_probe(t_fail + Duration::from_secs(3), true));
+    }
+
+    #[test]
+    fn disk_mutating_docker_event_classifier_filters_disk_events_accurately() {
+        let mk = |entity_type: &str, action: &str| DockerDeltaEvent {
+            entity_type: entity_type.to_string(),
+            action: action.to_string(),
+            entity_id: "id-1".to_string(),
+            timestamp: 1_800_000_000,
+        };
+
+        assert!(is_disk_mutating_docker_event(&mk("image", "pull")));
+        assert!(is_disk_mutating_docker_event(&mk("image", "delete")));
+        assert!(is_disk_mutating_docker_event(&mk("volume", "create")));
+        assert!(is_disk_mutating_docker_event(&mk("volume", "destroy")));
+        assert!(is_disk_mutating_docker_event(&mk("builder", "prune")));
+        assert!(is_disk_mutating_docker_event(&mk("container", "create")));
+        assert!(is_disk_mutating_docker_event(&mk("container", "destroy")));
+
+        assert!(!is_disk_mutating_docker_event(&mk("container", "start")));
+        assert!(!is_disk_mutating_docker_event(&mk("container", "stop")));
+        assert!(!is_disk_mutating_docker_event(&mk("container", "die")));
+        assert!(!is_disk_mutating_docker_event(&mk(
+            "container",
+            "exec_start"
+        )));
+        assert!(!is_disk_mutating_docker_event(&mk("network", "connect")));
+        assert!(!is_disk_mutating_docker_event(&mk("daemon", "reload")));
+    }
+
+    #[tokio::test]
+    async fn probe_docker_telemetry_none_never_wakes_and_resets_disk_cache() {
+        let mut disk_cache = DiskUsageProbeCache::new();
+        disk_cache.record_success(Instant::now(), 3.5, 256.0);
+        let dirty = AtomicBool::new(true);
+
+        let probe = probe_docker_telemetry(None, &mut disk_cache, Some(&dirty)).await;
+
+        assert!(!probe.engine_online);
+        assert_eq!(probe.disk_used_gb, 0.0);
+        assert_eq!(probe.reclaimable_mb, 0.0);
+        assert_eq!(probe.running_containers, 0);
+        assert_eq!(probe.total_containers, 0);
+        assert_eq!(probe.active_endpoint, None);
+        assert_eq!(disk_cache.cached(), None);
+    }
+
+    struct MockProbes {
+        docker_calls: AtomicUsize,
+        wsl_calls: AtomicUsize,
+        online: bool,
+    }
+
+    impl TelemetryProbes for MockProbes {
+        fn probe_docker(
+            &self,
+            disk_cache: &mut DiskUsageProbeCache,
+        ) -> impl Future<Output = DockerTelemetryProbe> {
+            self.docker_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(if self.online {
+                disk_cache.record_success(Instant::now(), 2.5, 64.0);
+                DockerTelemetryProbe {
+                    engine_online: true,
+                    disk_used_gb: 2.5,
+                    reclaimable_mb: 64.0,
+                    running_containers: 1,
+                    total_containers: 2,
+                    containers_ram_mb: 128.0,
+                    active_endpoint: Some("//./pipe/keel_docker_engine".to_string()),
+                }
+            } else {
+                DockerTelemetryProbe::default()
+            })
+        }
+
+        fn probe_wsl(&self) -> impl Future<Output = Option<(String, f64, f64)>> {
+            self.wsl_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(if self.online {
+                Some(("keel-wsl".to_string(), 512.0, 4096.0))
+            } else {
+                None
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sleep_and_waking_guard_executes_zero_docker_or_wsl_probes_and_resets_caches() {
+        let mut host = HostMetricsSampler::new();
+        let mut wsl_cache = WslProbeCache::new();
+        wsl_cache.record(
+            Instant::now(),
+            Some(("keel-wsl".to_string(), 768.0, 4096.0)),
+        );
+        let mut disk_cache = DiskUsageProbeCache::new();
+        disk_cache.record_success(Instant::now(), 6.4, 512.0);
+
+        let probes = MockProbes {
+            docker_calls: AtomicUsize::new(0),
+            wsl_calls: AtomicUsize::new(0),
+            online: true,
+        };
+
+        let snap = sample_with_probes(
+            &mut host,
+            &mut wsl_cache,
+            &mut disk_cache,
+            SampleParams {
+                configured_wsl_memory_gb: 4,
+                active_alerts: 3,
+                skip_engine_probes: true,
+            },
+            &probes,
+        )
+        .await;
+
+        assert_eq!(probes.docker_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probes.wsl_calls.load(Ordering::SeqCst), 0);
+        assert!(!snap.engine_online);
+        assert_eq!(snap.wsl_used_mb, 0.0);
+        assert_eq!(snap.wsl_limit_mb, 4096.0);
+        assert_eq!(snap.wsl_distro, None);
+        assert_eq!(snap.disk_used_gb, 0.0);
+        assert_eq!(snap.reclaimable_mb, 0.0);
+        assert_eq!(snap.active_alerts, 3);
+        assert!(snap.keel_ram_mb >= 0.0);
+        assert!(snap.cpu_pct >= 0.0);
+        assert_eq!(wsl_cache.cached(), None);
+        assert_eq!(disk_cache.cached(), None);
+    }
+
+    #[tokio::test]
+    async fn offline_docker_probe_resets_wsl_and_disk_caches() {
+        let mut host = HostMetricsSampler::new();
+        let mut wsl_cache = WslProbeCache::new();
+        wsl_cache.record(
+            Instant::now(),
+            Some(("keel-wsl".to_string(), 600.0, 4096.0)),
+        );
+        let mut disk_cache = DiskUsageProbeCache::new();
+        disk_cache.record_success(Instant::now(), 5.0, 128.0);
+
+        let probes = MockProbes {
+            docker_calls: AtomicUsize::new(0),
+            wsl_calls: AtomicUsize::new(0),
+            online: false,
+        };
+
+        let snap = sample_with_probes(
+            &mut host,
+            &mut wsl_cache,
+            &mut disk_cache,
+            SampleParams {
+                configured_wsl_memory_gb: 6,
+                active_alerts: 1,
+                skip_engine_probes: false,
+            },
+            &probes,
+        )
+        .await;
+
+        assert!(!snap.engine_online);
+        assert_eq!(snap.wsl_used_mb, 0.0);
+        assert_eq!(snap.wsl_limit_mb, 6144.0);
+        assert_eq!(snap.disk_used_gb, 0.0);
+        assert_eq!(snap.running_containers, 0);
+        assert_eq!(wsl_cache.cached(), None);
+        assert_eq!(disk_cache.cached(), None);
+    }
+
+    #[tokio::test]
+    async fn wake_transition_resumes_sampling_and_refreshes_disk_and_wsl_caches() {
+        let mut host = HostMetricsSampler::new();
+        let mut wsl_cache = WslProbeCache::new();
+        let mut disk_cache = DiskUsageProbeCache::new();
+        let probes = MockProbes {
+            docker_calls: AtomicUsize::new(0),
+            wsl_calls: AtomicUsize::new(0),
+            online: true,
+        };
+
+        // 1. Sleeping / waking ticks execute 0 probes and keep caches cleared.
+        for _ in 0..2 {
+            let sleep_snap = sample_with_probes(
+                &mut host,
+                &mut wsl_cache,
+                &mut disk_cache,
+                SampleParams {
+                    configured_wsl_memory_gb: 4,
+                    active_alerts: 0,
+                    skip_engine_probes: true,
+                },
+                &probes,
+            )
+            .await;
+            assert!(!sleep_snap.engine_online);
+        }
+        assert_eq!(probes.docker_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probes.wsl_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Engine wakes up -> immediate probe refreshes both caches on the first awake tick.
+        let awake_snap = sample_with_probes(
+            &mut host,
+            &mut wsl_cache,
+            &mut disk_cache,
+            SampleParams {
+                configured_wsl_memory_gb: 4,
+                active_alerts: 0,
+                skip_engine_probes: false,
+            },
+            &probes,
+        )
+        .await;
+
+        assert_eq!(probes.docker_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probes.wsl_calls.load(Ordering::SeqCst), 1);
+        assert!(awake_snap.engine_online);
+        assert_eq!(awake_snap.disk_used_gb, 2.5);
+        assert_eq!(awake_snap.reclaimable_mb, 64.0);
+        assert_eq!(awake_snap.wsl_used_mb, 512.0);
+        assert_eq!(awake_snap.wsl_distro.as_deref(), Some("keel-wsl"));
+        assert_eq!(disk_cache.cached(), Some((2.5, 64.0)));
     }
 }

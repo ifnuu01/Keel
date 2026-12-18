@@ -1,5 +1,7 @@
 use crate::contracts::ContainerState;
-use crate::docker::{self, active_named_pipe_connections, is_named_pipe_waking};
+use crate::docker::{
+    self, active_named_pipe_connections, is_named_pipe_sleeping, is_named_pipe_waking,
+};
 use crate::state::AppState;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -172,8 +174,7 @@ impl IdleSleepMonitor {
 
                                 let configured_gb = state.config.read().await.wsl_memory_gb;
                                 let active_alerts = state.telemetry.read().await.active_alerts;
-                                let snapshot = crate::telemetry::sample_once(
-                                    None,
+                                let snapshot = crate::telemetry::sample_host_only(
                                     configured_gb,
                                     active_alerts,
                                 )
@@ -200,7 +201,17 @@ impl IdleSleepMonitor {
 }
 
 async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
+    if is_named_pipe_sleeping() {
+        return EngineActivitySnapshot::default();
+    }
     let waking_in_flight = is_named_pipe_waking();
+    if waking_in_flight {
+        return EngineActivitySnapshot {
+            engine_online: true,
+            waking_in_flight: true,
+            ..EngineActivitySnapshot::default()
+        };
+    }
     let client = state.docker_client.read().await.clone();
     let Some(client) = client else {
         return EngineActivitySnapshot {
@@ -350,5 +361,17 @@ mod tests {
             tracker.evaluate(t_idle_start + Duration::from_secs(301), Some(5), waking),
             IdleDecision::ActiveReset
         );
+    }
+
+    #[tokio::test]
+    async fn post_sleep_host_only_snapshot_reports_offline_and_zero_wsl_used() {
+        let snapshot = crate::telemetry::sample_host_only(4, 1).await;
+        assert!(!snapshot.engine_online);
+        assert_eq!(snapshot.wsl_used_mb, 0.0);
+        assert_eq!(snapshot.wsl_limit_mb, 4096.0);
+        assert_eq!(snapshot.wsl_distro, None);
+        assert_eq!(snapshot.disk_used_gb, 0.0);
+        assert_eq!(snapshot.active_alerts, 1);
+        assert!(snapshot.keel_ram_mb >= 0.0);
     }
 }
