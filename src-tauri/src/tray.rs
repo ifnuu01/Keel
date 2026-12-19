@@ -63,13 +63,38 @@ pub fn ensure_main_window(app: &AppHandle) {
     }
 }
 
+/// Initiates a non-blocking graceful quit: stops UI tasks, hides the main window,
+/// performs bounded parallel container shutdown + `keel-wsl` termination on the async runtime,
+/// and then calls `app.exit(0)`.
+pub fn spawn_graceful_quit(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.begin_quitting() {
+        return;
+    }
+    state.stop_background_ui_tasks();
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+    tauri::async_runtime::spawn(async move {
+        let exit_state = app.state::<AppState>();
+        exit_state.shutdown_all_background_services_graceful().await;
+        app.exit(0);
+    });
+}
+
 /// Handles `WindowEvent::CloseRequested` on the `"main"` window according to [`TrayCloseBehavior`].
 pub fn handle_main_window_close_requested(window: &Window, api: &CloseRequestApi) {
     let state = window.state::<AppState>();
     // Always suspend telemetry & active UI channels before hiding or destroying the window.
     state.stop_background_ui_tasks();
 
-    if !state.should_minimize_to_tray() || state.is_quitting() {
+    if state.is_quitting() {
+        return;
+    }
+
+    if !state.should_minimize_to_tray() {
+        api.prevent_close();
+        spawn_graceful_quit(window.app_handle().clone());
         return;
     }
 
@@ -188,7 +213,13 @@ pub fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let menu = Menu::with_items(
         app,
-        &[&open_item, &sleep_item, &restart_item, &separator, &quit_item],
+        &[
+            &open_item,
+            &sleep_item,
+            &restart_item,
+            &separator,
+            &quit_item,
+        ],
     )?;
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -199,12 +230,7 @@ pub fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
             TRAY_OPEN_ID => ensure_main_window(app),
             TRAY_SLEEP_ENGINE_ID => spawn_sleep_engine_from_tray(app.clone()),
             TRAY_RESTART_ENGINE_ID => spawn_restart_engine_from_tray(app.clone()),
-            TRAY_QUIT_ID => {
-                let state = app.state::<AppState>();
-                state.mark_quitting();
-                state.shutdown_all_background_services();
-                app.exit(0);
-            }
+            TRAY_QUIT_ID => spawn_graceful_quit(app.clone()),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

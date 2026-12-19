@@ -587,7 +587,12 @@ pub struct DockerDaemonConfig {
     pub custom_ca_hosts: Vec<String>,
     #[serde(default)]
     pub buildkit_gc_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `BuildKit` GC `defaultKeepStorage` in GiB (validated to `2..=32 GB` on write).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "buildkitKeepStorageGb"
+    )]
     pub buildkit_gc_keep_storage_gb: Option<u32>,
 }
 
@@ -599,7 +604,8 @@ pub struct DockerDaemonConfigUpdate {
     pub restart_daemon: bool,
     #[serde(default)]
     pub buildkit_gc_enabled: Option<bool>,
-    #[serde(default)]
+    /// Optional `BuildKit` GC `defaultKeepStorage` update in GiB (validated to `2..=32 GB`).
+    #[serde(default, alias = "buildkitKeepStorageGb")]
     pub buildkit_gc_keep_storage_gb: Option<u32>,
 }
 

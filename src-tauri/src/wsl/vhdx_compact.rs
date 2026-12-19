@@ -6,6 +6,95 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Policy for handling other running WSL2 distributions before invoking `wsl.exe --shutdown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OtherDistroShutdownPolicy {
+    #[default]
+    RefuseIfRunning,
+    ForceShutdown,
+}
+
+impl OtherDistroShutdownPolicy {
+    pub const fn from_force_flag(force: bool) -> Self {
+        if force {
+            Self::ForceShutdown
+        } else {
+            Self::RefuseIfRunning
+        }
+    }
+}
+
+/// Parse `wsl.exe --list --verbose` output and return all running distributions
+/// other than `excluded_distro` (case-insensitive, deduplicated, order-preserved).
+pub fn parse_other_running_distros(stdout: &str, excluded_distro: &str) -> Vec<String> {
+    let excluded = excluded_distro.trim();
+    let mut running = Vec::new();
+
+    for line in stdout.lines() {
+        let cleaned = line.trim().trim_start_matches('*').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+        if tokens.len() < 2 {
+            continue;
+        }
+        if tokens[0].eq_ignore_ascii_case("NAME") && tokens[1].eq_ignore_ascii_case("STATE") {
+            continue;
+        }
+        let (name_tokens, state) = if tokens.len() >= 3 {
+            (&tokens[..tokens.len() - 2], tokens[tokens.len() - 2])
+        } else {
+            (&tokens[..1], tokens[1])
+        };
+        let name = name_tokens.join(" ");
+        if name.is_empty()
+            || !state.eq_ignore_ascii_case("Running")
+            || name.eq_ignore_ascii_case(excluded)
+        {
+            continue;
+        }
+        if !running
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+        {
+            running.push(name);
+        }
+    }
+
+    running
+}
+
+fn other_distros_running_error(other_running: &[String]) -> KeelError {
+    let joined = other_running.join(", ");
+    KeelError::with_detail(
+        "WSL_OTHER_DISTROS_RUNNING",
+        format!(
+            "Other WSL2 distro(s) are currently running ({joined}). Compacting VHDX requires 'wsl --shutdown', which will stop them too."
+        ),
+        joined,
+    )
+}
+
+/// Check `wsl.exe --list --verbose` and fail with `WSL_OTHER_DISTROS_RUNNING` if any distro
+/// other than `excluded_distro` is currently in the `Running` state.
+pub fn ensure_no_other_running_distros(
+    runner: &dyn CommandRunner,
+    excluded_distro: &str,
+) -> KeelResult<()> {
+    let Ok(output) = runner.run("wsl.exe", &["--list", "--verbose"]) else {
+        return Ok(());
+    };
+    if !output.success {
+        return Ok(());
+    }
+    let other_running = parse_other_running_distros(&output.stdout, excluded_distro);
+    if !other_running.is_empty() {
+        return Err(other_distros_running_error(&other_running));
+    }
+    Ok(())
+}
+
 /// Escape a Windows path for single-quoted PowerShell literals (`'` -> `''`).
 pub fn escape_powershell_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
@@ -22,25 +111,36 @@ pub fn build_diskpart_compact_script(vhdx_path: &Path) -> String {
 
 /// Safely compact `keel-wsl`'s `ext4.vhdx`:
 /// 1. Verify `keel-wsl` exists and `ext4.vhdx` is present on disk.
-/// 2. Measure `before_bytes`.
-/// 3. Run `wsl.exe --shutdown` to release VHDX file locks safely.
-/// 4. Attempt `Optimize-VHD -Mode Full` via PowerShell; if unavailable, automatically fall back
+/// 2. Refuse compaction with `WSL_OTHER_DISTROS_RUNNING` if another WSL2 distro is running
+///    and `policy` is [`OtherDistroShutdownPolicy::RefuseIfRunning`].
+/// 3. Measure `before_bytes`.
+/// 4. Run `wsl.exe --shutdown` to release VHDX file locks safely.
+/// 5. Attempt `Optimize-VHD -Mode Full` via PowerShell; if unavailable, automatically fall back
 ///    to a temporary `diskpart.exe` script (`compact vdisk`).
-/// 5. Measure `after_bytes` and compute `reclaimed_bytes`.
-/// 6. Restart `keel-wsl` and `dockerd`.
-pub fn compact_keel_vhdx(
+/// 6. Measure `after_bytes` and compute `reclaimed_bytes`.
+/// 7. Restart `keel-wsl` and `dockerd`.
+pub fn compact_keel_vhdx_with_policy(
     runner: &dyn CommandRunner,
     data_dir: &str,
+    policy: OtherDistroShutdownPolicy,
 ) -> KeelResult<VhdxCompactResult> {
     let started = Instant::now();
 
-    let distro = provision::inspect_distro(runner, KEEL_WSL_DISTRO);
+    let list_out = runner.run("wsl.exe", &["--list", "--verbose"]).ok();
+    let list_stdout = list_out
+        .as_ref()
+        .filter(|out| out.success)
+        .map_or("", |out| out.stdout.as_str());
+
+    let distro = provision::parse_wsl_list_verbose(list_stdout, KEEL_WSL_DISTRO);
     if !distro.exists {
         return Err(KeelError::new(
             "WSL_DISTRO_MISSING",
             "keel-wsl is not provisioned yet; nothing to compact",
         ));
     }
+
+    let other_running = parse_other_running_distros(list_stdout, KEEL_WSL_DISTRO);
 
     let vhdx_path = resolve_vhdx_path(data_dir);
     let before_bytes = fs::metadata(&vhdx_path)
@@ -52,6 +152,15 @@ pub fn compact_keel_vhdx(
             )
         })?
         .len();
+
+    match policy {
+        OtherDistroShutdownPolicy::RefuseIfRunning => {
+            if !other_running.is_empty() {
+                return Err(other_distros_running_error(&other_running));
+            }
+        }
+        OtherDistroShutdownPolicy::ForceShutdown => {}
+    }
 
     // Step 1: Safe WSL shutdown so ext4.vhdx is completely unmounted and unlocked
     let shutdown_out = runner.run("wsl.exe", &["--shutdown"])?;
@@ -94,6 +203,14 @@ pub fn compact_keel_vhdx(
         reclaimed_bytes,
         duration_ms,
     })
+}
+
+/// Safely compact `keel-wsl`'s `ext4.vhdx` refusing to shut down other running WSL2 distros.
+pub fn compact_keel_vhdx(
+    runner: &dyn CommandRunner,
+    data_dir: &str,
+) -> KeelResult<VhdxCompactResult> {
+    compact_keel_vhdx_with_policy(runner, data_dir, OtherDistroShutdownPolicy::RefuseIfRunning)
 }
 
 fn run_optimize_vhd_with_fallback(runner: &dyn CommandRunner, vhdx_path: &Path) -> KeelResult<()> {
@@ -404,6 +521,91 @@ mod tests {
         assert_eq!(err.code, "VHDX_ELEVATION_REQUIRED");
         // Verify ext4.vhdx was left intact
         assert_eq!(fs::metadata(&vhdx).map_or(0, |m| m.len()), 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_other_running_distros_filters_target_and_stopped_distros() {
+        let sample = "\
+  NAME            STATE           VERSION
+* Ubuntu          Running         2
+  Debian          Stopped         2
+  keel-wsl        Running         2
+  ubuntu          Running         2
+  Arch Linux      Running         2
+";
+        let others = parse_other_running_distros(sample, KEEL_WSL_DISTRO);
+        assert_eq!(others, vec!["Ubuntu", "Arch Linux"]);
+    }
+
+    #[test]
+    fn compact_aborts_before_shutdown_when_other_distro_running_without_force() {
+        let dir = unique_temp_dir("other_distro_guard");
+        let vhdx = resolve_vhdx_path(&dir.to_string_lossy());
+        fs::create_dir_all(vhdx.parent().expect("vhdx parent")).expect("create wsl dir");
+        fs::write(&vhdx, vec![0u8; 4096]).expect("write 4KB vhdx");
+
+        let runner = MockRunner::new(|prog, args| {
+            if prog == "wsl.exe" && args == ["--list", "--verbose"] {
+                return ok_out(
+                    "  NAME       STATE    VERSION\n* Ubuntu     Running  2\n  keel-wsl   Running  2\n",
+                );
+            }
+            ok_out("")
+        });
+
+        let err = compact_keel_vhdx(&runner, &dir.to_string_lossy())
+            .expect_err("must refuse shutting down Ubuntu");
+        assert_eq!(err.code, "WSL_OTHER_DISTROS_RUNNING");
+        assert!(err
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Ubuntu")));
+
+        let calls = runner.recorded_calls();
+        assert!(!calls
+            .iter()
+            .any(|(p, a)| p == "wsl.exe" && a == &["--shutdown"]));
+        assert!(!calls.iter().any(|(p, _)| p == "powershell.exe"));
+        assert!(!calls.iter().any(|(p, _)| p == "diskpart.exe"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_proceeds_when_other_distro_running_with_force_policy() {
+        let dir = unique_temp_dir("other_distro_force");
+        let vhdx = resolve_vhdx_path(&dir.to_string_lossy());
+        fs::create_dir_all(vhdx.parent().expect("vhdx parent")).expect("create wsl dir");
+        fs::write(&vhdx, vec![0u8; 4096]).expect("write 4KB vhdx");
+
+        let vhdx_clone = vhdx.clone();
+        let runner = MockRunner::new(move |prog, args| {
+            if prog == "wsl.exe" && args == ["--list", "--verbose"] {
+                return ok_out(
+                    "  NAME       STATE    VERSION\n* Ubuntu     Running  2\n  keel-wsl   Running  2\n",
+                );
+            }
+            if prog == "powershell.exe" {
+                let _ = fs::write(&vhdx_clone, vec![0u8; 1024]);
+                return ok_out("");
+            }
+            ok_out("")
+        });
+
+        let result = compact_keel_vhdx_with_policy(
+            &runner,
+            &dir.to_string_lossy(),
+            OtherDistroShutdownPolicy::ForceShutdown,
+        )
+        .expect("force policy should proceed");
+        assert_eq!(result.reclaimed_bytes, 3072);
+
+        let calls = runner.recorded_calls();
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "wsl.exe" && a == &["--shutdown"]));
 
         let _ = fs::remove_dir_all(&dir);
     }

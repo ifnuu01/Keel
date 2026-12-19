@@ -565,18 +565,76 @@ pub async fn provision_keel_wsl(
     Ok(status)
 }
 
+/// RAII guard that unconditionally invokes its cleanup/resume callback when dropped.
+struct PauseGuard<F: FnOnce()> {
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce()> PauseGuard<F> {
+    fn new(on_drop: F) -> Self {
+        Self {
+            on_drop: Some(on_drop),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for PauseGuard<F> {
+    fn drop(&mut self) {
+        if let Some(callback) = self.on_drop.take() {
+            callback();
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn compact_keel_vhdx(
     app: AppHandle,
     state: State<'_, AppState>,
+    force_shutdown_other_distros: Option<bool>,
 ) -> KeelResult<VhdxCompactResult> {
+    let policy = vhdx_compact::OtherDistroShutdownPolicy::from_force_flag(
+        force_shutdown_other_distros.unwrap_or(false),
+    );
+
+    if policy == vhdx_compact::OtherDistroShutdownPolicy::RefuseIfRunning {
+        tokio::task::spawn_blocking(|| {
+            let runner = SystemCommandRunner;
+            vhdx_compact::ensure_no_other_running_distros(&runner, KEEL_WSL_DISTRO)
+        })
+        .await
+        .map_err(|err| {
+            KeelError::with_detail(
+                "WSL_TASK_JOIN_ERROR",
+                "WSL running distro check task failed",
+                err.to_string(),
+            )
+        })??;
+    }
+
+    // Pause telemetry and idle-sleep probes before stopping/compacting WSL2, and guarantee resume.
+    state.telemetry_controller.stop();
+    state.idle_sleep_monitor.stop();
+    let resume_app = app.clone();
+    let _monitor_guard = PauseGuard::new(move || {
+        let resume_state = resume_app.state::<AppState>();
+        if !resume_state.is_quitting() {
+            resume_state.idle_sleep_monitor.start(resume_app.clone());
+            if resume_app
+                .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+                .is_some()
+            {
+                resume_state.telemetry_controller.start(resume_app.clone());
+            }
+        }
+    });
+
     let stopped_status = state.stop_engine().await;
     let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &stopped_status);
 
     let data_dir = state.data_dir.clone();
     let compact_result = tokio::task::spawn_blocking(move || {
         let runner = SystemCommandRunner;
-        vhdx_compact::compact_keel_vhdx(&runner, &data_dir)
+        vhdx_compact::compact_keel_vhdx_with_policy(&runner, &data_dir, policy)
     })
     .await
     .map_err(|err| {
@@ -745,6 +803,34 @@ mod tests {
     fn decode_windows_output_handles_utf8_with_bom() {
         let bytes = b"\xEF\xBB\xBFWSL version: 2.3.24.0";
         assert_eq!(decode_windows_output(bytes), "WSL version: 2.3.24.0");
+    }
+
+    #[test]
+    fn pause_guard_runs_resume_on_ok_and_early_err() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ok_flow = || -> Result<(), &'static str> {
+            let counter = Arc::clone(&calls);
+            let _guard = PauseGuard::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+            });
+            Ok(())
+        };
+        assert!(ok_flow().is_ok());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        let err_flow = || -> Result<(), &'static str> {
+            let counter = Arc::clone(&calls);
+            let _guard = PauseGuard::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+            });
+            Err("boom")?;
+            Ok(())
+        };
+        assert_eq!(err_flow(), Err("boom"));
+        assert_eq!(calls.load(Ordering::Acquire), 2);
     }
 
     #[test]

@@ -21,13 +21,9 @@ pub fn compute_wsl_recommendation(
 
     let (memory_limit_gb, mut swap_gb, auto_memory_reclaim, memory_options_gb) = match host_ram_gb {
         0..=8 => (4, 4, AutoMemoryReclaimMode::DropCache, vec![2, 4]),
-        9..=16 => (6, 4, AutoMemoryReclaimMode::Gradual, vec![2, 4, 6, 8, 10]),
-        17..=32 => (
-            8,
-            6,
-            AutoMemoryReclaimMode::Gradual,
-            vec![4, 6, 8, 12, 16],
-        ),
+        9..=14 => (4, 4, AutoMemoryReclaimMode::DropCache, vec![2, 4, 6, 8, 10]),
+        15..=16 => (6, 4, AutoMemoryReclaimMode::DropCache, vec![2, 4, 6, 8, 10]),
+        17..=32 => (8, 6, AutoMemoryReclaimMode::Gradual, vec![4, 6, 8, 12, 16]),
         _ => (
             12,
             8,
@@ -119,12 +115,57 @@ mod tests {
     }
 
     #[test]
-    fn tier_16gb_host_sets_6gb_ram_4gb_swap_gradual_headless() {
+    fn tier_13_7gb_usable_laptop_sets_4gb_ram_4gb_swap_dropcache() {
+        // 13.7 GiB usable (rounds to 14 GB) on a 16 GB laptop with iGPU reserved
+        let usable_gib = (137 * BYTES_PER_GIB) / 10;
+        let rec_gib = compute_wsl_recommendation(usable_gib, Some(gib(100)));
+        assert_eq!(rec_gib.host_ram_gb, 14);
+        assert_eq!(rec_gib.memory_limit_gb, 4);
+        assert_eq!(rec_gib.swap_gb, 4);
+        assert_eq!(
+            rec_gib.auto_memory_reclaim,
+            AutoMemoryReclaimMode::DropCache
+        );
+        assert!(!rec_gib.gui_applications);
+        assert_eq!(rec_gib.memory_options_gb, vec![2, 4, 6, 8, 10]);
+
+        // 13.7 GB decimal bytes (~12.76 GiB, rounds to 13 GB)
+        let rec_dec = compute_wsl_recommendation(13_700_000_000, Some(gib(100)));
+        assert_eq!(rec_dec.host_ram_gb, 13);
+        assert_eq!(rec_dec.memory_limit_gb, 4);
+        assert_eq!(rec_dec.swap_gb, 4);
+        assert_eq!(
+            rec_dec.auto_memory_reclaim,
+            AutoMemoryReclaimMode::DropCache
+        );
+        assert!(!rec_dec.gui_applications);
+        assert_eq!(rec_dec.memory_options_gb, vec![2, 4, 6, 8, 10]);
+    }
+
+    #[test]
+    fn tier_14gb_and_15gb_boundaries_split_cleanly() {
+        let rec_14 = compute_wsl_recommendation(gib(14), Some(gib(100)));
+        assert_eq!(rec_14.host_ram_gb, 14);
+        assert_eq!(rec_14.memory_limit_gb, 4);
+        assert_eq!(rec_14.swap_gb, 4);
+        assert_eq!(rec_14.auto_memory_reclaim, AutoMemoryReclaimMode::DropCache);
+        assert_eq!(rec_14.memory_options_gb, vec![2, 4, 6, 8, 10]);
+
+        let rec_15 = compute_wsl_recommendation(gib(15), Some(gib(100)));
+        assert_eq!(rec_15.host_ram_gb, 15);
+        assert_eq!(rec_15.memory_limit_gb, 6);
+        assert_eq!(rec_15.swap_gb, 4);
+        assert_eq!(rec_15.auto_memory_reclaim, AutoMemoryReclaimMode::DropCache);
+        assert_eq!(rec_15.memory_options_gb, vec![2, 4, 6, 8, 10]);
+    }
+
+    #[test]
+    fn tier_16gb_host_sets_6gb_ram_4gb_swap_dropcache_headless() {
         let rec = compute_wsl_recommendation(gib(16), Some(gib(100)));
         assert_eq!(rec.host_ram_gb, 16);
         assert_eq!(rec.memory_limit_gb, 6);
         assert_eq!(rec.swap_gb, 4);
-        assert_eq!(rec.auto_memory_reclaim, AutoMemoryReclaimMode::Gradual);
+        assert_eq!(rec.auto_memory_reclaim, AutoMemoryReclaimMode::DropCache);
         assert!(!rec.gui_applications);
         assert_eq!(rec.memory_options_gb, vec![2, 4, 6, 8, 10]);
     }
