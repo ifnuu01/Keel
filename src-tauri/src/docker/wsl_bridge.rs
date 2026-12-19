@@ -1,11 +1,14 @@
 use crate::contracts::{EngineMode, KeelError, KeelResult};
 use crate::docker::mtls_relay::{
-    dial_or_recover_mtls, proxy_bidirectional, proxy_http_stdio_fallback, DockerMtlsRelayManager,
+    build_single_line_wsl_sh_wrapper, dial_or_recover_mtls, proxy_bidirectional,
+    proxy_http_stdio_fallback, DockerMtlsRelayManager,
 };
 use crate::docker::named_pipe_bridge::format_http_503_json;
 use crate::state::KEEL_WSL_DISTRO;
 use crate::wsl::{build_hidden_command, decode_windows_output};
 use base64::Engine as _;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +26,24 @@ pub const WSL_BRIDGE_URL: &str = "http://127.0.0.1:23750";
 
 /// Default Docker daemon Unix socket path inside WSL2 distros.
 pub const WSL_DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
+
+/// Sentinel file inside WSL2 telling the supervised `dockerd` loop to exit cleanly.
+pub const WSL_DOCKERD_STOP_SENTINEL: &str = "/run/keel-dockerd.stop";
+
+/// PID file for the lightweight POSIX `sh` loop supervising `dockerd`.
+pub const WSL_DOCKERD_SUPERVISOR_PID: &str = "/run/keel-dockerd-supervisor.pid";
+
+/// Timeout for `wsl.exe -l -v` distro discovery calls.
+pub const WSL_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for per-distro capability probe calls.
+pub const WSL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for `dockerd` launch & socket readiness.
+pub const WSL_DOCKERD_START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Timeout for `wsl.exe --terminate <distro>` recovery/stop calls.
+pub const WSL_TERMINATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent client connections allowed on the loopback HTTP fallback bridge.
 pub const MAX_CONCURRENT_BRIDGE_CONNECTIONS: usize = 64;
@@ -65,6 +86,82 @@ pub struct DistroCapabilities {
     pub has_socat: bool,
     pub has_socat_openssl: bool,
     pub has_python3: bool,
+}
+
+/// Structured outcome of WSL2 distro discovery so callers never confuse
+/// a missing distro with a hung or incomplete distro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistroDiscoveryOutcome {
+    Ready(String),
+    Unresponsive {
+        distro: String,
+        reason: String,
+    },
+    MissingCapabilities {
+        distro: String,
+        caps: DistroCapabilities,
+    },
+    NotProvisioned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CapabilityProbeResult {
+    Ready(DistroCapabilities),
+    Unresponsive(String),
+}
+
+trait WslDiscoveryRunner: Send + Sync {
+    fn list_distros<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+    fn probe_distro<'a>(
+        &'a self,
+        distro: &'a str,
+    ) -> Pin<Box<dyn Future<Output = CapabilityProbeResult> + Send + 'a>>;
+}
+
+struct RealWslDiscoveryRunner;
+
+impl WslDiscoveryRunner for RealWslDiscoveryRunner {
+    fn list_distros<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut cmd = tokio::process::Command::new("wsl.exe");
+            cmd.args(["-l", "-v"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            match tokio::time::timeout(WSL_LIST_TIMEOUT, cmd.output()).await {
+                Ok(Ok(out)) if out.status.success() => Ok(decode_wsl_output(&out.stdout)),
+                Ok(Ok(out)) => {
+                    let stderr = decode_wsl_output(&out.stderr);
+                    Err(format!(
+                        "wsl.exe -l -v exited with {:?}: {}",
+                        out.status.code(),
+                        stderr.trim()
+                    ))
+                }
+                Ok(Err(err)) => Err(format!("wsl.exe unavailable: {err}")),
+                Err(_) => Err(format!(
+                    "wsl.exe -l -v timed out after {}s",
+                    WSL_LIST_TIMEOUT.as_secs()
+                )),
+            }
+        })
+    }
+
+    fn probe_distro<'a>(
+        &'a self,
+        distro: &'a str,
+    ) -> Pin<Box<dyn Future<Output = CapabilityProbeResult> + Send + 'a>> {
+        Box::pin(async move { probe_distro_capabilities_async(distro).await })
+    }
 }
 
 struct ActiveWslBridge {
@@ -243,64 +340,207 @@ pub fn build_relay_command_args(
     }
 }
 
-fn probe_distro_capabilities(distro: &str) -> DistroCapabilities {
-    let probe_script = concat!(
+fn build_capability_probe_script() -> &'static str {
+    concat!(
         "printf 'dockerd=%s\\n' \"$( (test -x /usr/bin/dockerd || command -v dockerd >/dev/null 2>&1) && echo 1 || echo 0 )\"; ",
         "printf 'socat=%s\\n' \"$( command -v socat >/dev/null 2>&1 && echo 1 || echo 0 )\"; ",
         "printf 'socat_openssl=%s\\n' \"$( (command -v socat >/dev/null 2>&1 && socat -V 2>/dev/null | grep -q 'WITH_OPENSSL 1') && echo 1 || echo 0 )\"; ",
         "printf 'python3=%s\\n' \"$( command -v python3 >/dev/null 2>&1 && echo 1 || echo 0 )\""
-    );
-    let mut cmd = build_hidden_command("wsl.exe");
-    cmd.args(["-d", distro, "--", "sh", "-c", probe_script]);
-    cmd.stdin(Stdio::null());
+    )
+}
 
-    match cmd.output() {
+fn run_sync_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|err| err.to_string()),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("command timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.to_string());
+            }
+        }
+    }
+}
+
+fn probe_distro_capabilities_sync(distro: &str) -> CapabilityProbeResult {
+    let wrapper = build_single_line_wsl_sh_wrapper(build_capability_probe_script());
+    let mut cmd = build_hidden_command("wsl.exe");
+    cmd.args(["-d", distro, "-u", "root", "--exec", "sh", "-c", &wrapper]);
+
+    match run_sync_command_with_timeout(cmd, WSL_PROBE_TIMEOUT) {
         Ok(out) if out.status.success() => {
             let decoded = decode_wsl_output(&out.stdout);
-            parse_distro_capabilities(&decoded)
+            CapabilityProbeResult::Ready(parse_distro_capabilities(&decoded))
         }
         Ok(out) => {
+            let stderr = decode_wsl_output(&out.stderr);
             debug!(
                 distro = %distro,
                 status = ?out.status.code(),
+                stderr = %stderr.trim(),
                 "Capability probe returned non-zero"
             );
-            DistroCapabilities::default()
+            CapabilityProbeResult::Unresponsive(format!(
+                "capability probe exited with {:?}: {}",
+                out.status.code(),
+                stderr.trim()
+            ))
         }
-        Err(err) => {
+        Err(reason) => {
+            debug!(distro = %distro, reason = %reason, "Failed probing capabilities in WSL2 distro");
+            CapabilityProbeResult::Unresponsive(reason)
+        }
+    }
+}
+
+async fn probe_distro_capabilities_async(distro: &str) -> CapabilityProbeResult {
+    let wrapper = build_single_line_wsl_sh_wrapper(build_capability_probe_script());
+    let mut cmd = build_hidden_tokio_wsl_exec(distro);
+    cmd.args(["sh", "-c", &wrapper])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match tokio::time::timeout(WSL_PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let decoded = decode_wsl_output(&out.stdout);
+            CapabilityProbeResult::Ready(parse_distro_capabilities(&decoded))
+        }
+        Ok(Ok(out)) => {
+            let stderr = decode_wsl_output(&out.stderr);
+            debug!(
+                distro = %distro,
+                status = ?out.status.code(),
+                stderr = %stderr.trim(),
+                "Capability probe returned non-zero"
+            );
+            CapabilityProbeResult::Unresponsive(format!(
+                "capability probe exited with {:?}: {}",
+                out.status.code(),
+                stderr.trim()
+            ))
+        }
+        Ok(Err(err)) => {
             debug!(distro = %distro, error = %err, "Failed probing capabilities in WSL2 distro");
-            DistroCapabilities::default()
+            CapabilityProbeResult::Unresponsive(format!("capability probe failed: {err}"))
+        }
+        Err(_) => {
+            debug!(distro = %distro, timeout_s = WSL_PROBE_TIMEOUT.as_secs(), "Capability probe timed out");
+            CapabilityProbeResult::Unresponsive(format!(
+                "capability probe timed out after {}s",
+                WSL_PROBE_TIMEOUT.as_secs()
+            ))
         }
     }
 }
 
 /// Returns whether `socat` inside `distro` is compiled with `WITH_OPENSSL 1` for mTLS relays.
 pub fn probe_socat_openssl_support(distro: &str) -> bool {
-    probe_distro_capabilities(distro).has_socat_openssl
+    match probe_distro_capabilities_sync(distro) {
+        CapabilityProbeResult::Ready(caps) => caps.has_socat_openssl,
+        CapabilityProbeResult::Unresponsive(_) => false,
+    }
+}
+
+async fn discover_distro_outcome_with_runner(
+    runner: &dyn WslDiscoveryRunner,
+    mode: EngineMode,
+) -> DistroDiscoveryOutcome {
+    let decoded = match runner.list_distros().await {
+        Ok(stdout) => stdout,
+        Err(reason) => {
+            debug!(reason = %reason, "wsl.exe -l -v failed");
+            return DistroDiscoveryOutcome::NotProvisioned;
+        }
+    };
+
+    let parsed = parse_wsl_list_verbose_distros(&decoded);
+    let ranked = rank_wsl_distros_for_mode(&parsed, mode);
+    if ranked.is_empty() {
+        return DistroDiscoveryOutcome::NotProvisioned;
+    }
+
+    let mut first_unresponsive: Option<(String, String)> = None;
+    let mut first_missing: Option<(String, DistroCapabilities)> = None;
+
+    for candidate in ranked {
+        debug!(distro = %candidate.name, state = %candidate.state, ?mode, "Probing WSL2 distro");
+        match runner.probe_distro(&candidate.name).await {
+            CapabilityProbeResult::Ready(caps) => {
+                if let Some(backend) = select_relay_backend(caps, mode) {
+                    info!(distro = %candidate.name, ?backend, ?mode, "Discovered Docker-capable WSL2 distro");
+                    return DistroDiscoveryOutcome::Ready(candidate.name);
+                }
+                if first_missing.is_none() {
+                    first_missing = Some((candidate.name, caps));
+                }
+            }
+            CapabilityProbeResult::Unresponsive(reason) => {
+                warn!(distro = %candidate.name, reason = %reason, "WSL2 distro exists but probe failed");
+                if first_unresponsive.is_none() {
+                    first_unresponsive = Some((candidate.name, reason));
+                }
+            }
+        }
+    }
+
+    if let Some((distro, reason)) = first_unresponsive {
+        return DistroDiscoveryOutcome::Unresponsive { distro, reason };
+    }
+    if let Some((distro, caps)) = first_missing {
+        return DistroDiscoveryOutcome::MissingCapabilities { distro, caps };
+    }
+    DistroDiscoveryOutcome::NotProvisioned
+}
+
+/// Discovers a WSL2 distro asynchronously with strict timeouts and structured diagnostics.
+/// Never misreports an existing but unresponsive `keel-wsl` as `NotProvisioned`.
+pub async fn discover_docker_wsl_distro_outcome_for_mode(
+    mode: EngineMode,
+) -> DistroDiscoveryOutcome {
+    let runner = RealWslDiscoveryRunner;
+    discover_distro_outcome_with_runner(&runner, mode).await
 }
 
 /// Discovers the highest-priority WSL2 distro on the host that has `dockerd` + a supported relay.
-/// Uses [`EngineMode::Auto`] compatibility discovery.
+/// Uses [`EngineMode::Auto`] compatibility discovery with bounded timeouts.
 pub fn discover_docker_wsl_distro() -> Option<String> {
     discover_docker_wsl_distro_for_mode(EngineMode::Auto)
 }
 
-/// Discovers a Docker-capable WSL2 distro honoring [`EngineMode`].
+/// Discovers a Docker-capable WSL2 distro honoring [`EngineMode`] with bounded timeouts.
 /// In [`EngineMode::KeelIsolated`], ONLY `keel-wsl` with `dockerd` + `socat` is accepted.
 pub fn discover_docker_wsl_distro_for_mode(mode: EngineMode) -> Option<String> {
     let mut cmd = build_hidden_command("wsl.exe");
     cmd.args(["-l", "-v"]);
-    cmd.stdin(Stdio::null());
 
-    let output = match cmd.output() {
+    let output = match run_sync_command_with_timeout(cmd, WSL_LIST_TIMEOUT) {
         Ok(out) if out.status.success() => out,
         Ok(out) => {
             let stderr = decode_wsl_output(&out.stderr);
             debug!(status = ?out.status.code(), stderr = %stderr, "wsl.exe -l -v failed");
             return None;
         }
-        Err(err) => {
-            debug!(error = %err, "wsl.exe unavailable for distro discovery");
+        Err(reason) => {
+            debug!(reason = %reason, "wsl.exe unavailable or timed out for distro discovery");
             return None;
         }
     };
@@ -311,10 +551,12 @@ pub fn discover_docker_wsl_distro_for_mode(mode: EngineMode) -> Option<String> {
 
     for candidate in ranked {
         debug!(distro = %candidate.name, state = %candidate.state, ?mode, "Probing WSL2 distro");
-        let caps = probe_distro_capabilities(&candidate.name);
-        if let Some(backend) = select_relay_backend(caps, mode) {
-            info!(distro = %candidate.name, ?backend, ?mode, "Discovered Docker-capable WSL2 distro");
-            return Some(candidate.name);
+        if let CapabilityProbeResult::Ready(caps) = probe_distro_capabilities_sync(&candidate.name)
+        {
+            if let Some(backend) = select_relay_backend(caps, mode) {
+                info!(distro = %candidate.name, ?backend, ?mode, "Discovered Docker-capable WSL2 distro");
+                return Some(candidate.name);
+            }
         }
     }
 
@@ -384,26 +626,107 @@ fn validate_distro_name(distro: &str) -> KeelResult<&str> {
     Ok(trimmed)
 }
 
-fn build_hidden_tokio_wsl(distro: &str) -> tokio::process::Command {
+fn build_hidden_tokio_wsl_exec(distro: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("wsl.exe");
-    cmd.args(["-d", distro, "-u", "root", "--"]);
+    // `--exec` bypasses WSL2's outer default shell so `$VAR` and `$(...)` are not pre-expanded.
+    cmd.args(["-d", distro, "-u", "root", "--exec"]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.kill_on_drop(true);
     cmd
 }
 
-fn run_wsl_root_sh(distro: &str, script: &str) -> KeelResult<std::process::Output> {
-    let mut cmd = build_hidden_command("wsl.exe");
-    cmd.args(["-d", distro, "-u", "root", "--", "sh", "-c", script]);
-    cmd.stdin(Stdio::null());
-    cmd.output().map_err(|err| {
-        KeelError::with_detail(
+async fn run_wsl_root_sh_timeout(
+    distro: &str,
+    script: &str,
+    timeout: Duration,
+) -> KeelResult<std::process::Output> {
+    let wrapper = build_single_line_wsl_sh_wrapper(script);
+    let mut cmd = build_hidden_tokio_wsl_exec(distro);
+    cmd.args(["sh", "-c", &wrapper])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(err)) => Err(KeelError::with_detail(
             "WSL_BRIDGE_ERROR",
             format!("Failed to execute wsl.exe for distro '{distro}'"),
             err.to_string(),
-        )
-    })
+        )),
+        Err(_) => Err(KeelError::with_detail(
+            "WSL_BRIDGE_TIMEOUT",
+            format!(
+                "Timed out executing WSL2 command inside '{distro}' after {}s",
+                timeout.as_secs()
+            ),
+            "wsl.exe did not exit before deadline",
+        )),
+    }
+}
+
+/// Touches the `/run/keel-dockerd.stop` sentinel inside `distro` so the supervised `dockerd`
+/// loop exits cleanly instead of restarting during sleep/stop/terminate.
+pub async fn touch_dockerd_stop_sentinel(distro: &str) {
+    let script = format!("mkdir -p /run && touch {WSL_DOCKERD_STOP_SENTINEL}");
+    match run_wsl_root_sh_timeout(distro, &script, Duration::from_secs(3)).await {
+        Ok(out) if out.status.success() => {
+            debug!(distro = %distro, "Touched dockerd stop sentinel");
+        }
+        Ok(out) => {
+            debug!(
+                distro = %distro,
+                status = ?out.status.code(),
+                "dockerd stop sentinel command exited non-zero"
+            );
+        }
+        Err(err) => {
+            debug!(distro = %distro, error = %err, "Failed touching dockerd stop sentinel (distro may already be stopped)");
+        }
+    }
+}
+
+/// Terminates a WSL2 distro asynchronously with a strict timeout.
+pub async fn terminate_wsl_distro(distro: &str) -> KeelResult<()> {
+    let distro = validate_distro_name(distro)?;
+    let mut cmd = tokio::process::Command::new("wsl.exe");
+    cmd.args(["--terminate", distro])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    match tokio::time::timeout(WSL_TERMINATE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            info!(distro = %distro, "Terminated WSL2 distro");
+            Ok(())
+        }
+        Ok(Ok(out)) => {
+            let stderr = decode_wsl_output(&out.stderr);
+            warn!(distro = %distro, status = ?out.status.code(), stderr = %stderr.trim(), "wsl.exe --terminate returned non-zero");
+            Err(KeelError::with_detail(
+                "WSL_TERMINATE_FAILED",
+                format!("Failed terminating WSL2 distro '{distro}'"),
+                stderr.trim().to_string(),
+            ))
+        }
+        Ok(Err(err)) => Err(KeelError::with_detail(
+            "WSL_TERMINATE_FAILED",
+            format!("Failed running wsl.exe --terminate for '{distro}'"),
+            err.to_string(),
+        )),
+        Err(_) => Err(KeelError::with_detail(
+            "WSL_TERMINATE_TIMEOUT",
+            format!(
+                "Timed out terminating WSL2 distro '{distro}' after {}s",
+                WSL_TERMINATE_TIMEOUT.as_secs()
+            ),
+            "wsl.exe --terminate exceeded deadline",
+        )),
+    }
 }
 
 async fn is_loopback_bridge_reachable(port: u16, timeout: Duration) -> bool {
@@ -413,23 +736,28 @@ async fn is_loopback_bridge_reachable(port: u16, timeout: Duration) -> bool {
     )
 }
 
-fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()> {
-    let deadline = Instant::now() + max_wait;
+async fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()> {
+    let deadline = tokio::time::Instant::now() + max_wait;
     loop {
-        if let Ok(out) = run_wsl_root_sh(
+        if let Ok(out) = run_wsl_root_sh_timeout(
             distro,
             "test -S /var/run/docker.sock && pgrep -x dockerd >/dev/null 2>&1",
-        ) {
+            WSL_PROBE_TIMEOUT,
+        )
+        .await
+        {
             if out.status.success() {
                 return Ok(());
             }
         }
 
-        if Instant::now() >= deadline {
-            let log_tail = run_wsl_root_sh(
+        if tokio::time::Instant::now() >= deadline {
+            let log_tail = run_wsl_root_sh_timeout(
                 distro,
                 "tail -n 12 /var/log/keel-dockerd.log 2>/dev/null || true",
+                Duration::from_secs(3),
             )
+            .await
             .ok()
             .map(|o| decode_wsl_output(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
@@ -444,41 +772,66 @@ fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()> {
             ));
         }
 
-        std::thread::sleep(Duration::from_millis(250));
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
-/// Builds the idempotent shell script used to ensure `dockerd` is running inside a WSL2 distro.
+/// Builds the idempotent shell script used to ensure `dockerd` is running under a lightweight
+/// supervisor loop inside a WSL2 distro.
 ///
-/// Prefers `service docker start` when present (Ubuntu/Debian), then falls back to `setsid` (Alpine)
-/// or `nohup` so `dockerd` detaches cleanly before the short-lived `wsl.exe` invocation exits.
+/// The loop:
+/// - removes `/run/keel-dockerd.stop` on normal startup,
+/// - exits cleanly whenever `/run/keel-dockerd.stop` appears (sleep/stop/terminate),
+/// - backs off exponentially (`1s` -> `2s` -> `4s` -> `8s` -> `16s`) and stops after 5 crashes
+///   so an invalid daemon configuration never spins CPU 100%,
+/// - records its PID in `/run/keel-dockerd-supervisor.pid` to avoid duplicate loops.
 pub fn build_start_dockerd_script() -> &'static str {
     concat!(
+        "rm -f /run/keel-dockerd.stop; ",
         "if pgrep -x dockerd >/dev/null 2>&1 && test -S /var/run/docker.sock; then exit 0; fi; ",
         "if command -v service >/dev/null 2>&1; then ",
         "  service docker start </dev/null >/var/log/keel-dockerd.log 2>&1 || true; ",
         "fi; ",
-        "if ! pgrep -x dockerd >/dev/null 2>&1; then ",
-        "  if command -v setsid >/dev/null 2>&1; then ",
-        "    setsid dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 & ",
-        "  else ",
-        "    nohup dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 & ",
+        "if pgrep -x dockerd >/dev/null 2>&1 && test -S /var/run/docker.sock; then exit 0; fi; ",
+        "if [ -f /run/keel-dockerd-supervisor.pid ]; then ",
+        "  OLD_SUP=$(cat /run/keel-dockerd-supervisor.pid 2>/dev/null || true); ",
+        "  if [ -n \"$OLD_SUP\" ] && kill -0 \"$OLD_SUP\" 2>/dev/null; then exit 0; fi; ",
+        "fi; ",
+        "SUP_CMD='echo $$ > /run/keel-dockerd-supervisor.pid; ",
+        "retries=0; max_retries=5; delay=1; ",
+        "trap \"rm -f /run/keel-dockerd-supervisor.pid; exit 0\" INT TERM HUP EXIT; ",
+        "while [ ! -f /run/keel-dockerd.stop ]; do ",
+        "  if pgrep -x dockerd >/dev/null 2>&1; then ",
+        "    sleep 1; ",
+        "    continue; ",
         "  fi; ",
-        "  sleep 0.2; ",
-        "fi"
+        "  dockerd </dev/null >>/var/log/keel-dockerd.log 2>&1; ",
+        "  if [ -f /run/keel-dockerd.stop ]; then exit 0; fi; ",
+        "  retries=$((retries + 1)); ",
+        "  if [ \"$retries\" -ge \"$max_retries\" ]; then exit 1; fi; ",
+        "  sleep \"$delay\"; ",
+        "  if [ \"$delay\" -lt 16 ]; then delay=$((delay * 2)); fi; ",
+        "done'; ",
+        "if command -v setsid >/dev/null 2>&1; then ",
+        "  setsid sh -c \"$SUP_CMD\" </dev/null >/dev/null 2>&1 & ",
+        "else ",
+        "  nohup sh -c \"$SUP_CMD\" </dev/null >/dev/null 2>&1 & ",
+        "fi; ",
+        "sleep 0.2"
     )
 }
 
-fn ensure_dockerd_sync(distro: &str) -> KeelResult<()> {
+async fn ensure_dockerd_async(distro: &str) -> KeelResult<()> {
     let start_dockerd_script = build_start_dockerd_script();
 
-    let start_out = run_wsl_root_sh(distro, start_dockerd_script)?;
+    let start_out =
+        run_wsl_root_sh_timeout(distro, start_dockerd_script, WSL_DOCKERD_START_TIMEOUT).await?;
     if !start_out.status.success() {
         let stderr = decode_wsl_output(&start_out.stderr);
         warn!(distro = %distro, stderr = %stderr, "dockerd startup command returned non-zero");
     }
 
-    wait_for_docker_sock(distro, Duration::from_secs(15))
+    wait_for_docker_sock(distro, WSL_DOCKERD_START_TIMEOUT).await
 }
 
 async fn bind_loopback_listener() -> KeelResult<TcpListener> {
@@ -522,7 +875,7 @@ async fn handle_bridge_connection(
         }
     }
 
-    let mut cmd = build_hidden_tokio_wsl(&distro);
+    let mut cmd = build_hidden_tokio_wsl_exec(&distro);
     cmd.args(&relay_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -556,16 +909,16 @@ pub async fn ensure_wsl_dockerd_ready(distro: &str, mode: EngineMode) -> KeelRes
         ));
     }
 
-    let distro_for_probe = distro.clone();
-    let caps = tokio::task::spawn_blocking(move || probe_distro_capabilities(&distro_for_probe))
-        .await
-        .map_err(|err| {
-            KeelError::with_detail(
-                "WSL_BRIDGE_ERROR",
-                "WSL2 capability probe task failed",
-                err.to_string(),
-            )
-        })?;
+    let caps = match probe_distro_capabilities_async(&distro).await {
+        CapabilityProbeResult::Ready(caps) => caps,
+        CapabilityProbeResult::Unresponsive(reason) => {
+            return Err(KeelError::with_detail(
+                "KEEL_WSL_UNRESPONSIVE",
+                format!("WSL2 distro '{distro}' is registered but unresponsive during probe"),
+                reason,
+            ));
+        }
+    };
 
     let backend = select_relay_backend(caps, mode).ok_or_else(|| {
         let hint = match mode {
@@ -583,16 +936,7 @@ pub async fn ensure_wsl_dockerd_ready(distro: &str, mode: EngineMode) -> KeelRes
         )
     })?;
 
-    let distro_for_dockerd = distro.clone();
-    tokio::task::spawn_blocking(move || ensure_dockerd_sync(&distro_for_dockerd))
-        .await
-        .map_err(|err| {
-            KeelError::with_detail(
-                "WSL_BRIDGE_ERROR",
-                "WSL2 dockerd startup task failed",
-                err.to_string(),
-            )
-        })??;
+    ensure_dockerd_async(&distro).await?;
 
     if let Ok(mut guard) = active_dockerd_distro_slot().lock() {
         *guard = Some(distro);
@@ -949,11 +1293,112 @@ mod tests {
     }
 
     #[test]
-    fn start_dockerd_script_detaches_with_setsid_and_logs() {
+    fn start_dockerd_script_uses_sentinel_backoff_and_retry_cap() {
         let script = build_start_dockerd_script();
-        assert!(script.contains("setsid dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 &"));
-        assert!(script.contains("nohup dockerd </dev/null >/var/log/keel-dockerd.log 2>&1 &"));
+        assert!(script.contains("rm -f /run/keel-dockerd.stop"));
+        assert!(script.contains("[ ! -f /run/keel-dockerd.stop ]"));
+        assert!(script.contains("max_retries=5"));
+        assert!(script.contains("delay=$((delay * 2))"));
+        assert!(script.contains("/run/keel-dockerd-supervisor.pid"));
+        assert!(script.contains(">>/var/log/keel-dockerd.log 2>&1"));
+        assert!(script.contains("setsid sh -c"));
+        assert!(script.contains("nohup sh -c"));
         assert!(script.contains("sleep 0.2"));
+    }
+
+    struct MockDiscoveryRunner {
+        list_result: Result<String, String>,
+        probe_result: CapabilityProbeResult,
+    }
+
+    impl WslDiscoveryRunner for MockDiscoveryRunner {
+        fn list_distros<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let res = self.list_result.clone();
+            Box::pin(async move { res })
+        }
+
+        fn probe_distro<'a>(
+            &'a self,
+            _distro: &'a str,
+        ) -> Pin<Box<dyn Future<Output = CapabilityProbeResult> + Send + 'a>> {
+            let res = self.probe_result.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_outcome_distinguishes_unresponsive_from_not_provisioned() {
+        let runner = MockDiscoveryRunner {
+            list_result: Ok(
+                "  NAME STATE VERSION\n* keel-wsl Running 2\n  Ubuntu Running 2\n".to_string(),
+            ),
+            probe_result: CapabilityProbeResult::Unresponsive(
+                "capability probe timed out after 5s".to_string(),
+            ),
+        };
+        let outcome = discover_distro_outcome_with_runner(&runner, EngineMode::KeelIsolated).await;
+        assert_eq!(
+            outcome,
+            DistroDiscoveryOutcome::Unresponsive {
+                distro: "keel-wsl".to_string(),
+                reason: "capability probe timed out after 5s".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_outcome_reports_missing_capabilities_and_ready_and_not_provisioned() {
+        let missing_runner = MockDiscoveryRunner {
+            list_result: Ok("  NAME STATE VERSION\n  keel-wsl Stopped 2\n".to_string()),
+            probe_result: CapabilityProbeResult::Ready(DistroCapabilities {
+                has_dockerd: true,
+                has_socat: false,
+                has_socat_openssl: false,
+                has_python3: false,
+            }),
+        };
+        assert_eq!(
+            discover_distro_outcome_with_runner(&missing_runner, EngineMode::KeelIsolated).await,
+            DistroDiscoveryOutcome::MissingCapabilities {
+                distro: "keel-wsl".to_string(),
+                caps: DistroCapabilities {
+                    has_dockerd: true,
+                    has_socat: false,
+                    has_socat_openssl: false,
+                    has_python3: false,
+                },
+            }
+        );
+
+        let ready_runner = MockDiscoveryRunner {
+            list_result: Ok("  NAME STATE VERSION\n  keel-wsl Running 2\n".to_string()),
+            probe_result: CapabilityProbeResult::Ready(DistroCapabilities {
+                has_dockerd: true,
+                has_socat: true,
+                has_socat_openssl: true,
+                has_python3: false,
+            }),
+        };
+        assert_eq!(
+            discover_distro_outcome_with_runner(&ready_runner, EngineMode::KeelIsolated).await,
+            DistroDiscoveryOutcome::Ready("keel-wsl".to_string())
+        );
+
+        let empty_runner = MockDiscoveryRunner {
+            list_result: Ok("  NAME STATE VERSION\n* Ubuntu Running 2\n".to_string()),
+            probe_result: CapabilityProbeResult::Ready(DistroCapabilities {
+                has_dockerd: true,
+                has_socat: true,
+                has_socat_openssl: true,
+                has_python3: true,
+            }),
+        };
+        assert_eq!(
+            discover_distro_outcome_with_runner(&empty_runner, EngineMode::KeelIsolated).await,
+            DistroDiscoveryOutcome::NotProvisioned
+        );
     }
 
     #[test]

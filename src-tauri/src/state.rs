@@ -8,15 +8,18 @@ use crate::docker::builds_networks::{
     is_same_build_window, spawn_buildkit_history_watcher, BuildProgressEvent,
     CliBuildProgressEvent, MAX_BUILD_LOG_LINES,
 };
-use crate::docker::wsl_bridge::{ensure_wsl_dockerd_ready, RelayBackend};
+use crate::docker::wsl_bridge::{
+    discover_docker_wsl_distro_outcome_for_mode, ensure_wsl_dockerd_ready, terminate_wsl_distro,
+    touch_dockerd_stop_sentinel, DistroDiscoveryOutcome, RelayBackend,
+};
 use crate::docker::{
-    abort_named_pipe_wake, active_wsl_bridge_distro, discover_docker_wsl_distro_for_mode,
-    docker_desktop_exe_exists, ensure_named_pipe_bridge_with_wake,
-    ensure_wsl_docker_bridge_for_mode, is_named_pipe_sleeping, is_named_pipe_waking,
-    set_named_pipe_sleeping, spawn_event_watcher, stop_named_pipe_bridge, stop_wsl_docker_bridge,
-    BackoffPolicy, DockerClient, DockerClientConfig, DockerEventBus, EngineLifecycleState,
-    EngineStatus, EventWatcherHandle, ImportCancellationRegistry, LogsExecManager, PipeWakeCallback,
-    PushCancellationRegistry, DEFAULT_KEEL_PIPE,
+    abort_named_pipe_wake, active_wsl_bridge_distro, docker_desktop_exe_exists,
+    ensure_named_pipe_bridge_with_wake, ensure_wsl_docker_bridge_for_mode, is_named_pipe_sleeping,
+    is_named_pipe_waking, set_named_pipe_sleeping, spawn_event_watcher_with_offline_hook,
+    stop_named_pipe_bridge, stop_wsl_docker_bridge, BackoffPolicy, DockerClient,
+    DockerClientConfig, DockerEventBus, EngineLifecycleState, EngineStatus, EventWatcherHandle,
+    ImportCancellationRegistry, LogsExecManager, OfflineCallback, PipeWakeCallback,
+    PushCancellationRegistry, DEFAULT_KEEL_PIPE, DEFAULT_OFFLINE_FAILURE_THRESHOLD,
 };
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
@@ -24,7 +27,7 @@ use crate::wsl::supervisor::WslKeepaliveSupervisor;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -141,6 +144,8 @@ pub struct AppState {
     buildkit_watcher_generation: AtomicU64,
     buildkit_stream_connected: AtomicBool,
     disk_usage_dirty: AtomicBool,
+    recovery_in_progress: AtomicBool,
+    last_event_recovery_at: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -191,13 +196,44 @@ impl AppState {
             buildkit_watcher_generation: AtomicU64::new(0),
             buildkit_stream_connected: AtomicBool::new(false),
             disk_usage_dirty: AtomicBool::new(false),
+            recovery_in_progress: AtomicBool::new(false),
+            last_event_recovery_at: Mutex::new(None),
         }
     }
 
     pub fn set_app_handle(&self, app: AppHandle) {
         if let Ok(mut guard) = self.app_handle.lock() {
-            *guard = Some(app);
+            *guard = Some(app.clone());
         }
+        let hook_app = app;
+        self.wsl_supervisor
+            .set_on_restart_hook(Arc::new(move |distro| {
+                let app = hook_app.clone();
+                Box::pin(async move {
+                    if is_named_pipe_sleeping() || is_named_pipe_waking() {
+                        return;
+                    }
+                    let state = app.state::<AppState>();
+                    let gen_before = state.stop_generation();
+                    let engine_mode = state.config.read().await.engine_mode;
+                    if let Err(err) = ensure_wsl_dockerd_ready(&distro, engine_mode).await {
+                        warn!(
+                            distro = %distro,
+                            error = %err,
+                            "Failed ensuring dockerd ready after keepalive watchdog respawn"
+                        );
+                        return;
+                    }
+                    if state.stop_generation() != gen_before || is_named_pipe_sleeping() {
+                        return;
+                    }
+                    if let Ok(client) = state.reconnect_docker_client().await {
+                        let status = client.to_engine_status(true, Some(distro), None);
+                        crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Running);
+                        let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
+                    }
+                })
+            }));
     }
 
     fn app_handle_cloned(&self) -> Option<AppHandle> {
@@ -284,7 +320,9 @@ impl AppState {
     pub fn register_live_ui_build(&self, record: BuildRecord, cancel: CancellationToken) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(record.started_at, |d| i64::try_from(d.as_secs()).unwrap_or(record.started_at));
+            .map_or(record.started_at, |d| {
+                i64::try_from(d.as_secs()).unwrap_or(record.started_at)
+            });
         let build_id = record.id.clone();
         if let Ok(mut guard) = self.live_ui_builds.lock() {
             guard.insert(
@@ -314,8 +352,11 @@ impl AppState {
                     entry.logs.push_back(evt.line.clone());
                 }
                 if let Some(step) = &evt.step {
-                    if let Some(existing) =
-                        entry.record.steps.iter_mut().find(|s| s.index == step.index)
+                    if let Some(existing) = entry
+                        .record
+                        .steps
+                        .iter_mut()
+                        .find(|s| s.index == step.index)
                     {
                         *existing = step.clone();
                     } else {
@@ -361,21 +402,18 @@ impl AppState {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-        self.live_ui_builds
-            .lock()
-            .ok()
-            .map_or_default(|guard| {
-                guard
-                    .values()
-                    .map(|entry| {
-                        let mut rec = entry.record.clone();
-                        if now >= rec.started_at && rec.status == BuildStatus::Running {
-                            rec.duration_ms = u64::try_from(now - rec.started_at).unwrap_or(0) * 1000;
-                        }
-                        (rec, Vec::from(entry.logs.clone()), entry.last_activity_at)
-                    })
-                    .collect()
-            })
+        self.live_ui_builds.lock().ok().map_or_default(|guard| {
+            guard
+                .values()
+                .map(|entry| {
+                    let mut rec = entry.record.clone();
+                    if now >= rec.started_at && rec.status == BuildStatus::Running {
+                        rec.duration_ms = u64::try_from(now - rec.started_at).unwrap_or(0) * 1000;
+                    }
+                    (rec, Vec::from(entry.logs.clone()), entry.last_activity_at)
+                })
+                .collect()
+        })
     }
 
     /// Returns live steps and logs for an in-flight UI build if currently running.
@@ -389,9 +427,11 @@ impl AppState {
 
     /// Returns `true` when `record` (a CLI `BuildKit` record) is a Keel UI build already in flight.
     pub fn matches_live_ui_build(&self, record: &BuildRecord) -> bool {
-        self.live_ui_builds
-            .lock()
-            .is_ok_and(|guard| guard.values().any(|ui| is_same_build_window(&ui.record, record)))
+        self.live_ui_builds.lock().is_ok_and(|guard| {
+            guard
+                .values()
+                .any(|ui| is_same_build_window(&ui.record, record))
+        })
     }
 
     /// Live UI builds + live CLI builds (drives the global `Active (N)` badge).
@@ -489,23 +529,20 @@ impl AppState {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-        self.live_cli_builds
-            .lock()
-            .ok()
-            .map_or_default(|guard| {
-                guard
-                    .values()
-                    .map(|entry| {
-                        let mut rec = entry.record.clone();
-                        if now >= rec.started_at {
-                            rec.duration_ms = u64::try_from(now - rec.started_at).unwrap_or(0) * 1000;
-                        }
-                        let skip = entry.logs.len().saturating_sub(tail);
-                        let recent = entry.logs.iter().skip(skip).cloned().collect();
-                        (rec, recent, entry.last_activity_at)
-                    })
-                    .collect()
-            })
+        self.live_cli_builds.lock().ok().map_or_default(|guard| {
+            guard
+                .values()
+                .map(|entry| {
+                    let mut rec = entry.record.clone();
+                    if now >= rec.started_at {
+                        rec.duration_ms = u64::try_from(now - rec.started_at).unwrap_or(0) * 1000;
+                    }
+                    let skip = entry.logs.len().saturating_sub(tail);
+                    let recent = entry.logs.iter().skip(skip).cloned().collect();
+                    (rec, recent, entry.last_activity_at)
+                })
+                .collect()
+        })
     }
 
     /// Returns live steps and logs for a running CLI build.
@@ -552,7 +589,10 @@ impl AppState {
     }
 
     /// Steps + logs of a recently completed CLI build, if still cached.
-    pub fn recent_cli_build_details(&self, build_id: &str) -> Option<(Vec<BuildStep>, Vec<String>)> {
+    pub fn recent_cli_build_details(
+        &self,
+        build_id: &str,
+    ) -> Option<(Vec<BuildStep>, Vec<String>)> {
         self.recent_cli_builds.lock().ok().and_then(|recent| {
             recent
                 .iter()
@@ -672,7 +712,8 @@ impl AppState {
     }
 
     /// Probes already-live local endpoints permitted by [`EngineMode`] first; if offline, discovers a
-    /// Docker-capable WSL2 distro, starts the keepalive supervisor + `dockerd` + loopback bridge, and verifies `_ping`.
+    /// Docker-capable WSL2 distro (performing bounded 1-shot recovery if registered but unresponsive),
+    /// starts the keepalive supervisor + `dockerd` + bridge, and verifies `_ping`.
     pub async fn start_and_connect(&self) -> KeelResult<EngineStatus> {
         if is_named_pipe_sleeping() {
             set_named_pipe_sleeping(false);
@@ -681,20 +722,44 @@ impl AppState {
             return Ok(client.to_engine_status(true, active_wsl_bridge_distro(), None));
         }
 
-        let engine_mode = self.config.read().await.engine_mode;
-        let distro =
-            tokio::task::spawn_blocking(move || discover_docker_wsl_distro_for_mode(engine_mode))
-                .await
-                .map_err(|err| {
-                    KeelError::with_detail(
-                        "WSL2_DISCOVERY_FAILED",
-                        "WSL2 discovery task failed",
-                        err.to_string(),
-                    )
-                })?;
+        self.discover_and_start_engine().await
+    }
 
-        let Some(distro_name) = distro else {
-            return match engine_mode {
+    /// Shared discovery + bounded 1-shot recovery path used by both launch startup (`lib.rs`)
+    /// and explicit `start_and_connect()` requests.
+    pub async fn discover_and_start_engine(&self) -> KeelResult<EngineStatus> {
+        let engine_mode = self.config.read().await.engine_mode;
+        let outcome = discover_docker_wsl_distro_outcome_for_mode(engine_mode).await;
+
+        match outcome {
+            DistroDiscoveryOutcome::Ready(distro_name) => {
+                self.start_and_connect_with_distro(&distro_name).await
+            }
+            DistroDiscoveryOutcome::Unresponsive { distro, reason } => {
+                self.recover_unresponsive_distro(&distro, &reason).await
+            }
+            DistroDiscoveryOutcome::MissingCapabilities { distro, caps } => {
+                let mut missing = Vec::new();
+                if !caps.has_dockerd {
+                    missing.push("dockerd");
+                }
+                if !caps.has_socat {
+                    missing.push("socat");
+                }
+                let detail = if missing.is_empty() {
+                    "Required Docker relay binaries are missing".to_string()
+                } else {
+                    format!("Missing binaries inside '{distro}': {}", missing.join(", "))
+                };
+                Err(KeelError::with_detail(
+                    "WSL_RELAY_UNAVAILABLE",
+                    format!(
+                        "WSL2 distro '{distro}' is provisioned but missing required Docker components"
+                    ),
+                    detail,
+                ))
+            }
+            DistroDiscoveryOutcome::NotProvisioned => match engine_mode {
                 EngineMode::KeelIsolated => Err(KeelError::new(
                     "KEEL_WSL_NOT_PROVISIONED",
                     "Isolated Alpine keel-wsl engine is not provisioned yet. Open Settings and run the Setup Wizard to provision keel-wsl.",
@@ -712,10 +777,68 @@ impl AppState {
                         ))
                     }
                 }
-            };
-        };
+            },
+        }
+    }
 
-        self.start_and_connect_with_distro(&distro_name).await
+    async fn recover_unresponsive_distro(
+        &self,
+        distro: &str,
+        initial_reason: &str,
+    ) -> KeelResult<EngineStatus> {
+        warn!(
+            distro = %distro,
+            reason = %initial_reason,
+            "WSL2 distro exists but is unresponsive; running bounded 1-shot auto-recovery"
+        );
+
+        let gen_before = self.stop_generation();
+        self.wsl_supervisor.stop();
+        touch_dockerd_stop_sentinel(distro).await;
+        let _ = terminate_wsl_distro(distro).await;
+
+        if self.stop_generation() != gen_before {
+            return Err(KeelError::new(
+                "KEEL_ENGINE_STOPPED",
+                "Engine recovery cancelled because Keel engine was stopped",
+            ));
+        }
+
+        match self.start_and_connect_with_distro(distro).await {
+            Ok(status) => Ok(status),
+            Err(retry_err) => {
+                warn!(
+                    distro = %distro,
+                    initial_reason = %initial_reason,
+                    retry_error = %retry_err,
+                    "1-shot WSL2 auto-recovery failed"
+                );
+                Err(KeelError::with_detail(
+                    "KEEL_WSL_UNRESPONSIVE",
+                    format!(
+                        "WSL2 distro '{distro}' exists but did not respond even after automatic recovery"
+                    ),
+                    format!("Initial probe: {initial_reason}; recovery attempt: {retry_err}"),
+                ))
+            }
+        }
+    }
+
+    fn should_trigger_event_recovery(&self) -> bool {
+        const EVENT_RECOVERY_DEBOUNCE: Duration = Duration::from_secs(30);
+        if is_named_pipe_sleeping() || is_named_pipe_waking() {
+            return false;
+        }
+        let Ok(mut guard) = self.last_event_recovery_at.lock() else {
+            return false;
+        };
+        if let Some(last) = *guard {
+            if last.elapsed() < EVENT_RECOVERY_DEBOUNCE {
+                return false;
+            }
+        }
+        *guard = Some(Instant::now());
+        true
     }
 
     fn build_pipe_wake_callback(&self, distro: &str) -> Option<PipeWakeCallback> {
@@ -734,7 +857,8 @@ impl AppState {
                 let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &waking_status);
 
                 if let Err(err) = state.wsl_supervisor.start(&distro) {
-                    let offline = EngineStatus::offline(Some(distro.clone()), Some(err.to_string()));
+                    let offline =
+                        EngineStatus::offline(Some(distro.clone()), Some(err.to_string()));
                     crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Stopped);
                     let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &offline);
                     return Err(err.message);
@@ -777,7 +901,10 @@ impl AppState {
                             Some("Woken by docker CLI".to_string()),
                         );
                         status.woken_by_cli = true;
-                        crate::tray::update_tray_engine_state(&app_post, EngineLifecycleState::Running);
+                        crate::tray::update_tray_engine_state(
+                            &app_post,
+                            EngineLifecycleState::Running,
+                        );
                         let _ = app_post.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
 
                         let configured_gb = post_state.config.read().await.wsl_memory_gb;
@@ -933,6 +1060,9 @@ impl AppState {
             }
         }
         set_named_pipe_sleeping(true);
+        if let Some(target_distro) = distro.as_deref().or(fallback_distro) {
+            touch_dockerd_stop_sentinel(target_distro).await;
+        }
         self.wsl_supervisor
             .stop_and_terminate(fallback_distro)
             .await;
@@ -966,6 +1096,10 @@ impl AppState {
         } else {
             None
         };
+        let active_distro = self.wsl_supervisor.active_distro();
+        if let Some(target_distro) = active_distro.as_deref().or(fallback_distro) {
+            touch_dockerd_stop_sentinel(target_distro).await;
+        }
         self.wsl_supervisor
             .stop_and_terminate(fallback_distro)
             .await;
@@ -990,10 +1124,69 @@ impl AppState {
 
         let watcher_pipe = client.active_pipe().to_string();
         let watcher_app = app.clone();
-        let watcher = spawn_event_watcher(
+        let offline_app = app.clone();
+        let offline_hook: OfflineCallback = Arc::new(move |failures, reason| {
+            let app = offline_app.clone();
+            Box::pin(async move {
+                if is_named_pipe_sleeping() || is_named_pipe_waking() {
+                    return;
+                }
+                let state = app.state::<AppState>();
+                let gen_before = state.stop_generation();
+                let distro = state
+                    .wsl_supervisor
+                    .active_distro()
+                    .or_else(active_wsl_bridge_distro);
+                let offline_status = EngineStatus::offline(
+                    distro,
+                    Some(format!(
+                        "Docker events stream failed {failures} times: {reason}"
+                    )),
+                );
+                crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Stopped);
+                let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &offline_status);
+
+                if !state.should_trigger_event_recovery() {
+                    return;
+                }
+                if state
+                    .recovery_in_progress
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+
+                let recovered = if is_named_pipe_sleeping()
+                    || is_named_pipe_waking()
+                    || state.stop_generation() != gen_before
+                {
+                    None
+                } else {
+                    match state.discover_and_start_engine().await {
+                        Ok(status) => Some(status),
+                        Err(err) => {
+                            warn!(error = %err, "Debounced event-watcher recovery failed");
+                            None
+                        }
+                    }
+                };
+
+                state.recovery_in_progress.store(false, Ordering::Release);
+                if let Some(status) = recovered {
+                    let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
+                    if status.connected && app.get_webview_window("main").is_some() {
+                        state.start_docker_event_bridge(app.clone());
+                    }
+                }
+            })
+        });
+        let watcher = spawn_event_watcher_with_offline_hook(
             client,
             self.docker_events.clone(),
             BackoffPolicy::new(5, 500, 5_000),
+            DEFAULT_OFFLINE_FAILURE_THRESHOLD,
+            Some(offline_hook),
         );
         if let Ok(mut guard) = self.event_watcher.lock() {
             if let Some(prev) = guard.replace(watcher) {
@@ -1206,17 +1399,29 @@ mod tests {
 
         let api_lines: Vec<String> = (0..1_200).map(|i| format!("api-{i}")).collect();
         let evt = state
-            .apply_live_cli_progress("bk-api", vec![step(1, BuildStatus::Running)], api_lines, 1_800_000_010)
+            .apply_live_cli_progress(
+                "bk-api",
+                vec![step(1, BuildStatus::Running)],
+                api_lines,
+                1_800_000_010,
+            )
             .expect("api tracked");
         assert_eq!(evt.total_steps, 1);
-        state.apply_live_cli_progress("bk-web", Vec::new(), vec!["web-0".to_string()], 1_800_000_011);
+        state.apply_live_cli_progress(
+            "bk-web",
+            Vec::new(),
+            vec!["web-0".to_string()],
+            1_800_000_011,
+        );
 
         let (_, api_logs) = state.live_cli_build_details("bk-api").expect("api live");
         let (_, web_logs) = state.live_cli_build_details("bk-web").expect("web live");
         assert_eq!(api_logs.len(), MAX_BUILD_LOG_LINES);
         assert_eq!(api_logs.first().map(String::as_str), Some("api-200"));
         assert_eq!(web_logs, vec!["web-0".to_string()]);
-        assert!(state.apply_live_cli_progress("missing", Vec::new(), Vec::new(), 0).is_none());
+        assert!(state
+            .apply_live_cli_progress("missing", Vec::new(), Vec::new(), 0)
+            .is_none());
 
         assert_eq!(state.clear_live_cli_builds(), 2);
         assert_eq!(state.active_build_total(), 0);
@@ -1242,7 +1447,10 @@ mod tests {
         assert!(state.register_live_cli_build(cli_record("bk-1", "web:dev", 1_800_000_000)));
         state.apply_live_cli_progress(
             "bk-1",
-            vec![step(1, BuildStatus::Succeeded), step(2, BuildStatus::Succeeded)],
+            vec![
+                step(1, BuildStatus::Succeeded),
+                step(2, BuildStatus::Succeeded),
+            ],
             vec!["step1".to_string(), "step2".to_string()],
             1_800_000_006,
         );
@@ -1259,9 +1467,14 @@ mod tests {
         assert_eq!(done.duration_ms, 7_000);
         assert_eq!(done.steps.len(), 2);
         assert!(state.live_cli_build_details("bk-1").is_none());
-        assert!(state.complete_live_cli_build("bk-1", None).is_none(), "no double completion");
+        assert!(
+            state.complete_live_cli_build("bk-1", None).is_none(),
+            "no double completion"
+        );
 
-        let (steps, logs) = state.recent_cli_build_details("bk-1").expect("recent cached");
+        let (steps, logs) = state
+            .recent_cli_build_details("bk-1")
+            .expect("recent cached");
         assert_eq!(steps.len(), 2);
         assert_eq!(logs, vec!["step1".to_string(), "step2".to_string()]);
         assert_eq!(state.recent_cli_build_records().len(), 1);
@@ -1288,10 +1501,17 @@ mod tests {
         let state = AppState::new(dir.to_string_lossy().to_string());
         for i in 0..(MAX_RECENT_CLI_BUILDS + 5) {
             let id = format!("bk-{i}");
-            assert!(state.register_live_cli_build(cli_record(&id, &format!("t{i}:x"), 1_800_000_000 + i as i64 * 100)));
+            assert!(state.register_live_cli_build(cli_record(
+                &id,
+                &format!("t{i}:x"),
+                1_800_000_000 + i as i64 * 100
+            )));
             state.complete_live_cli_build(&id, None);
         }
-        assert_eq!(state.recent_cli_build_records().len(), MAX_RECENT_CLI_BUILDS);
+        assert_eq!(
+            state.recent_cli_build_records().len(),
+            MAX_RECENT_CLI_BUILDS
+        );
     }
 
     #[test]
@@ -1299,7 +1519,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("keel_cli_gen_{}", std::process::id()));
         let state = AppState::new(dir.to_string_lossy().to_string());
         assert!(state.is_current_buildkit_watcher(0));
-        state.buildkit_watcher_generation.fetch_add(1, Ordering::AcqRel);
+        state
+            .buildkit_watcher_generation
+            .fetch_add(1, Ordering::AcqRel);
         assert!(!state.is_current_buildkit_watcher(0));
         assert!(state.is_current_buildkit_watcher(1));
     }

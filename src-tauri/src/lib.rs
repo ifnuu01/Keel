@@ -11,7 +11,7 @@ pub mod tray;
 pub mod updater;
 pub mod wsl;
 
-use crate::docker::{discover_docker_wsl_distro_for_mode, EngineStatus};
+use crate::docker::EngineStatus;
 use crate::state::AppState;
 use crate::telemetry::TELEMETRY_EVENT_NAME;
 use crate::tray::{
@@ -59,23 +59,12 @@ pub fn run() {
                 let status = if let Ok(client) = state.reconnect_docker_client().await {
                     client.to_engine_status(true, crate::docker::active_wsl_bridge_distro(), None)
                 } else {
-                    let engine_mode = state.config.read().await.engine_mode;
-                    let distro = tokio::task::spawn_blocking(move || {
-                        discover_docker_wsl_distro_for_mode(engine_mode)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(distro_name) = distro {
-                        match state.start_and_connect_with_distro(&distro_name).await {
-                            Ok(s) => s,
-                            Err(err) => {
-                                warn!(distro = %distro_name, error = %err, "WSL2 Docker bridge startup failed at launch");
-                                EngineStatus::offline(Some(distro_name), Some(err.to_string()))
-                            }
+                    match state.discover_and_start_engine().await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(code = %err.code, error = %err, "WSL2 Docker engine startup failed at launch");
+                            EngineStatus::offline(None, Some(err.to_string()))
                         }
-                    } else {
-                        EngineStatus::offline(None, Some("Docker Engine is offline".to_string()))
                     }
                 };
 

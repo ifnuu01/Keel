@@ -40,8 +40,9 @@ pub use containers::{
     ContainerEditSpec, CreateContainerSpec, RecreateResult,
 };
 pub use events::{
-    normalize_docker_event, spawn_event_watcher, DockerEventBus, EventWatcherHandle,
-    DEFAULT_EVENT_BUS_CAPACITY,
+    normalize_docker_event, should_notify_offline, spawn_event_watcher,
+    spawn_event_watcher_with_offline_hook, DockerEventBus, EventWatcherHandle, OfflineCallback,
+    DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_OFFLINE_FAILURE_THRESHOLD,
 };
 pub use images_volumes::{
     extract_blocking_containers, list_images, list_volumes, map_push_error,
@@ -86,6 +87,8 @@ pub use registry_auth::{
 };
 pub use wsl_bridge::{
     active_wsl_bridge_distro, discover_docker_wsl_distro, discover_docker_wsl_distro_for_mode,
-    docker_desktop_exe_exists, ensure_wsl_docker_bridge, ensure_wsl_docker_bridge_for_mode,
-    stop_wsl_docker_bridge, DistroCapabilities, RelayBackend, WSL_BRIDGE_PORT, WSL_BRIDGE_URL,
+    discover_docker_wsl_distro_outcome_for_mode, docker_desktop_exe_exists,
+    ensure_wsl_docker_bridge, ensure_wsl_docker_bridge_for_mode, stop_wsl_docker_bridge,
+    terminate_wsl_distro, touch_dockerd_stop_sentinel, DistroCapabilities, DistroDiscoveryOutcome,
+    RelayBackend, WSL_BRIDGE_PORT, WSL_BRIDGE_URL, WSL_DOCKERD_STOP_SENTINEL,
 };

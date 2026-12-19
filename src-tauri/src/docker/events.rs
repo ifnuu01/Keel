@@ -1,14 +1,41 @@
 use crate::contracts::DockerDeltaEvent;
 use crate::docker::client::{is_offline_error, BackoffPolicy, DockerClient};
+use crate::docker::named_pipe_bridge::{is_named_pipe_sleeping, is_named_pipe_waking};
 use bollard::models::{EventMessage, EventMessageTypeEnum};
 use bollard::system::EventsOptions;
 use futures_util::StreamExt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
 /// Default broadcast channel buffer capacity for normalized Docker Engine delta events.
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 256;
+
+/// Default number of consecutive `/events` stream failures before notifying `AppState` offline.
+pub const DEFAULT_OFFLINE_FAILURE_THRESHOLD: u32 = 3;
+
+/// Callback invoked when the Docker `/events` watcher observes repeated failures
+/// while the engine is neither sleeping nor waking.
+pub type OfflineCallback =
+    Arc<dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Returns `true` when the watcher should emit an offline notification / recovery check.
+pub const fn should_notify_offline(
+    consecutive_failures: u32,
+    threshold: u32,
+    is_sleeping: bool,
+    is_waking: bool,
+    already_notified: bool,
+) -> bool {
+    !is_sleeping
+        && !is_waking
+        && !already_notified
+        && threshold > 0
+        && consecutive_failures >= threshold
+}
 
 /// Broadcast bus for [`DockerDeltaEvent`] consumed by UI emitters (`TKT-KEEL-03`)
 /// and Database Discovery caches.
@@ -120,10 +147,29 @@ pub fn spawn_event_watcher(
     bus: DockerEventBus,
     backoff: BackoffPolicy,
 ) -> EventWatcherHandle {
+    spawn_event_watcher_with_offline_hook(
+        client,
+        bus,
+        backoff,
+        DEFAULT_OFFLINE_FAILURE_THRESHOLD,
+        None,
+    )
+}
+
+/// Spawns a resilient background watcher for Docker Engine `/events` with an optional
+/// repeated-offline notification callback (guarded against sleeping/waking states).
+pub fn spawn_event_watcher_with_offline_hook(
+    client: DockerClient,
+    bus: DockerEventBus,
+    backoff: BackoffPolicy,
+    offline_threshold: u32,
+    on_offline: Option<OfflineCallback>,
+) -> EventWatcherHandle {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let task = tauri::async_runtime::spawn(async move {
         let mut consecutive_failures: u32 = 0;
+        let mut offline_notified = false;
 
         loop {
             if *shutdown_rx.borrow() {
@@ -148,6 +194,7 @@ pub fn spawn_event_watcher(
                             Some(Ok(msg)) => {
                                 stream_had_event = true;
                                 consecutive_failures = 0;
+                                offline_notified = false;
                                 if let Some(delta) = normalize_docker_event(&msg) {
                                     debug!(
                                         entity_type = %delta.entity_type,
@@ -161,25 +208,64 @@ pub fn spawn_event_watcher(
                             Some(Err(err)) => {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
                                 let delay = backoff.delay_for_attempt(consecutive_failures);
+                                let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
                                 if is_offline_error(&err) {
                                     warn!(
                                         attempt = consecutive_failures,
-                                        delay_ms = delay.as_millis() as u64,
+                                        delay_ms,
                                         "Docker Engine offline during events watch; backing off"
                                     );
                                 } else {
                                     warn!(
                                         attempt = consecutive_failures,
-                                        delay_ms = delay.as_millis() as u64,
+                                        delay_ms,
                                         error = %err,
                                         "Docker events stream error; backing off"
                                     );
+                                }
+                                if should_notify_offline(
+                                    consecutive_failures,
+                                    offline_threshold,
+                                    is_named_pipe_sleeping(),
+                                    is_named_pipe_waking(),
+                                    offline_notified,
+                                ) {
+                                    offline_notified = true;
+                                    if let Some(ref hook) = on_offline {
+                                        let hook_fn = Arc::clone(hook);
+                                        let reason = err.to_string();
+                                        let failures = consecutive_failures;
+                                        tauri::async_runtime::spawn(async move {
+                                            hook_fn(failures, reason).await;
+                                        });
+                                    }
                                 }
                                 break;
                             }
                             None => {
                                 if !stream_had_event {
                                     consecutive_failures = consecutive_failures.saturating_add(1);
+                                    if should_notify_offline(
+                                        consecutive_failures,
+                                        offline_threshold,
+                                        is_named_pipe_sleeping(),
+                                        is_named_pipe_waking(),
+                                        offline_notified,
+                                    ) {
+                                        offline_notified = true;
+                                        if let Some(ref hook) = on_offline {
+                                            let hook_fn = Arc::clone(hook);
+                                            let failures = consecutive_failures;
+                                            tauri::async_runtime::spawn(async move {
+                                                hook_fn(
+                                                    failures,
+                                                    "Docker events stream closed repeatedly"
+                                                        .to_string(),
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -286,6 +372,55 @@ mod tests {
             let handle = spawn_event_watcher(client, bus, BackoffPolicy::new(3, 50, 200));
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             handle.stop().await;
+        }
+    }
+
+    #[test]
+    fn offline_notification_guard_respects_threshold_and_sleep_state() {
+        assert!(!should_notify_offline(2, 3, false, false, false));
+        assert!(should_notify_offline(3, 3, false, false, false));
+        assert!(should_notify_offline(5, 3, false, false, false));
+        assert!(!should_notify_offline(5, 3, true, false, false));
+        assert!(!should_notify_offline(5, 3, false, true, false));
+        assert!(!should_notify_offline(5, 3, false, false, true));
+        assert!(!should_notify_offline(5, 0, false, false, false));
+    }
+
+    #[tokio::test]
+    async fn event_watcher_invokes_offline_hook_after_threshold_when_awake() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_ref = Arc::clone(&hits);
+        let cfg = crate::docker::client::DockerClientConfig::with_pipe(
+            "//./pipe/keel_nonexistent_events_pipe_hook_99999",
+        );
+        if let Ok(client) = DockerClient::connect(cfg) {
+            let bus = DockerEventBus::default();
+            let hook: OfflineCallback = Arc::new(move |_failures, _reason| {
+                let c = Arc::clone(&hits_ref);
+                Box::pin(async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            });
+            let handle = spawn_event_watcher_with_offline_hook(
+                client,
+                bus,
+                BackoffPolicy::new(5, 5, 10),
+                2,
+                Some(hook),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            handle.stop().await;
+            assert!(
+                hits.load(std::sync::atomic::Ordering::SeqCst) <= 1,
+                "offline callback should fire at most once per outage window"
+            );
+            if !is_named_pipe_sleeping() && !is_named_pipe_waking() {
+                assert_eq!(
+                    hits.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "offline callback must fire once after threshold failures while awake"
+                );
+            }
         }
     }
 

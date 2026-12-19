@@ -12,6 +12,50 @@ use tracing::{debug, info, warn};
 
 const WSL_TERMINATE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Callback invoked asynchronously after the keepalive watchdog respawns a prematurely exited child.
+pub type KeepaliveRestartCallback =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Bounded exponential-backoff configuration for the keepalive watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepaliveWatchdogConfig {
+    pub max_restarts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub stable_uptime: Duration,
+}
+
+impl Default for KeepaliveWatchdogConfig {
+    fn default() -> Self {
+        Self {
+            max_restarts: 5,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(15),
+            stable_uptime: Duration::from_secs(30),
+        }
+    }
+}
+
+impl KeepaliveWatchdogConfig {
+    /// Returns a config that disables automatic keepalive restarts (used when callers want manual control).
+    pub const fn disabled() -> Self {
+        Self {
+            max_restarts: 0,
+            initial_backoff: Duration::from_millis(0),
+            max_backoff: Duration::from_millis(0),
+            stable_uptime: Duration::from_secs(0),
+        }
+    }
+
+    fn backoff_for_attempt(self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(10);
+        let factor = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff)
+    }
+}
+
 /// Handle to a running keepalive child process.
 pub trait KeepaliveChild: Send + 'static {
     fn terminate(&mut self);
@@ -40,7 +84,7 @@ impl KeepaliveChild for TokioWslKeepaliveChild {
     }
 }
 
-/// Production spawner running `wsl.exe -d <distro> -u root -- sh -c "exec sleep infinity"`
+/// Production spawner running `wsl.exe -d <distro> -u root --exec sh -c "exec sleep infinity"`
 /// with `CREATE_NO_WINDOW` and `kill_on_drop(true)`.
 #[derive(Debug, Default)]
 pub struct WslKeepaliveSpawner;
@@ -48,12 +92,13 @@ pub struct WslKeepaliveSpawner;
 impl KeepaliveSpawner for WslKeepaliveSpawner {
     fn spawn(&self, distro: &str) -> KeelResult<Box<dyn KeepaliveChild>> {
         let mut cmd = Command::new("wsl.exe");
+        // `--exec` bypasses WSL2's outer default shell for consistent invocation.
         cmd.args([
             "-d",
             distro,
             "-u",
             "root",
-            "--",
+            "--exec",
             "sh",
             "-c",
             "exec sleep infinity",
@@ -85,11 +130,14 @@ struct ActiveKeepalive {
 }
 
 /// Maintains at most one lightweight foreground keepalive session per active WSL2 distro
-/// so WSL2 does not auto-terminate `keel-wsl` after ~8 seconds of inactivity.
+/// so WSL2 does not auto-terminate `keel-wsl` after ~8 seconds of inactivity, and automatically
+/// respawns it with bounded exponential backoff if it exits unexpectedly while not stopped.
 pub struct WslKeepaliveSupervisor {
     spawner: Arc<dyn KeepaliveSpawner>,
     active: Arc<Mutex<Option<ActiveKeepalive>>>,
     next_id: AtomicU64,
+    watchdog: KeepaliveWatchdogConfig,
+    on_restart: Mutex<Option<KeepaliveRestartCallback>>,
 }
 
 impl Default for WslKeepaliveSupervisor {
@@ -104,10 +152,27 @@ impl WslKeepaliveSupervisor {
     }
 
     pub fn with_spawner(spawner: Arc<dyn KeepaliveSpawner>) -> Self {
+        Self::with_spawner_and_watchdog(spawner, KeepaliveWatchdogConfig::default())
+    }
+
+    pub fn with_spawner_and_watchdog(
+        spawner: Arc<dyn KeepaliveSpawner>,
+        watchdog: KeepaliveWatchdogConfig,
+    ) -> Self {
         Self {
             spawner,
             active: Arc::new(Mutex::new(None)),
             next_id: AtomicU64::new(1),
+            watchdog,
+            on_restart: Mutex::new(None),
+        }
+    }
+
+    /// Registers an optional async hook invoked after the watchdog successfully respawns
+    /// a keepalive child following an unexpected exit.
+    pub fn set_on_restart_hook(&self, hook: KeepaliveRestartCallback) {
+        if let Ok(mut guard) = self.on_restart.lock() {
+            *guard = Some(hook);
         }
     }
 
@@ -142,21 +207,24 @@ impl WslKeepaliveSupervisor {
             prev.cancel.cancel();
         }
 
-        let mut child = self.spawner.spawn(trimmed)?;
+        let mut initial_child = self.spawner.spawn(trimmed)?;
         let cancel = CancellationToken::new();
         let child_token = cancel.clone();
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let distro_label = trimmed.to_string();
+        let on_restart = self.on_restart.lock().ok().and_then(|g| g.clone());
+        let spawner = Arc::clone(&self.spawner);
+        let watchdog = self.watchdog;
 
         {
-            let mut guard = self.active.lock().map_err(|_| {
+            let Ok(mut guard) = self.active.lock() else {
                 cancel.cancel();
-                child.terminate();
-                KeelError::new(
+                initial_child.terminate();
+                return Err(KeelError::new(
                     "WSL_SUPERVISOR_LOCK_FAILED",
                     "WSL2 keepalive supervisor lock poisoned",
-                )
-            })?;
+                ));
+            };
             *guard = Some(ActiveKeepalive {
                 id: session_id,
                 distro: trimmed.to_string(),
@@ -166,29 +234,114 @@ impl WslKeepaliveSupervisor {
 
         let active_ref = Arc::clone(&self.active);
         tokio::spawn(async move {
-            tokio::select! {
-                () = child_token.cancelled() => {
-                    debug!(distro = %distro_label, "Stopping WSL2 keepalive supervisor child");
-                    child.terminate();
-                }
-                wait_res = child.wait() => {
-                    match wait_res {
-                        Ok(()) => {
-                            warn!(distro = %distro_label, "WSL2 keepalive child exited prematurely; clearing active state");
-                        }
-                        Err(err) => {
-                            warn!(distro = %distro_label, error = %err, "WSL2 keepalive child wait failed; clearing active state");
-                        }
+            let mut child = initial_child;
+            let mut consecutive_restarts: u32 = 0;
+            let mut spawned_at = tokio::time::Instant::now();
+
+            loop {
+                let exited_unexpectedly = tokio::select! {
+                    () = child_token.cancelled() => {
+                        debug!(distro = %distro_label, "Stopping WSL2 keepalive supervisor child");
+                        child.terminate();
+                        drop(child);
+                        break;
                     }
+                    wait_res = child.wait() => {
+                        match wait_res {
+                            Ok(()) => {
+                                warn!(distro = %distro_label, "WSL2 keepalive child exited prematurely");
+                            }
+                            Err(err) => {
+                                warn!(distro = %distro_label, error = %err, "WSL2 keepalive child wait failed");
+                            }
+                        }
+                        drop(child);
+                        true
+                    }
+                };
+
+                if !exited_unexpectedly || child_token.is_cancelled() {
+                    break;
+                }
+
+                if spawned_at.elapsed() >= watchdog.stable_uptime {
+                    consecutive_restarts = 0;
+                }
+
+                if consecutive_restarts >= watchdog.max_restarts {
+                    warn!(
+                        distro = %distro_label,
+                        max_restarts = watchdog.max_restarts,
+                        "WSL2 keepalive watchdog exhausted restart budget; clearing active state"
+                    );
                     if let Ok(mut guard) = active_ref.lock() {
                         if guard.as_ref().is_some_and(|a| a.id == session_id) {
                             guard.take();
                         }
                     }
                     child_token.cancel();
+                    break;
+                }
+
+                consecutive_restarts = consecutive_restarts.saturating_add(1);
+                let delay = watchdog.backoff_for_attempt(consecutive_restarts);
+                info!(
+                    distro = %distro_label,
+                    attempt = consecutive_restarts,
+                    max_restarts = watchdog.max_restarts,
+                    delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    "Scheduling WSL2 keepalive watchdog restart"
+                );
+
+                tokio::select! {
+                    () = child_token.cancelled() => {
+                        debug!(distro = %distro_label, "Keepalive watchdog cancelled during restart backoff");
+                        break;
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+
+                if child_token.is_cancelled() {
+                    break;
+                }
+
+                match spawner.spawn(&distro_label) {
+                    Ok(new_child) => {
+                        child = new_child;
+                        spawned_at = tokio::time::Instant::now();
+                        info!(
+                            distro = %distro_label,
+                            attempt = consecutive_restarts,
+                            "Respawned WSL2 keepalive child via watchdog"
+                        );
+                        if let Some(ref hook) = on_restart {
+                            let hook_fn = Arc::clone(hook);
+                            let hook_distro = distro_label.clone();
+                            let hook_token = child_token.clone();
+                            tokio::spawn(async move {
+                                if !hook_token.is_cancelled() {
+                                    hook_fn(hook_distro).await;
+                                }
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            distro = %distro_label,
+                            attempt = consecutive_restarts,
+                            error = %err,
+                            "WSL2 keepalive watchdog respawn failed; clearing active state"
+                        );
+                        if let Ok(mut guard) = active_ref.lock() {
+                            if guard.as_ref().is_some_and(|a| a.id == session_id) {
+                                guard.take();
+                            }
+                        }
+                        child_token.cancel();
+                        break;
+                    }
                 }
             }
-            drop(child);
         });
 
         info!(distro = %trimmed, "Started WSL2 keepalive supervisor");
@@ -409,9 +562,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn premature_child_exit_clears_active_state_and_allows_respawn() {
+    async fn premature_child_exit_clears_active_state_when_watchdog_disabled() {
         let spawner = Arc::new(MockSpawner::with_controllable_exit());
-        let supervisor = WslKeepaliveSupervisor::with_spawner(spawner.clone());
+        let supervisor = WslKeepaliveSupervisor::with_spawner_and_watchdog(
+            spawner.clone(),
+            KeepaliveWatchdogConfig::disabled(),
+        );
 
         assert!(supervisor.start("keel-wsl").expect("initial start"));
         assert!(supervisor.is_running());
@@ -429,5 +585,70 @@ mod tests {
         assert!(supervisor.is_running());
         assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 2);
         supervisor.stop();
+    }
+
+    #[tokio::test]
+    async fn watchdog_auto_restarts_and_invokes_restart_hook_until_exhausted() {
+        let spawner = Arc::new(MockSpawner::with_controllable_exit());
+        let cfg = KeepaliveWatchdogConfig {
+            max_restarts: 2,
+            initial_backoff: Duration::from_millis(15),
+            max_backoff: Duration::from_millis(30),
+            stable_uptime: Duration::from_secs(60),
+        };
+        let supervisor = WslKeepaliveSupervisor::with_spawner_and_watchdog(spawner.clone(), cfg);
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_ref = Arc::clone(&hook_calls);
+        supervisor.set_on_restart_hook(Arc::new(move |_distro| {
+            let counter = Arc::clone(&hook_calls_ref);
+            Box::pin(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        }));
+
+        assert!(supervisor.start("keel-wsl").expect("start"));
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+
+        spawner.trigger_next_exit();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 2);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert!(supervisor.is_running());
+
+        spawner.trigger_next_exit();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 3);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        assert!(supervisor.is_running());
+
+        // Third unexpected exit exceeds max_restarts=2 -> clears active state.
+        spawner.trigger_next_exit();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 3);
+        assert!(!supervisor.is_running());
+    }
+
+    #[tokio::test]
+    async fn stop_during_watchdog_backoff_cancels_immediately_without_respawn() {
+        let spawner = Arc::new(MockSpawner::with_controllable_exit());
+        let cfg = KeepaliveWatchdogConfig {
+            max_restarts: 3,
+            initial_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_millis(500),
+            stable_uptime: Duration::from_secs(60),
+        };
+        let supervisor = WslKeepaliveSupervisor::with_spawner_and_watchdog(spawner.clone(), cfg);
+
+        assert!(supervisor.start("keel-wsl").expect("start"));
+        spawner.trigger_next_exit();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Stop while watchdog is sleeping in backoff.
+        let stopped = supervisor.stop();
+        assert_eq!(stopped.as_deref(), Some("keel-wsl"));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
+        assert!(!supervisor.is_running());
     }
 }
