@@ -1485,6 +1485,7 @@ impl AppState {
     pub async fn shutdown_all_background_services_graceful(&self) {
         self.stop_generation.fetch_add(1, Ordering::AcqRel);
         self.stop_background_ui_tasks();
+        self.port_forwarder.stop_all().await;
         self.idle_sleep_monitor.stop();
         abort_named_pipe_wake();
 
