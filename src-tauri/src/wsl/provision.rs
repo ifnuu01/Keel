@@ -506,6 +506,7 @@ where
         dns_tunneling: request.dns_tunneling,
         auto_proxy: request.auto_proxy,
         gui_applications: request.gui_applications,
+        ..WslConfigUpdate::default()
     };
 
     if let Err(err) = config_merge::merge_wslconfig_file(wslconfig_path, &cfg_update) {

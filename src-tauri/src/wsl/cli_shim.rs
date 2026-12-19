@@ -1,9 +1,11 @@
 use crate::contracts::{KeelError, KeelResult};
 use crate::state::KEEL_WSL_DISTRO;
+use crate::wsl::alpine_bootstrap::HOST_GATEWAY_EXTRA_HOST;
 use crate::wsl::vhdx_compact::escape_powershell_single_quoted;
 use crate::wsl::CommandRunner;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Standard Windows Docker Engine named pipe alias for `DevContainers` & Testcontainers.
@@ -43,36 +45,276 @@ pub fn resolve_shim_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("bin")
 }
 
-/// Translates a single Windows absolute path (`C:\Users\dev\app`) or bind mount
-/// (`C:\Users\dev\app:/workspace:ro`) into a safe WSL `/mnt/<drive>/...` path.
-/// Leaves non-Windows arguments untouched.
-pub fn translate_windows_path_arg(arg: &str) -> String {
-    let trimmed = arg.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 3
+/// Command forwarded by Keel's Windows CLI shims into `keel-wsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimCommandKind {
+    Docker,
+    DockerCompose,
+}
+
+/// Controls whether `docker run` receives `--add-host=host.docker.internal:host-gateway`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostGatewayInjection {
+    Enabled,
+    Disabled,
+}
+
+const PATH_VALUE_FLAGS: &[&str] = &[
+    "--volume=",
+    "-v=",
+    "--file=",
+    "-f=",
+    "--env-file=",
+    "--project-directory=",
+    "--cidfile=",
+    "--iidfile=",
+    "--output=",
+    "--cache-from=",
+    "--cache-to=",
+];
+
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = &trimmed[2..];
-        // Handle bind mount syntax `C:\host\dir:/container/dir[:ro]`
-        if let Some(colon_idx) = rest.find(':') {
-            let host_part = rest[..colon_idx].replace('\\', "/");
-            let container_part = &rest[colon_idx..];
-            return format!("/mnt/{drive}{host_part}{container_part}");
-        }
-        let unix_rest = rest.replace('\\', "/");
-        return format!("/mnt/{drive}{unix_rest}");
+}
+
+fn translate_raw_windows_drive_path(trimmed: &str) -> Option<String> {
+    if !is_windows_drive_path(trimmed) {
+        return None;
     }
+    let bytes = trimmed.as_bytes();
+    let drive = char::from(bytes[0]).to_ascii_lowercase();
+    let rest = &trimmed[2..];
+    // Handle bind mount syntax `C:\host\dir:/container/dir[:ro]`
+    if let Some(colon_idx) = rest.find(':') {
+        let host_part = rest[..colon_idx].replace('\\', "/");
+        let container_part = &rest[colon_idx..];
+        return Some(format!("/mnt/{drive}{host_part}{container_part}"));
+    }
+    let unix_rest = rest.replace('\\', "/");
+    Some(format!("/mnt/{drive}{unix_rest}"))
+}
+
+fn translate_mount_spec(spec: &str) -> String {
+    spec.split(',')
+        .map(|segment| {
+            if let Some((key, val)) = segment.split_once('=') {
+                if key.eq_ignore_ascii_case("source") || key.eq_ignore_ascii_case("src") {
+                    if let Some(translated) = translate_raw_windows_drive_path(val.trim()) {
+                        return format!("{key}={translated}");
+                    }
+                }
+            }
+            segment.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Translates a single Windows absolute path (`C:\Users\dev\app`), bind mount
+/// (`C:\Program Files\My App:/workspace:ro`), `--volume=`/`--file=` flag, or `--mount` CSV spec
+/// into a safe WSL `/mnt/<drive>/...` path.
+/// Leaves non-path arguments (`nginx:alpine`, `0.0.0.0:8080:80`, named volumes, env vars) untouched.
+pub fn translate_windows_path_arg(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if let Some(translated) = translate_raw_windows_drive_path(trimmed) {
+        return translated;
+    }
+
+    // Handle attached short volume flag `-vC:\host:/container[:ro]`
+    if let Some(rest) = arg.strip_prefix("-v") {
+        if let Some(translated) = translate_raw_windows_drive_path(rest.trim()) {
+            return format!("-v{translated}");
+        }
+    }
+
+    // Handle `--mount=type=bind,source=C:\path,target=/app`
+    if let Some(spec) = arg.strip_prefix("--mount=") {
+        return format!("--mount={}", translate_mount_spec(spec));
+    }
+
+    // Handle known path-bearing `--flag=value` options only (never `-e WIN_PATH=C:\foo`).
+    for prefix in PATH_VALUE_FLAGS {
+        if let Some(value) = arg.strip_prefix(prefix) {
+            if let Some(translated) = translate_raw_windows_drive_path(value.trim()) {
+                return format!("{prefix}{translated}");
+            }
+            return arg.to_string();
+        }
+    }
+
     arg.to_string()
 }
 
-/// Translates Windows path arguments in a CLI arg list for safe execution inside `keel-wsl`.
+/// Translates Windows path and bind-mount arguments in a CLI arg list for `keel-wsl`.
 pub fn translate_windows_cli_args_for_wsl(args: &[&str]) -> Vec<String> {
-    args.iter()
-        .map(|arg| translate_windows_path_arg(arg))
-        .collect()
+    let mut out = Vec::with_capacity(args.len());
+    let mut translate_next_mount = false;
+    for arg in args {
+        if translate_next_mount {
+            out.push(translate_mount_spec(arg));
+            translate_next_mount = false;
+            continue;
+        }
+        if *arg == "--mount" {
+            out.push((*arg).to_string());
+            translate_next_mount = true;
+            continue;
+        }
+        out.push(translate_windows_path_arg(arg));
+    }
+    out
+}
+
+fn find_docker_run_insert_index(args: &[String]) -> Option<usize> {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if tok == "--" {
+            return None;
+        }
+        if tok.starts_with('-') {
+            // Skip known global docker flags that consume a separate argument value.
+            if matches!(
+                tok,
+                "-H" | "--host"
+                    | "-c"
+                    | "--context"
+                    | "--config"
+                    | "-l"
+                    | "--log-level"
+                    | "--tlscacert"
+                    | "--tlscert"
+                    | "--tlskey"
+            ) {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if tok == "run" {
+            return Some(idx + 1);
+        }
+        if tok == "container" && args.get(idx + 1).map(String::as_str) == Some("run") {
+            return Some(idx + 2);
+        }
+        return None;
+    }
+    None
+}
+
+fn should_skip_host_gateway_injection(args: &[String], insert_idx: usize) -> bool {
+    let tail = &args[insert_idx..];
+    let mut iter = tail.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+        if arg == "--network=host" || arg == "--net=host" {
+            return true;
+        }
+        if (arg == "--network" || arg == "--net") && iter.next().is_some_and(|v| v == "host") {
+            return true;
+        }
+        if let Some(val) = arg.strip_prefix("--add-host=") {
+            if val.starts_with("host.docker.internal:") {
+                return true;
+            }
+        } else if arg == "--add-host"
+            && iter
+                .next()
+                .is_some_and(|v| v.starts_with("host.docker.internal:"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds the full `wsl.exe` argv for invoking `docker` or `docker compose` inside `distro`
+/// with Windows bind mounts translated and optional `host.docker.internal` injection.
+pub fn build_wsl_shim_exec_args(
+    distro: &str,
+    kind: ShimCommandKind,
+    raw_args: &[&str],
+    host_gateway: HostGatewayInjection,
+) -> Vec<String> {
+    let mut translated = translate_windows_cli_args_for_wsl(raw_args);
+    if kind == ShimCommandKind::Docker && host_gateway == HostGatewayInjection::Enabled {
+        if let Some(insert_idx) = find_docker_run_insert_index(&translated) {
+            if !should_skip_host_gateway_injection(&translated, insert_idx) {
+                translated.insert(insert_idx, format!("--add-host={HOST_GATEWAY_EXTRA_HOST}"));
+            }
+        }
+    }
+
+    let mut args = vec![
+        String::from("-d"),
+        distro.to_string(),
+        String::from("--"),
+        String::from("docker"),
+    ];
+    match kind {
+        ShimCommandKind::Docker => {}
+        ShimCommandKind::DockerCompose => args.push(String::from("compose")),
+    }
+    args.extend(translated);
+    args
+}
+
+/// Dispatches `keel-cli shim-exec <docker|docker-compose> [-- <args...>]`.
+/// Returns `None` when `args` does not start with `"shim-exec"`.
+pub fn maybe_handle_shim_exec_cli_args(args: &[String]) -> Option<i32> {
+    let first = args.first().map(String::as_str)?;
+    if first != "shim-exec" {
+        return None;
+    }
+
+    let kind = match args.get(1).map(String::as_str) {
+        Some("docker") => ShimCommandKind::Docker,
+        Some("docker-compose") => ShimCommandKind::DockerCompose,
+        _ => {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "Usage: keel-cli shim-exec <docker|docker-compose> [-- <args...>]"
+            );
+            return Some(2);
+        }
+    };
+
+    let rest_start = if args.get(2).map(String::as_str) == Some("--") {
+        3
+    } else {
+        2
+    };
+    let raw_args: Vec<&str> = args[rest_start..].iter().map(String::as_str).collect();
+    let wsl_args = build_wsl_shim_exec_args(
+        KEEL_WSL_DISTRO,
+        kind,
+        &raw_args,
+        HostGatewayInjection::Enabled,
+    );
+
+    match std::process::Command::new("wsl.exe")
+        .args(&wsl_args)
+        .env_remove("DOCKER_HOST")
+        .status()
+    {
+        Ok(status) => Some(status.code().unwrap_or(1)),
+        Err(spawn_err) => {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "Failed to invoke wsl.exe for Keel shim: {spawn_err}");
+            Some(1)
+        }
+    }
 }
 
 /// Configures a zero-collision `docker context keel` pointing to `npipe:////./pipe/keel_docker_engine`.
@@ -155,17 +397,19 @@ pub fn setup_docker_context_keel(
     })
 }
 
-/// Generate the lightweight `docker.cmd` shim forwarding to `keel-wsl`.
+/// Generate the lightweight `docker.cmd` shim forwarding to `keel-wsl` via `keel-cli.exe`
+/// for Windows bind-mount translation and clean Linux env (no invalid `npipe://` `DOCKER_HOST`).
 pub fn render_docker_cmd_shim() -> String {
     format!(
-        "@echo off\r\nsetlocal\r\nrem Managed by Keel — forwards Windows docker CLI to {KEEL_WSL_DISTRO} (prefers native pipe)\r\nset \"DOCKER_HOST={KEEL_DOCKER_CONTEXT_HOST}\"\r\nwsl.exe -d {KEEL_WSL_DISTRO} -- docker %*\r\nexit /b %ERRORLEVEL%\r\n"
+        "@echo off\r\nsetlocal\r\nrem Managed by Keel — translates Windows bind mounts and forwards docker CLI to {KEEL_WSL_DISTRO}\r\nset \"DOCKER_HOST=\"\r\nif exist \"%~dp0keel-cli.exe\" (\r\n  \"%~dp0keel-cli.exe\" shim-exec docker -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere keel-cli.exe >nul 2>&1\r\nif %ERRORLEVEL%==0 (\r\n  keel-cli.exe shim-exec docker -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwsl.exe -d {KEEL_WSL_DISTRO} -- docker %*\r\nexit /b %ERRORLEVEL%\r\n"
     )
 }
 
-/// Generate the lightweight `docker-compose.cmd` shim forwarding to `keel-wsl`.
+/// Generate the lightweight `docker-compose.cmd` shim forwarding to `keel-wsl` via `keel-cli.exe`
+/// for Windows bind-mount translation and clean Linux env (no invalid `npipe://` `DOCKER_HOST`).
 pub fn render_docker_compose_cmd_shim() -> String {
     format!(
-        "@echo off\r\nsetlocal\r\nrem Managed by Keel — forwards Windows docker-compose CLI to {KEEL_WSL_DISTRO}\r\nset \"DOCKER_HOST={KEEL_DOCKER_CONTEXT_HOST}\"\r\nwsl.exe -d {KEEL_WSL_DISTRO} -- docker compose %*\r\nexit /b %ERRORLEVEL%\r\n"
+        "@echo off\r\nsetlocal\r\nrem Managed by Keel — translates Windows bind mounts and forwards docker-compose CLI to {KEEL_WSL_DISTRO}\r\nset \"DOCKER_HOST=\"\r\nif exist \"%~dp0keel-cli.exe\" (\r\n  \"%~dp0keel-cli.exe\" shim-exec docker-compose -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere keel-cli.exe >nul 2>&1\r\nif %ERRORLEVEL%==0 (\r\n  keel-cli.exe shim-exec docker-compose -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwsl.exe -d {KEEL_WSL_DISTRO} -- docker compose %*\r\nexit /b %ERRORLEVEL%\r\n"
     )
 }
 
@@ -241,6 +485,18 @@ pub fn install_cli_shim(runner: &dyn CommandRunner, data_dir: &Path) -> KeelResu
             err.to_string(),
         )
     })?;
+
+    // Best-effort copy sibling `keel-cli.exe` into the shim dir so `%~dp0keel-cli.exe` works
+    // immediately without requiring a separate PATH entry.
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let sibling_cli = exe_dir.join("keel-cli.exe");
+            let dest_cli = shim_dir.join("keel-cli.exe");
+            if sibling_cli.is_file() && sibling_cli != dest_cli {
+                let _ = fs::copy(&sibling_cli, &dest_cli);
+            }
+        }
+    }
 
     let shim_dir_str = shim_dir.to_string_lossy().to_string();
     let current_path = read_user_path(runner)?;
@@ -499,8 +755,17 @@ mod tests {
 
         let docker_cmd = fs::read_to_string(dir.join("bin").join("docker.cmd"))
             .expect("docker.cmd should exist");
+        assert!(!docker_cmd.contains("npipe://"));
+        assert!(docker_cmd.contains("set \"DOCKER_HOST=\""));
+        assert!(docker_cmd.contains("keel-cli.exe\" shim-exec docker -- %*"));
         assert!(docker_cmd.contains("wsl.exe -d keel-wsl -- docker %*"));
         assert!(runner.current_path().contains("user space"));
+
+        let compose_cmd = fs::read_to_string(dir.join("bin").join("docker-compose.cmd"))
+            .expect("docker-compose.cmd should exist");
+        assert!(!compose_cmd.contains("npipe://"));
+        assert!(compose_cmd.contains("set \"DOCKER_HOST=\""));
+        assert!(compose_cmd.contains("keel-cli.exe\" shim-exec docker-compose -- %*"));
 
         let removed = uninstall_cli_shim(&runner, &dir).expect("uninstall CLI shim");
         assert!(!removed.installed);
@@ -518,13 +783,161 @@ mod tests {
             "/mnt/c/Users/dev/project"
         );
         assert_eq!(
+            translate_windows_path_arg(r"C:\Program Files\My App:/workspace:ro"),
+            "/mnt/c/Program Files/My App:/workspace:ro"
+        );
+        assert_eq!(
+            translate_windows_path_arg(r"d:\work\proj:/app"),
+            "/mnt/d/work/proj:/app"
+        );
+        assert_eq!(
             translate_windows_path_arg(r"D:\data\pg:/var/lib/postgresql/data:ro"),
             "/mnt/d/data/pg:/var/lib/postgresql/data:ro"
         );
-        assert_eq!(translate_windows_path_arg("--rm"), "--rm");
         assert_eq!(
-            translate_windows_cli_args_for_wsl(&["run", "-v", r"C:\app:/app", "alpine"]),
-            vec!["run", "-v", "/mnt/c/app:/app", "alpine"]
+            translate_windows_path_arg(r"--volume=C:\Program Files\My App:/app:ro"),
+            "--volume=/mnt/c/Program Files/My App:/app:ro"
+        );
+        assert_eq!(
+            translate_windows_path_arg(r"-vC:\app:/app"),
+            "-v/mnt/c/app:/app"
+        );
+        assert_eq!(
+            translate_windows_path_arg(
+                r"--mount=type=bind,source=C:\Program Files\My App,target=/app,readonly"
+            ),
+            "--mount=type=bind,source=/mnt/c/Program Files/My App,target=/app,readonly"
+        );
+
+        // Non-path arguments must never be mangled.
+        assert_eq!(translate_windows_path_arg("--rm"), "--rm");
+        assert_eq!(translate_windows_path_arg("nginx:alpine"), "nginx:alpine");
+        assert_eq!(
+            translate_windows_path_arg("0.0.0.0:8080:80"),
+            "0.0.0.0:8080:80"
+        );
+        assert_eq!(
+            translate_windows_path_arg("127.0.0.1:5432:5432/tcp"),
+            "127.0.0.1:5432:5432/tcp"
+        );
+        assert_eq!(
+            translate_windows_path_arg("pgdata:/var/lib/postgresql/data"),
+            "pgdata:/var/lib/postgresql/data"
+        );
+        assert_eq!(
+            translate_windows_path_arg(r"WIN_PATH=C:\foo"),
+            r"WIN_PATH=C:\foo"
+        );
+
+        assert_eq!(
+            translate_windows_cli_args_for_wsl(&[
+                "run",
+                "--rm",
+                "-p",
+                "0.0.0.0:8080:80",
+                "-v",
+                r"C:\Program Files\My App:/workspace:ro",
+                "--mount",
+                r"type=bind,src=d:\work\proj,dst=/app",
+                "nginx:alpine",
+            ]),
+            vec![
+                "run",
+                "--rm",
+                "-p",
+                "0.0.0.0:8080:80",
+                "-v",
+                "/mnt/c/Program Files/My App:/workspace:ro",
+                "--mount",
+                "type=bind,src=/mnt/d/work/proj,dst=/app",
+                "nginx:alpine",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_wsl_shim_exec_args_injects_host_gateway_safely() {
+        let run_args = build_wsl_shim_exec_args(
+            "keel-wsl",
+            ShimCommandKind::Docker,
+            &["run", "-v", r"C:\app:/app", "nginx:alpine"],
+            HostGatewayInjection::Enabled,
+        );
+        assert_eq!(
+            run_args,
+            vec![
+                "-d",
+                "keel-wsl",
+                "--",
+                "docker",
+                "run",
+                "--add-host=host.docker.internal:host-gateway",
+                "-v",
+                "/mnt/c/app:/app",
+                "nginx:alpine",
+            ]
+        );
+
+        let custom_host = build_wsl_shim_exec_args(
+            "keel-wsl",
+            ShimCommandKind::Docker,
+            &[
+                "run",
+                "--add-host=host.docker.internal:10.0.0.1",
+                "nginx:alpine",
+            ],
+            HostGatewayInjection::Enabled,
+        );
+        assert_eq!(
+            custom_host
+                .iter()
+                .filter(|a| a.contains("host.docker.internal"))
+                .count(),
+            1
+        );
+
+        let host_net = build_wsl_shim_exec_args(
+            "keel-wsl",
+            ShimCommandKind::Docker,
+            &["run", "--network=host", "nginx:alpine"],
+            HostGatewayInjection::Enabled,
+        );
+        assert!(!host_net.iter().any(|a| a.starts_with("--add-host=")));
+
+        let help_cmd = build_wsl_shim_exec_args(
+            "keel-wsl",
+            ShimCommandKind::Docker,
+            &["run", "--help"],
+            HostGatewayInjection::Enabled,
+        );
+        assert!(!help_cmd.iter().any(|a| a.starts_with("--add-host=")));
+
+        let ps_cmd = build_wsl_shim_exec_args(
+            "keel-wsl",
+            ShimCommandKind::Docker,
+            &["ps", "-a"],
+            HostGatewayInjection::Enabled,
+        );
+        assert!(!ps_cmd.iter().any(|a| a.starts_with("--add-host=")));
+
+        let compose_cmd = build_wsl_shim_exec_args(
+            "keel-wsl",
+            ShimCommandKind::DockerCompose,
+            &["-f", r"d:\work\proj\compose.yaml", "up"],
+            HostGatewayInjection::Enabled,
+        );
+        assert_eq!(
+            compose_cmd,
+            vec![
+                "-d",
+                "keel-wsl",
+                "--",
+                "docker",
+                "compose",
+                "-f",
+                "/mnt/d/work/proj/compose.yaml",
+                "up",
+            ]
         );
     }
 

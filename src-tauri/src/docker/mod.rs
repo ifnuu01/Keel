@@ -7,6 +7,7 @@ pub mod import;
 pub mod logs_exec;
 pub mod mtls_relay;
 pub mod named_pipe_bridge;
+pub mod port_forward;
 pub mod registry_auth;
 pub mod wsl_bridge;
 
@@ -78,6 +79,7 @@ pub use named_pipe_bridge::{
     NamedPipeBridgeConfig, NamedPipeBridgeHandle, PipeWakeCallback, WakeCoordinator,
     KEEL_NAMED_PIPE_WIN, MAX_CONCURRENT_PIPE_CONNECTIONS,
 };
+pub use port_forward::{extract_forwardable_tcp_ports, ContainerPortForwarder, PublishedTcpPort};
 pub use registry_auth::{
     default_registry_label, encode_registry_config_map, extract_registry_server,
     is_registry_unauthorized_message, keyring_account_key, map_registry_unauthorized_error,

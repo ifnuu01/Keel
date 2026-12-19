@@ -1,8 +1,10 @@
 use crate::contracts::{KeelError, KeelResult};
+use crate::docker::mtls_relay::build_single_line_wsl_sh_wrapper;
 use crate::wsl::CommandRunner;
 use base64::Engine as _;
 use futures_util::{Stream, StreamExt as _};
 use sha2::{Digest as _, Sha256};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -26,6 +28,15 @@ pub const MAX_ROOTFS_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default filename cached inside `%LOCALAPPDATA%\Keel\rootfs\`.
 pub const CACHED_ROOTFS_FILENAME: &str = "keel-wsl-rootfs.tar.gz";
+
+/// Hostname allowing containers inside `keel-wsl` to reach services on the Windows host.
+pub const HOST_DOCKER_INTERNAL: &str = "host.docker.internal";
+
+/// Docker `--add-host` flag value mapping `host.docker.internal` to the daemon host gateway.
+pub const HOST_GATEWAY_EXTRA_HOST: &str = "host.docker.internal:host-gateway";
+
+#[cfg(test)]
+const HOST_GATEWAY_MARKER: &str = "# keel-managed-host-gateway";
 
 const DEFAULT_ROOTFS_FILENAMES: [&str; 2] = [CACHED_ROOTFS_FILENAME, "keel-wsl-rootfs.tar"];
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -409,7 +420,106 @@ pub fn bootstrap_alpine_docker(runner: &dyn CommandRunner, distro: &str) -> Keel
         }
     }
 
+    // Best-effort sync of `host.docker.internal` inside `/etc/hosts` so containers can resolve
+    // Windows host services out of the box via `--add-host=host.docker.internal:host-gateway`.
+    if let Err(err) = ensure_host_gateway_hosts_entry(runner, distro) {
+        warn!(distro = %distro, error = %err, "Non-fatal host.docker.internal hosts sync failed");
+    }
+
     Ok(())
+}
+
+/// Parses a usable host gateway IPv4 address from script stdout (`host_gateway_ip=<ip>` or bare IP).
+/// Rejects unspecified (`0.0.0.0`), loopback (`127.x`), multicast, and broadcast addresses.
+pub fn parse_host_gateway_ip(output: &str) -> Option<Ipv4Addr> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let candidate = trimmed
+            .strip_prefix("host_gateway_ip=")
+            .map_or(trimmed, str::trim);
+        if let Ok(ip) = candidate.parse::<Ipv4Addr>() {
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()
+            {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// POSIX shell script that detects the WSL2 host gateway IP and atomically updates
+/// `/etc/hosts` with a single managed `host.docker.internal` entry.
+pub fn build_host_gateway_detect_and_sync_script() -> &'static str {
+    concat!(
+        "set -eu\n",
+        "GW_IP=\"\"\n",
+        "if command -v ip >/dev/null 2>&1; then\n",
+        "  GW_IP=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}' || true)\n",
+        "  if [ -z \"$GW_IP\" ]; then\n",
+        "    GW_IP=$(ip -4 addr show docker0 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}' || true)\n",
+        "  fi\n",
+        "fi\n",
+        "if [ -z \"$GW_IP\" ]; then\n",
+        "  GW_IP=\"172.17.0.1\"\n",
+        "fi\n",
+        "TMP_HOSTS=/etc/hosts.keel.tmp\n",
+        "if [ -f /etc/hosts ]; then\n",
+        "  grep -v '# keel-managed-host-gateway' /etc/hosts > \"$TMP_HOSTS\" || true\n",
+        "else\n",
+        "  : > \"$TMP_HOSTS\"\n",
+        "fi\n",
+        "printf '%s host.docker.internal # keel-managed-host-gateway\\n' \"$GW_IP\" >> \"$TMP_HOSTS\"\n",
+        "chmod 644 \"$TMP_HOSTS\"\n",
+        "mv -f \"$TMP_HOSTS\" /etc/hosts\n",
+        "printf 'host_gateway_ip=%s\\n' \"$GW_IP\"\n"
+    )
+}
+
+/// Read-only POSIX shell script probing whether `host.docker.internal` is configured in `/etc/hosts`
+/// and reporting the currently detected WSL2 host gateway IP.
+pub fn build_host_gateway_readiness_probe_script() -> &'static str {
+    concat!(
+        "if [ -f /etc/hosts ] && grep -Eq '(^|[[:space:]])host\\.docker\\.internal([[:space:]]|$)' /etc/hosts; then\n",
+        "  printf 'hosts_entry=1\\n'\n",
+        "else\n",
+        "  printf 'hosts_entry=0\\n'\n",
+        "fi\n",
+        "GW_IP=\"\"\n",
+        "if command -v ip >/dev/null 2>&1; then\n",
+        "  GW_IP=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}' || true)\n",
+        "  if [ -z \"$GW_IP\" ]; then\n",
+        "    GW_IP=$(ip -4 addr show docker0 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}' || true)\n",
+        "  fi\n",
+        "fi\n",
+        "if [ -n \"$GW_IP\" ]; then\n",
+        "  printf 'host_gateway_ip=%s\\n' \"$GW_IP\"\n",
+        "fi\n"
+    )
+}
+
+/// Synchronizes `/etc/hosts` inside `distro` so `host.docker.internal` resolves to the host gateway.
+pub fn ensure_host_gateway_hosts_entry(
+    runner: &dyn CommandRunner,
+    distro: &str,
+) -> KeelResult<Option<Ipv4Addr>> {
+    let wrapper = build_single_line_wsl_sh_wrapper(build_host_gateway_detect_and_sync_script());
+    let out = runner.run(
+        "wsl.exe",
+        &["-d", distro, "-u", "root", "--exec", "sh", "-c", &wrapper],
+    )?;
+    if !out.success {
+        let detail = if out.stderr.trim().is_empty() {
+            out.stdout.trim().to_string()
+        } else {
+            out.stderr.trim().to_string()
+        };
+        return Err(KeelError::with_detail(
+            "ALPINE_HOST_GATEWAY_SYNC_FAILED",
+            format!("Failed syncing {HOST_DOCKER_INTERNAL} inside '{distro}'"),
+            detail,
+        ));
+    }
+    Ok(parse_host_gateway_ip(&out.stdout))
 }
 
 #[cfg(test)]
@@ -628,5 +738,74 @@ mod tests {
         assert!(calls[1]
             .iter()
             .any(|arg| arg.contains("/etc/docker/daemon.json.tmp")));
+    }
+
+    #[test]
+    fn parse_host_gateway_ip_validates_ipv4_and_rejects_invalid_addresses() {
+        assert_eq!(
+            parse_host_gateway_ip("host_gateway_ip=172.24.160.1\n"),
+            Some(Ipv4Addr::new(172, 24, 160, 1))
+        );
+        assert_eq!(
+            parse_host_gateway_ip("172.17.0.1"),
+            Some(Ipv4Addr::new(172, 17, 0, 1))
+        );
+        assert_eq!(parse_host_gateway_ip("host_gateway_ip=0.0.0.0"), None);
+        assert_eq!(parse_host_gateway_ip("host_gateway_ip=127.0.0.1"), None);
+        assert_eq!(parse_host_gateway_ip("host_gateway_ip=224.0.0.1"), None);
+        assert_eq!(
+            parse_host_gateway_ip("host_gateway_ip=255.255.255.255"),
+            None
+        );
+        assert_eq!(parse_host_gateway_ip("host_gateway_ip=not-an-ip"), None);
+    }
+
+    #[test]
+    fn host_gateway_scripts_are_lf_only_and_atomic() {
+        let sync = build_host_gateway_detect_and_sync_script();
+        assert!(!sync.contains('\r'));
+        assert!(sync.contains(HOST_DOCKER_INTERNAL));
+        assert!(sync.contains(HOST_GATEWAY_MARKER));
+        assert!(sync.contains("mv -f \"$TMP_HOSTS\" /etc/hosts"));
+
+        let probe = build_host_gateway_readiness_probe_script();
+        assert!(!probe.contains('\r'));
+        assert!(probe.contains("hosts_entry=1"));
+        assert!(probe.contains("host_gateway_ip="));
+    }
+
+    #[test]
+    fn ensure_host_gateway_hosts_entry_uses_exec_wrapper_and_parses_ip() {
+        struct GatewayRunner {
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl CommandRunner for GatewayRunner {
+            fn run(&self, _program: &str, args: &[&str]) -> KeelResult<CommandOutput> {
+                if let Ok(mut guard) = self.calls.lock() {
+                    guard.push(args.iter().map(ToString::to_string).collect());
+                }
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    success: true,
+                    stdout: String::from("host_gateway_ip=172.24.96.1\n"),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let runner = GatewayRunner {
+            calls: Mutex::new(Vec::new()),
+        };
+        let ip = ensure_host_gateway_hosts_entry(&runner, "keel-wsl").expect("sync succeeds");
+        assert_eq!(ip, Some(Ipv4Addr::new(172, 24, 96, 1)));
+
+        let calls = runner.calls.lock().expect("lock calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0][0..6],
+            ["-d", "keel-wsl", "-u", "root", "--exec", "sh"]
+        );
+        assert!(calls[0][7].starts_with("eval \"$(printf '%s' '"));
     }
 }

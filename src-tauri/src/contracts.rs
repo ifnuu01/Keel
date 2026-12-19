@@ -551,6 +551,8 @@ pub struct WslConfigUpdate {
     pub auto_proxy: bool,
     #[serde(default)]
     pub gui_applications: bool,
+    #[serde(default)]
+    pub host_address_loopback: Option<bool>,
 }
 
 impl Default for WslConfigUpdate {
@@ -563,6 +565,7 @@ impl Default for WslConfigUpdate {
             dns_tunneling: true,
             auto_proxy: true,
             gui_applications: false,
+            host_address_loopback: None,
         }
     }
 }
