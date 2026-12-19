@@ -1223,7 +1223,7 @@ export const keelClient = {
 		if (!isTauriRuntime()) {
 			return {
 				status: 'upToDate',
-				currentVersion: '0.1.3',
+				currentVersion: '0.1.4',
 				latestVersion: null,
 				releaseNotes: null,
 				releaseUrl: null,
