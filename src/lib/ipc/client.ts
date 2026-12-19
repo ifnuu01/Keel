@@ -718,8 +718,8 @@ export const keelClient = {
 	provisionKeelWsl(request: ProvisionRequest): Promise<WslStatus> {
 		return invokeCommand<WslStatus>('provision_keel_wsl', { request });
 	},
-	compactKeelVhdx(): Promise<VhdxCompactResult> {
-		return invokeCommand<VhdxCompactResult>('compact_keel_vhdx');
+	compactKeelVhdx(forceShutdownOtherDistros = false): Promise<VhdxCompactResult> {
+		return invokeCommand<VhdxCompactResult>('compact_keel_vhdx', { forceShutdownOtherDistros });
 	},
 	getCliShimStatus(): Promise<CliShimStatus> {
 		return invokeCommand<CliShimStatus>('get_cli_shim_status');

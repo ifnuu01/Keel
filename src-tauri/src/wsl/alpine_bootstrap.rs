@@ -93,13 +93,13 @@ pub fn build_daemon_json() -> String {
         "builder": {
             "gc": {
                 "enabled": true,
-                "defaultKeepStorage": "2GB"
+                "defaultKeepStorage": "6GB"
             }
         }
     });
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| {
         String::from(
-            r#"{"storage-driver":"overlay2","log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"features":{"buildkit":true},"builder":{"gc":{"enabled":true,"defaultKeepStorage":"2GB"}}}"#,
+            r#"{"storage-driver":"overlay2","log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"},"features":{"buildkit":true},"builder":{"gc":{"enabled":true,"defaultKeepStorage":"6GB"}}}"#,
         )
     })
 }
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(parsed["log-opts"]["max-file"], "3");
         assert_eq!(parsed["features"]["buildkit"], true);
         assert_eq!(parsed["builder"]["gc"]["enabled"], true);
-        assert_eq!(parsed["builder"]["gc"]["defaultKeepStorage"], "2GB");
+        assert_eq!(parsed["builder"]["gc"]["defaultKeepStorage"], "6GB");
     }
 
     #[test]
