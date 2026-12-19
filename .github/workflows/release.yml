@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag (e.g. v0.1.3)"
+        description: "Release tag (e.g. v0.1.4)"
         required: true
         type: string
       prerelease:
@@ -55,12 +55,12 @@ jobs:
           releaseName: "Keel ${{ github.event.inputs.tag_name || github.ref_name }}"
           releaseBody: |
             ## What's New
-            - **Wake-on-Demand Named Pipe & Idle Sleep (`TKT-KEEL-80`)**: CLI stays working while `keel-wsl` auto-sleeps cleanly.
-            - **Active Builds Live View & Cancel (`TKT-KEEL-81`)**: Live build steps/logs drawer for UI & BuildKit CLI builds plus cancellation.
-            - **Multi-Tag Image Removal (`TKT-KEEL-82`)**: Safe untagging and conflict resolution dialogs when an image has multiple tags.
-            - **Keel Doctor Diagnostics (`TKT-KEEL-83`)**: 9-part read-only system health check in Settings and `keel_cli doctor [--json]`.
-            - **Signed Auto-Updater (`TKT-KEEL-84`)**: Minisign-verified GitHub Releases updates preserving running `keel-wsl` containers.
-            - **Import from Docker Desktop (`TKT-KEEL-85`)**: Zero-temp-file streaming migration of images & volumes in Settings and `keel_cli import docker-desktop`.
+            - **Live CLI Active Builds (`TKT-KEEL-86`)**: BuildKit Control API gRPC streaming (`ListenBuildHistory` & `Status`) with global Active Builds tab sync.
+            - **Persistent mTLS WSL2 Transport & Pipe Hardening (`TKT-KEEL-87`)**: Ephemeral mTLS transport to `keel-wsl` eliminating per-connection `wsl.exe` spawns, UTF-16LE HTTP corruption, and Named Pipe leaks.
+            - **Resilient Startup Recovery & Watchdog (`TKT-KEEL-88`)**: Distinct distro discovery error handling (preventing false `KEEL_WSL_NOT_PROVISIONED`), bounded WSL command timeouts, and keepalive/`dockerd` auto-restart watchdog.
+            - **Telemetry Sleep-Guard & 60s `/system/df` Cadence (`TKT-KEEL-89`)**: Eliminates Idle-Sleep self-wake loops and decouples `/system/df` polling to 60s.
+            - **Mirrored WSL2 Port Forwarding, `host.docker.internal` & Bind-Mount Shim (`TKT-KEEL-90`)**: Automatic loopback forwarding (including dynamic `-P` ports), `host.docker.internal` `/etc/hosts` sync, 10-check Keel Doctor (`wsl_networking`), and Windows bind-mount path translation in `docker.cmd` / `docker-compose.cmd`.
+            - **RAM/BuildKit GC Tuning, Safe VHDX Compaction & Graceful Shutdown (`TKT-KEEL-91`)**: Calibrated WSL2 RAM tiers and `6GB` BuildKit GC default, multi-distro safety guard before VHDX compaction, and bounded graceful container stop on exit.
           releaseDraft: false
           prerelease: ${{ github.event.inputs.prerelease || false }}
           includeUpdaterJson: true
