@@ -5,6 +5,7 @@ pub mod events;
 pub mod images_volumes;
 pub mod import;
 pub mod logs_exec;
+pub mod mtls_relay;
 pub mod named_pipe_bridge;
 pub mod registry_auth;
 pub mod wsl_bridge;
@@ -61,6 +62,13 @@ pub use logs_exec::{
     ALLOWED_EXEC_SHELLS, CONTAINER_LOGS_EVENT, CONTAINER_LOGS_STATUS_EVENT, DEFAULT_EXEC_SHELL,
     DEFAULT_LOG_TAIL_LINES, EXEC_OUTPUT_EVENT, EXEC_STATUS_EVENT, LOG_BATCH_INTERVAL_MS,
     LOG_BATCH_MAX_LINES, MAX_LOG_RING_LINES,
+};
+pub use mtls_relay::{
+    classify_initial_http_bytes, dial_or_recover_mtls, proxy_bidirectional,
+    proxy_http_stdio_fallback, proxy_http_stream_with_head_guard, proxy_raw_stdio_child,
+    reap_child_bounded, start_db_mtls_relay, DockerMtlsRelayManager, MtlsMaterial,
+    MtlsRelayEndpoint, PersistentMtlsRelayHandle, UpstreamHeadVerdict, CHILD_REAP_TIMEOUT,
+    MTLS_DIAL_TIMEOUT, WSL_RELAY_DIR,
 };
 pub use named_pipe_bridge::{
     abort_named_pipe_wake, active_named_pipe_connections, ensure_named_pipe_bridge,

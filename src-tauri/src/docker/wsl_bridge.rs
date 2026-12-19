@@ -1,4 +1,8 @@
 use crate::contracts::{EngineMode, KeelError, KeelResult};
+use crate::docker::mtls_relay::{
+    dial_or_recover_mtls, proxy_bidirectional, proxy_http_stdio_fallback, DockerMtlsRelayManager,
+};
+use crate::docker::named_pipe_bridge::format_http_503_json;
 use crate::state::KEEL_WSL_DISTRO;
 use crate::wsl::{build_hidden_command, decode_windows_output};
 use base64::Engine as _;
@@ -59,6 +63,7 @@ pub enum RelayBackend {
 pub struct DistroCapabilities {
     pub has_dockerd: bool,
     pub has_socat: bool,
+    pub has_socat_openssl: bool,
     pub has_python3: bool,
 }
 
@@ -68,6 +73,7 @@ struct ActiveWslBridge {
     url: String,
     backend: RelayBackend,
     cancel: CancellationToken,
+    relay: Option<Arc<DockerMtlsRelayManager>>,
 }
 
 static BRIDGE_SETUP_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
@@ -187,6 +193,7 @@ pub fn parse_distro_capabilities(stdout: &str) -> DistroCapabilities {
             match key.trim() {
                 "dockerd" => caps.has_dockerd = present,
                 "socat" => caps.has_socat = present,
+                "socat_openssl" => caps.has_socat_openssl = present,
                 "python3" => caps.has_python3 = present,
                 _ => {}
             }
@@ -240,6 +247,7 @@ fn probe_distro_capabilities(distro: &str) -> DistroCapabilities {
     let probe_script = concat!(
         "printf 'dockerd=%s\\n' \"$( (test -x /usr/bin/dockerd || command -v dockerd >/dev/null 2>&1) && echo 1 || echo 0 )\"; ",
         "printf 'socat=%s\\n' \"$( command -v socat >/dev/null 2>&1 && echo 1 || echo 0 )\"; ",
+        "printf 'socat_openssl=%s\\n' \"$( (command -v socat >/dev/null 2>&1 && socat -V 2>/dev/null | grep -q 'WITH_OPENSSL 1') && echo 1 || echo 0 )\"; ",
         "printf 'python3=%s\\n' \"$( command -v python3 >/dev/null 2>&1 && echo 1 || echo 0 )\""
     );
     let mut cmd = build_hidden_command("wsl.exe");
@@ -264,6 +272,11 @@ fn probe_distro_capabilities(distro: &str) -> DistroCapabilities {
             DistroCapabilities::default()
         }
     }
+}
+
+/// Returns whether `socat` inside `distro` is compiled with `WITH_OPENSSL 1` for mTLS relays.
+pub fn probe_socat_openssl_support(distro: &str) -> bool {
+    probe_distro_capabilities(distro).has_socat_openssl
 }
 
 /// Discovers the highest-priority WSL2 distro on the host that has `dockerd` + a supported relay.
@@ -489,9 +502,10 @@ async fn bind_loopback_listener() -> KeelResult<TcpListener> {
 }
 
 async fn handle_bridge_connection(
-    tcp_stream: AsyncTcpStream,
+    mut tcp_stream: AsyncTcpStream,
     distro: String,
     relay_args: Vec<String>,
+    relay_manager: Option<Arc<DockerMtlsRelayManager>>,
     cancel: CancellationToken,
     _permit: OwnedSemaphorePermit,
 ) {
@@ -501,46 +515,32 @@ async fn handle_bridge_connection(
 
     let _ = tcp_stream.set_nodelay(true);
 
+    if let Some(ref manager) = relay_manager {
+        if let Some(tls_stream) = dial_or_recover_mtls(manager, &distro).await {
+            proxy_bidirectional(tcp_stream, tls_stream, cancel, Duration::from_millis(200)).await;
+            return;
+        }
+    }
+
     let mut cmd = build_hidden_tokio_wsl(&distro);
     cmd.args(&relay_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             warn!(distro = %distro, error = %err, "Failed spawning WSL2 Docker stdio relay");
+            let payload = format_http_503_json(&format!("Failed spawning WSL2 relay: {err}"));
+            let _ = tcp_stream.write_all(payload.as_bytes()).await;
+            let _ = tcp_stream.flush().await;
+            let _ = tcp_stream.shutdown().await;
             return;
         }
     };
 
-    let Some(mut child_stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return;
-    };
-    let Some(mut child_stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return;
-    };
-
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-
-    let to_wsl_handle = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut tcp_read, &mut child_stdin).await;
-        let _ = child_stdin.shutdown().await;
-    });
-
-    tokio::select! {
-        () = cancel.cancelled() => {}
-        _ = tokio::io::copy(&mut child_stdout, &mut tcp_write) => {}
-    }
-    let _ = tcp_write.shutdown().await;
-    to_wsl_handle.abort();
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    proxy_http_stdio_fallback(tcp_stream, child, cancel, Duration::from_millis(200)).await;
 }
 
 /// Probes capabilities inside `distro`, ensures `dockerd` is running and `/var/run/docker.sock`
@@ -673,10 +673,18 @@ pub async fn ensure_wsl_docker_bridge_for_mode(
         String::new()
     };
     let relay_args = build_relay_command_args(backend, WSL_DOCKER_SOCKET_PATH, &python_exec_expr);
+    let relay_manager = if backend == RelayBackend::Socat {
+        let mgr = Arc::new(DockerMtlsRelayManager::new());
+        let _ = mgr.ensure_started(&distro).await;
+        Some(mgr)
+    } else {
+        None
+    };
 
     let cancel = CancellationToken::new();
     let loop_cancel = cancel.clone();
     let loop_distro = distro.clone();
+    let loop_relay = relay_manager.clone();
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNECTIONS));
 
     tokio::spawn(async move {
@@ -700,11 +708,13 @@ pub async fn ensure_wsl_docker_bridge_for_mode(
                             };
                             let conn_distro = loop_distro.clone();
                             let conn_args = relay_args.clone();
+                            let conn_relay = loop_relay.clone();
                             let conn_cancel = loop_cancel.clone();
                             tokio::spawn(handle_bridge_connection(
                                 stream,
                                 conn_distro,
                                 conn_args,
+                                conn_relay,
                                 conn_cancel,
                                 permit,
                             ));
@@ -726,6 +736,7 @@ pub async fn ensure_wsl_docker_bridge_for_mode(
             url: url.clone(),
             backend,
             cancel,
+            relay: relay_manager,
         });
     }
 
@@ -737,6 +748,9 @@ pub async fn ensure_wsl_docker_bridge_for_mode(
 pub fn stop_wsl_docker_bridge() {
     if let Ok(mut guard) = active_bridge_slot().lock() {
         if let Some(prev) = guard.take() {
+            if let Some(relay) = prev.relay {
+                relay.stop();
+            }
             prev.cancel.cancel();
         }
     }
@@ -942,6 +956,25 @@ mod tests {
         assert!(script.contains("sleep 0.2"));
     }
 
+    #[test]
+    fn parse_distro_capabilities_handles_socat_openssl_present_and_absent() {
+        let with_openssl =
+            parse_distro_capabilities("dockerd=1\nsocat=1\nsocat_openssl=1\npython3=0\n");
+        assert!(with_openssl.has_dockerd);
+        assert!(with_openssl.has_socat);
+        assert!(with_openssl.has_socat_openssl);
+        assert!(!with_openssl.has_python3);
+
+        let without_openssl =
+            parse_distro_capabilities("dockerd=1\nsocat=1\nsocat_openssl=0\npython3=0\n");
+        assert!(without_openssl.has_socat);
+        assert!(!without_openssl.has_socat_openssl);
+        assert_eq!(
+            select_relay_backend(without_openssl, EngineMode::KeelIsolated),
+            Some(RelayBackend::Socat)
+        );
+    }
+
     #[tokio::test]
     async fn bridge_connection_respects_pre_cancelled_token_and_semaphore_cap() {
         assert_eq!(MAX_CONCURRENT_BRIDGE_CONNECTIONS, 64);
@@ -966,6 +999,7 @@ mod tests {
                 server_stream,
                 "keel-wsl".to_string(),
                 vec!["socat".to_string()],
+                None,
                 cancel,
                 permit,
             ),
