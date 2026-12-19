@@ -1,5 +1,8 @@
 use crate::contracts::{EngineMode, KeelError, KeelResult};
 use crate::docker::client::DEFAULT_KEEL_PIPE;
+use crate::docker::mtls_relay::{
+    dial_or_recover_mtls, proxy_bidirectional, proxy_http_stdio_fallback, DockerMtlsRelayManager,
+};
 use crate::docker::wsl_bridge::{build_relay_command_args, RelayBackend, WSL_DOCKER_SOCKET_PATH};
 use crate::state::KEEL_WSL_DISTRO;
 use std::future::Future;
@@ -51,7 +54,7 @@ impl std::fmt::Debug for WakeCoordinator {
         f.debug_struct("WakeCoordinator")
             .field("sleeping", &self.sleeping.load(Ordering::Acquire))
             .field("waking", &self.waking.load(Ordering::Acquire))
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -89,13 +92,13 @@ impl WakeCoordinator {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
-        if !self.is_sleeping() && !self.is_waking() {
-            return Ok(false);
-        }
-
         enum Role {
             Leader(watch::Sender<Option<Result<(), String>>>),
             Follower(watch::Receiver<Option<Result<(), String>>>),
+        }
+
+        if !self.is_sleeping() && !self.is_waking() {
+            return Ok(false);
         }
 
         let role = {
@@ -109,26 +112,21 @@ impl WakeCoordinator {
                 return Ok(false);
             } else {
                 let (tx, rx) = watch::channel(None);
-                *guard = Some(ActiveWakeSlot {
-                    rx,
-                    tx: tx.clone(),
-                });
+                *guard = Some(ActiveWakeSlot { rx, tx: tx.clone() });
                 self.waking.store(true, Ordering::Release);
                 Role::Leader(tx)
             }
         };
 
         match role {
-            Role::Follower(mut rx) => {
-                loop {
-                    if let Some(res) = rx.borrow_and_update().clone() {
-                        return res.map(|()| true);
-                    }
-                    if rx.changed().await.is_err() {
-                        return Err("Keel engine wake was aborted".to_string());
-                    }
+            Role::Follower(mut rx) => loop {
+                if let Some(res) = rx.borrow_and_update().clone() {
+                    return res.map(|()| true);
                 }
-            }
+                if rx.changed().await.is_err() {
+                    return Err("Keel engine wake was aborted".to_string());
+                }
+            },
             Role::Leader(tx) => {
                 let res = wake_fn().await;
                 let still_active = {
@@ -136,9 +134,7 @@ impl WakeCoordinator {
                         .slot
                         .lock()
                         .map_err(|_| "Wake coordinator mutex poisoned".to_string())?;
-                    let active = guard
-                        .as_ref()
-                        .is_some_and(|s| s.tx.same_channel(&tx));
+                    let active = guard.as_ref().is_some_and(|s| s.tx.same_channel(&tx));
                     if active {
                         *guard = None;
                         self.waking.store(false, Ordering::Release);
@@ -211,6 +207,7 @@ pub struct NamedPipeBridgeHandle {
     cancel: CancellationToken,
     active_connections: Arc<AtomicUsize>,
     wake: Arc<WakeCoordinator>,
+    relay: Arc<DockerMtlsRelayManager>,
 }
 
 impl NamedPipeBridgeHandle {
@@ -236,6 +233,7 @@ impl NamedPipeBridgeHandle {
 
     pub fn stop(&self) {
         self.wake.abort_for_stop();
+        self.relay.stop();
         self.cancel.cancel();
     }
 }
@@ -432,6 +430,7 @@ where
         cancel,
         active_connections,
         wake: Arc::new(WakeCoordinator::new()),
+        relay: Arc::new(DockerMtlsRelayManager::new()),
     })
 }
 
@@ -464,13 +463,23 @@ pub async fn ensure_named_pipe_bridge_with_wake(
 
     let _setup_guard = pipe_setup_lock().lock().await;
 
-    if let Ok(guard) = active_pipe_slot().lock() {
-        if let Some(existing) = guard.as_ref() {
-            if existing.distro.eq_ignore_ascii_case(&distro) && !existing.is_cancelled() {
-                existing.wake.set_sleeping(false);
-                return Ok(DEFAULT_KEEL_PIPE.to_string());
-            }
-        }
+    let existing_relay = {
+        let guard = active_pipe_slot().lock().ok();
+        guard
+            .as_ref()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|existing| {
+                if existing.distro.eq_ignore_ascii_case(&distro) && !existing.is_cancelled() {
+                    existing.wake.set_sleeping(false);
+                    Some(Arc::clone(&existing.relay))
+                } else {
+                    None
+                }
+            })
+    };
+    if let Some(relay) = existing_relay {
+        let _ = relay.ensure_started(&distro).await;
+        return Ok(DEFAULT_KEEL_PIPE.to_string());
     }
 
     stop_named_pipe_bridge();
@@ -482,33 +491,43 @@ pub async fn ensure_named_pipe_bridge_with_wake(
         let handler_distro = distro.clone();
         let wake = Arc::new(WakeCoordinator::new());
         let handler_wake = Arc::clone(&wake);
+        let relay = Arc::new(DockerMtlsRelayManager::new());
+        let _ = relay.ensure_started(&distro).await;
+        let handler_relay = Arc::clone(&relay);
         let handler_cb = wake_cb;
 
         let handle = start_named_pipe_server_with_handler(config, move |mut pipe, cancel| {
             let conn_distro = handler_distro.clone();
             let conn_args = relay_args.clone();
             let conn_wake = Arc::clone(&handler_wake);
+            let conn_relay = Arc::clone(&handler_relay);
             let conn_cb = handler_cb.clone();
             async move {
                 if conn_wake.is_sleeping() || conn_wake.is_waking() {
+                    let wake_relay = Arc::clone(&conn_relay);
+                    let wake_distro = conn_distro.clone();
                     let wake_res = conn_wake
                         .ensure_awake(|| async {
                             let Some(cb) = conn_cb else {
                                 return Err("No wake callback registered".to_string());
                             };
-                            match tokio::time::timeout(WAKE_TIMEOUT, cb()).await {
+                            let res = match tokio::time::timeout(WAKE_TIMEOUT, cb()).await {
                                 Ok(res) => res,
-                                Err(_) => Err("Timed out waiting for keel-wsl to wake (30 s)".to_string()),
+                                Err(_) => {
+                                    Err("Timed out waiting for keel-wsl to wake (30 s)".to_string())
+                                }
+                            };
+                            if res.is_ok() {
+                                let _ = wake_relay.ensure_started(&wake_distro).await;
                             }
+                            res
                         })
                         .await;
                     if let Err(reason) = wake_res {
                         let mut drain = [0u8; 4096];
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(50),
-                            pipe.read(&mut drain),
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(50), pipe.read(&mut drain))
+                                .await;
                         let payload = format_http_503_json(&reason);
                         let _ = pipe.write_all(payload.as_bytes()).await;
                         let _ = pipe.flush().await;
@@ -517,34 +536,29 @@ pub async fn ensure_named_pipe_bridge_with_wake(
                     }
                 }
 
+                if let Some(tls_stream) = dial_or_recover_mtls(&conn_relay, &conn_distro).await {
+                    proxy_bidirectional(pipe, tls_stream, cancel, Duration::ZERO).await;
+                    return;
+                }
+
                 let mut cmd = build_hidden_socat_wsl(&conn_distro, &conn_args);
-                let mut child = match cmd.spawn() {
+                let child = match cmd.spawn() {
                     Ok(child) => child,
                     Err(err) => {
                         warn!(distro = %conn_distro, error = %err, "Failed spawning WSL2 socat relay");
+                        let mut drain = [0u8; 4096];
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(50), pipe.read(&mut drain))
+                                .await;
+                        let payload =
+                            format_http_503_json(&format!("Failed spawning WSL2 relay: {err}"));
+                        let _ = pipe.write_all(payload.as_bytes()).await;
+                        let _ = pipe.flush().await;
+                        let _ = pipe.shutdown().await;
                         return;
                     }
                 };
-                let Some(mut child_stdin) = child.stdin.take() else {
-                    return;
-                };
-                let Some(mut child_stdout) = child.stdout.take() else {
-                    return;
-                };
-                let (mut pipe_read, mut pipe_write) = tokio::io::split(pipe);
-
-                let to_wsl = tokio::spawn(async move {
-                    let _ = tokio::io::copy(&mut pipe_read, &mut child_stdin).await;
-                    let _ = child_stdin.shutdown().await;
-                });
-
-                tokio::select! {
-                    () = cancel.cancelled() => {}
-                    _ = tokio::io::copy(&mut child_stdout, &mut pipe_write) => {}
-                }
-                let _ = pipe_write.shutdown().await;
-                to_wsl.abort();
-                let _ = child.kill().await;
+                proxy_http_stdio_fallback(pipe, child, cancel, Duration::ZERO).await;
             }
         })?;
 
@@ -554,6 +568,7 @@ pub async fn ensure_named_pipe_bridge_with_wake(
             cancel: handle.cancel,
             active_connections: handle.active_connections,
             wake,
+            relay,
         };
 
         if let Ok(mut guard) = active_pipe_slot().lock() {
@@ -584,6 +599,9 @@ pub fn set_named_pipe_sleeping(sleeping: bool) {
     if let Ok(guard) = active_pipe_slot().lock() {
         if let Some(handle) = guard.as_ref() {
             handle.wake.set_sleeping(sleeping);
+            if sleeping {
+                handle.relay.stop();
+            }
         }
     }
 }
@@ -808,7 +826,9 @@ mod tests {
 
         let http = format_http_503_json("keel-wsl VHDX missing");
         assert!(http.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
-        assert!(http.contains("{\"message\":\"Keel engine could not start: keel-wsl VHDX missing\"}"));
+        assert!(
+            http.contains("{\"message\":\"Keel engine could not start: keel-wsl VHDX missing\"}")
+        );
     }
 
     #[tokio::test]
@@ -833,5 +853,227 @@ mod tests {
         assert_eq!(res, Err("Keel engine was stopped".to_string()));
         assert!(!coord.is_sleeping());
         assert!(!coord.is_waking());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_24_concurrent_connections_over_single_mtls_relay_zero_leak() {
+        use crate::docker::mtls_relay::{MtlsMaterial, MtlsRelayEndpoint};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let mat = MtlsMaterial::generate().expect("generate mTLS");
+        let acceptor = TlsAcceptor::from(mat.server_config());
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mTLS server");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 256];
+                        if let Ok(n) = tls.read(&mut buf).await {
+                            if n > 0 {
+                                let _ = tls
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                                    )
+                                    .await;
+                                let _ = tls.flush().await;
+                                let _ = tls.shutdown().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let endpoint = Arc::new(MtlsRelayEndpoint::new(1, port, mat.client_config()));
+        let pipe_name = unique_test_pipe("mtls_24");
+        let cfg = NamedPipeBridgeConfig {
+            pipe_name: pipe_name.clone(),
+            max_connections: MAX_CONCURRENT_PIPE_CONNECTIONS,
+            distro: KEEL_WSL_DISTRO.to_string(),
+        };
+
+        let handle = start_named_pipe_server_with_handler(cfg, move |pipe, cancel| {
+            let ep = Arc::clone(&endpoint);
+            async move {
+                if let Ok(tls) = ep.connect().await {
+                    proxy_bidirectional(pipe, tls, cancel, Duration::ZERO).await;
+                }
+            }
+        })
+        .expect("start mTLS pipe server");
+
+        let mut clients = Vec::new();
+        for _ in 0..24 {
+            let pn = pipe_name.clone();
+            clients.push(tokio::spawn(async move {
+                let mut client = loop {
+                    match ClientOptions::new().open(&pn) {
+                        Ok(c) => break c,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                };
+                client
+                    .write_all(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .expect("write ping");
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.expect("read ok");
+                let text = String::from_utf8(resp).expect("utf8");
+                assert!(text.starts_with("HTTP/1.1 200 OK"), "got: {text}");
+                assert!(text.ends_with("OK"));
+            }));
+        }
+
+        for task in clients {
+            task.await.expect("concurrent pipe client succeeds");
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.active_connections(), 0);
+        handle.stop();
+        server_task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_early_client_drop_over_mtls_releases_permit_under_500ms() {
+        use crate::docker::mtls_relay::{MtlsMaterial, MtlsRelayEndpoint};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let mat = MtlsMaterial::generate().expect("generate mTLS");
+        let acceptor = TlsAcceptor::from(mat.server_config());
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind stalled mTLS server");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 64];
+                        // Hold connection open silently until peer closes
+                        while let Ok(n) = tls.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let endpoint = Arc::new(MtlsRelayEndpoint::new(1, port, mat.client_config()));
+        let pipe_name = unique_test_pipe("mtls_early_drop");
+        let cfg = NamedPipeBridgeConfig {
+            pipe_name: pipe_name.clone(),
+            max_connections: 1,
+            distro: KEEL_WSL_DISTRO.to_string(),
+        };
+
+        let handle = start_named_pipe_server_with_handler(cfg, move |pipe, cancel| {
+            let ep = Arc::clone(&endpoint);
+            async move {
+                if let Ok(tls) = ep.connect().await {
+                    proxy_bidirectional(pipe, tls, cancel, Duration::ZERO).await;
+                }
+            }
+        })
+        .expect("start single-permit mTLS pipe server");
+
+        let client1 = ClientOptions::new().open(&pipe_name).expect("open client1");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(handle.active_connections(), 1);
+
+        drop(client1);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while handle.active_connections() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "permit was not released within 500ms after early client drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let client2 = ClientOptions::new().open(&pipe_name).expect("open client2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(handle.active_connections(), 1);
+        drop(client2);
+
+        handle.stop();
+        server_task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_dead_mtls_relay_returns_clean_503_without_panic() {
+        use crate::docker::mtls_relay::{MtlsMaterial, MtlsRelayEndpoint};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::net::TcpListener;
+
+        let mat = MtlsMaterial::generate().expect("generate mTLS");
+        let dead_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind dead port");
+        let dead_port = dead_listener.local_addr().expect("addr").port();
+        drop(dead_listener);
+
+        let endpoint = Arc::new(MtlsRelayEndpoint::new(1, dead_port, mat.client_config()));
+        let pipe_name = unique_test_pipe("mtls_dead");
+        let cfg = NamedPipeBridgeConfig {
+            pipe_name: pipe_name.clone(),
+            max_connections: 2,
+            distro: KEEL_WSL_DISTRO.to_string(),
+        };
+
+        let handle = start_named_pipe_server_with_handler(cfg, move |mut pipe, cancel| {
+            let ep = Arc::clone(&endpoint);
+            async move {
+                match ep.connect().await {
+                    Ok(tls) => proxy_bidirectional(pipe, tls, cancel, Duration::ZERO).await,
+                    Err(err) => {
+                        let payload =
+                            format_http_503_json(&format!("mTLS relay unavailable: {err}"));
+                        let _ = pipe.write_all(payload.as_bytes()).await;
+                        let _ = pipe.flush().await;
+                        let _ = pipe.shutdown().await;
+                    }
+                }
+            }
+        })
+        .expect("start dead-relay fallback pipe server");
+
+        let mut client = ClientOptions::new().open(&pipe_name).expect("open client");
+        client
+            .write_all(b"GET /_ping HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.expect("read 503");
+        let text = String::from_utf8(resp).expect("utf8");
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(text.contains("mTLS relay unavailable"));
+
+        handle.stop();
     }
 }

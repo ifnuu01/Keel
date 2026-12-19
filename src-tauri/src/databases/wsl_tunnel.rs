@@ -1,9 +1,13 @@
 use crate::contracts::{KeelError, KeelResult};
+use crate::docker::mtls_relay::{
+    proxy_bidirectional, proxy_raw_stdio_child, start_db_mtls_relay, MtlsRelayEndpoint,
+    PersistentMtlsRelayHandle,
+};
+use crate::docker::wsl_bridge::decode_wsl_output;
 use base64::Engine as _;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -15,18 +19,43 @@ pub const MAX_CONCURRENT_TUNNEL_CONNECTIONS: usize = 64;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Active Windows-hosted loopback TCP listener that forwards each database connection
-/// over hidden `wsl.exe ... nsenter -t <pid> -n` (`socat` preferred, `python3` fallback)
-/// into the container's netns.
+/// Active Windows-hosted loopback TCP listener that forwards database connections
+/// into a container's network namespace via a persistent mTLS relay (or hardened `wsl.exe` fallback).
 pub struct DbContainerTunnel {
     pub local_port: u16,
     cancel: CancellationToken,
+    relay_handle: Option<PersistentMtlsRelayHandle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelBackend {
     Socat,
     Python3,
+}
+
+/// Probed tunnel capabilities inside a WSL2 distro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TunnelCapabilities {
+    pub has_socat: bool,
+    pub has_socat_openssl: bool,
+    pub has_python3: bool,
+}
+
+/// Parses `key=1|0` capability lines emitted by the WSL2 DB tunnel capability probe.
+pub fn parse_tunnel_capabilities(stdout: &str) -> TunnelCapabilities {
+    let mut caps = TunnelCapabilities::default();
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            let present = v.trim() == "1";
+            match k.trim() {
+                "socat" => caps.has_socat = present,
+                "socat_openssl" => caps.has_socat_openssl = present,
+                "python3" => caps.has_python3 = present,
+                _ => {}
+            }
+        }
+    }
+    caps
 }
 
 pub fn select_tunnel_backend(has_socat: bool, has_python3: bool) -> Option<TunnelBackend> {
@@ -67,7 +96,7 @@ pub fn build_tunnel_command_args(
     args
 }
 
-fn probe_tunnel_backend(distro: &str) -> Option<TunnelBackend> {
+fn probe_tunnel_capabilities(distro: &str) -> TunnelCapabilities {
     let mut cmd = std::process::Command::new("wsl.exe");
     cmd.args([
         "-d",
@@ -77,7 +106,11 @@ fn probe_tunnel_backend(distro: &str) -> Option<TunnelBackend> {
         "--",
         "sh",
         "-c",
-        "printf 'socat=%s\\npython3=%s\\n' \"$(command -v socat >/dev/null 2>&1 && echo 1 || echo 0)\" \"$(command -v python3 >/dev/null 2>&1 && echo 1 || echo 0)\"",
+        concat!(
+            "printf 'socat=%s\\n' \"$(command -v socat >/dev/null 2>&1 && echo 1 || echo 0)\"; ",
+            "printf 'socat_openssl=%s\\n' \"$( (command -v socat >/dev/null 2>&1 && socat -V 2>/dev/null | grep -q 'WITH_OPENSSL 1') && echo 1 || echo 0 )\"; ",
+            "printf 'python3=%s\\n' \"$(command -v python3 >/dev/null 2>&1 && echo 1 || echo 0)\""
+        ),
     ])
     .stdin(Stdio::null());
     #[cfg(windows)]
@@ -86,34 +119,30 @@ fn probe_tunnel_backend(distro: &str) -> Option<TunnelBackend> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = cmd.output().ok()?;
+    let Ok(output) = cmd.output() else {
+        return TunnelCapabilities::default();
+    };
     if !output.status.success() {
-        return None;
+        return TunnelCapabilities::default();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut has_socat = false;
-    let mut has_python3 = false;
-    for line in stdout.lines() {
-        if let Some((k, v)) = line.trim().split_once('=') {
-            let present = v.trim() == "1";
-            if k.trim() == "socat" {
-                has_socat = present;
-            } else if k.trim() == "python3" {
-                has_python3 = present;
-            }
-        }
-    }
-    select_tunnel_backend(has_socat, has_python3)
+    let stdout = decode_wsl_output(&output.stdout);
+    parse_tunnel_capabilities(&stdout)
 }
 
 impl DbContainerTunnel {
     pub fn stop(&self) {
+        if let Some(ref relay) = self.relay_handle {
+            relay.stop();
+        }
         self.cancel.cancel();
     }
 }
 
 impl Drop for DbContainerTunnel {
     fn drop(&mut self) {
+        if let Some(ref relay) = self.relay_handle {
+            relay.stop();
+        }
         self.cancel.cancel();
     }
 }
@@ -196,6 +225,36 @@ fn validate_distro_name(distro: &str) -> KeelResult<&str> {
     Ok(trimmed)
 }
 
+async fn handle_mtls_tunnel_connection(
+    tcp_stream: TcpStream,
+    endpoint: Arc<MtlsRelayEndpoint>,
+    fallback: Option<(String, String, Vec<String>)>,
+    cancel: CancellationToken,
+    permit: OwnedSemaphorePermit,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let _ = tcp_stream.set_nodelay(true);
+    match endpoint.connect().await {
+        Ok(tls_stream) => {
+            proxy_bidirectional(tcp_stream, tls_stream, cancel, Duration::ZERO).await;
+        }
+        Err(err) => {
+            warn!(
+                port = endpoint.port(),
+                error = %err,
+                "Failed dialing persistent DB mTLS relay"
+            );
+            if let Some((distro, pid_str, tunnel_args)) = fallback {
+                handle_tunnel_connection(tcp_stream, distro, pid_str, tunnel_args, cancel, permit)
+                    .await;
+            }
+        }
+    }
+}
+
 async fn handle_tunnel_connection(
     tcp_stream: TcpStream,
     distro: String,
@@ -220,7 +279,7 @@ async fn handle_tunnel_connection(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             warn!(distro = %distro, pid = %pid_str, error = %err, "Failed spawning DB netns tunnel process");
@@ -228,35 +287,12 @@ async fn handle_tunnel_connection(
         }
     };
 
-    let Some(mut child_stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return;
-    };
-    let Some(mut child_stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return;
-    };
-
-    let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-    let to_wsl_handle = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut tcp_read, &mut child_stdin).await;
-        let _ = child_stdin.shutdown().await;
-    });
-
-    tokio::select! {
-        () = cancel.cancelled() => {}
-        _ = tokio::io::copy(&mut child_stdout, &mut tcp_write) => {}
-    }
-    let _ = tcp_write.shutdown().await;
-    to_wsl_handle.abort();
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    proxy_raw_stdio_child(tcp_stream, child, cancel).await;
 }
 
 /// Binds a loopback listener (`127.0.0.1:0`) on Windows and tunnels accepted DB connections
-/// into the running container's Linux network namespace via `nsenter -t <container_pid> -n`.
+/// into the running container's Linux network namespace via a persistent mTLS relay (preferred)
+/// or hardened per-connection `nsenter` fallback.
 pub async fn start_container_db_tunnel(
     distro: &str,
     container_pid: u32,
@@ -277,7 +313,7 @@ pub async fn start_container_db_tunnel(
     }
 
     let distro_for_probe = distro.clone();
-    let backend = tokio::task::spawn_blocking(move || probe_tunnel_backend(&distro_for_probe))
+    let caps = tokio::task::spawn_blocking(move || probe_tunnel_capabilities(&distro_for_probe))
         .await
         .map_err(|err| {
             KeelError::with_detail(
@@ -285,32 +321,47 @@ pub async fn start_container_db_tunnel(
                 "WSL2 database tunnel probe failed",
                 err.to_string(),
             )
-        })?
-        .ok_or_else(|| {
-            KeelError::with_detail(
-                "DB_TUNNEL_UNAVAILABLE",
-                format!("No supported DB tunnel relay (socat or python3) found inside '{distro}'"),
-                "Install socat (e.g. apk add socat) or re-run Keel Setup Wizard to bootstrap keel-wsl.",
-            )
         })?;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|err| {
+    let backend = select_tunnel_backend(caps.has_socat, caps.has_python3).ok_or_else(|| {
         KeelError::with_detail(
-            "DB_TUNNEL_BIND_FAILED",
-            "Failed binding loopback DB tunnel port",
-            err.to_string(),
+            "DB_TUNNEL_UNAVAILABLE",
+            format!("No supported DB tunnel relay (socat or python3) found inside '{distro}'"),
+            "Install socat (e.g. apk add socat) or re-run Keel Setup Wizard to bootstrap keel-wsl.",
         )
     })?;
-    let local_port = listener
-        .local_addr()
-        .map_err(|err| {
-            KeelError::with_detail(
+
+    let relay_handle = if caps.has_socat_openssl {
+        start_db_mtls_relay(&distro, container_pid, container_port).await
+    } else {
+        None
+    };
+
+    let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            if let Some(ref relay) = relay_handle {
+                relay.stop();
+            }
+            return Err(KeelError::with_detail(
+                "DB_TUNNEL_BIND_FAILED",
+                "Failed binding loopback DB tunnel port",
+                err.to_string(),
+            ));
+        }
+    };
+    let local_port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            if let Some(ref relay) = relay_handle {
+                relay.stop();
+            }
+            return Err(KeelError::with_detail(
                 "DB_TUNNEL_BIND_FAILED",
                 "Failed reading DB tunnel local port",
                 err.to_string(),
-            )
-        })?
-        .port();
+            ));
+        }
+    };
 
     let python_exec_expr = if backend == TunnelBackend::Python3 {
         let py_script = build_stdio_tcp_relay_script(container_port);
@@ -327,6 +378,9 @@ pub async fn start_container_db_tunnel(
     let loop_cancel = cancel.clone();
     let loop_distro = distro.clone();
     let loop_pid = pid_str.clone();
+    let loop_endpoint = relay_handle
+        .as_ref()
+        .map(PersistentMtlsRelayHandle::endpoint);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNEL_CONNECTIONS));
 
     tokio::spawn(async move {
@@ -348,18 +402,28 @@ pub async fn start_container_db_tunnel(
                                     }
                                 }
                             };
+                            let conn_cancel = loop_cancel.clone();
                             let conn_distro = loop_distro.clone();
                             let conn_pid = loop_pid.clone();
                             let conn_args = tunnel_args.clone();
-                            let conn_cancel = loop_cancel.clone();
-                            tokio::spawn(handle_tunnel_connection(
-                                stream,
-                                conn_distro,
-                                conn_pid,
-                                conn_args,
-                                conn_cancel,
-                                permit,
-                            ));
+                            if let Some(ref ep) = loop_endpoint {
+                                tokio::spawn(handle_mtls_tunnel_connection(
+                                    stream,
+                                    Arc::clone(ep),
+                                    Some((conn_distro, conn_pid, conn_args)),
+                                    conn_cancel,
+                                    permit,
+                                ));
+                            } else {
+                                tokio::spawn(handle_tunnel_connection(
+                                    stream,
+                                    conn_distro,
+                                    conn_pid,
+                                    conn_args,
+                                    conn_cancel,
+                                    permit,
+                                ));
+                            }
                         }
                         Err(err) => {
                             warn!(error = %err, local_port, "DB tunnel accept error");
@@ -371,8 +435,21 @@ pub async fn start_container_db_tunnel(
         }
     });
 
-    info!(distro = %distro, pid = container_pid, container_port, local_port, ?backend, "Started WSL2 DB netns tunnel");
-    Ok(DbContainerTunnel { local_port, cancel })
+    let persistent_mtls = relay_handle.is_some();
+    info!(
+        distro = %distro,
+        pid = container_pid,
+        container_port,
+        local_port,
+        ?backend,
+        persistent_mtls,
+        "Started WSL2 DB netns tunnel"
+    );
+    Ok(DbContainerTunnel {
+        local_port,
+        cancel,
+        relay_handle,
+    })
 }
 
 #[cfg(test)]
@@ -468,5 +545,134 @@ mod tests {
         )
         .await
         .expect("cancelled tunnel handler must exit immediately");
+    }
+
+    #[test]
+    fn tunnel_capabilities_parses_socat_openssl_and_prefers_socat() {
+        let caps = parse_tunnel_capabilities("socat=1\nsocat_openssl=1\npython3=0\n");
+        assert!(caps.has_socat);
+        assert!(caps.has_socat_openssl);
+        assert!(!caps.has_python3);
+        assert_eq!(
+            select_tunnel_backend(caps.has_socat, caps.has_python3),
+            Some(TunnelBackend::Socat)
+        );
+    }
+
+    #[tokio::test]
+    async fn mtls_db_tunnel_20_concurrent_and_early_disconnect_releases_permits_under_500ms() {
+        use crate::docker::mtls_relay::MtlsMaterial;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_rustls::TlsAcceptor;
+
+        let mat = MtlsMaterial::generate().expect("generate mTLS");
+        let acceptor = TlsAcceptor::from(mat.server_config());
+        let tls_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mTLS server");
+        let tls_port = tls_listener.local_addr().expect("tls addr").port();
+
+        let tls_server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = tls_listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(tcp).await {
+                        let mut buf = [0u8; 64];
+                        while let Ok(n) = tls.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if &buf[..n] == b"SILENT" {
+                                // Stall upstream silently until client disconnects
+                                continue;
+                            }
+                            let _ = tls.write_all(&buf[..n]).await;
+                            let _ = tls.flush().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let endpoint = Arc::new(MtlsRelayEndpoint::new(1, tls_port, mat.client_config()));
+        let local_listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind local DB listener");
+        let local_port = local_listener.local_addr().expect("local addr").port();
+        let semaphore = Arc::new(Semaphore::new(20));
+        let cancel = CancellationToken::new();
+
+        let accept_sem = Arc::clone(&semaphore);
+        let accept_cancel = cancel.clone();
+        let accept_ep = Arc::clone(&endpoint);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = accept_cancel.cancelled() => break,
+                    res = local_listener.accept() => {
+                        let Ok((stream, _)) = res else {
+                            break;
+                        };
+                        let permit = Arc::clone(&accept_sem).acquire_owned().await.expect("permit");
+                        tokio::spawn(handle_mtls_tunnel_connection(
+                            stream,
+                            Arc::clone(&accept_ep),
+                            None,
+                            accept_cancel.clone(),
+                            permit,
+                        ));
+                    }
+                }
+            }
+        });
+
+        // 1. 20 concurrent DB tunnel queries
+        let mut clients = Vec::new();
+        for i in 0..20 {
+            clients.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", local_port))
+                    .await
+                    .expect("connect local tunnel");
+                let msg = format!("SELECT {i}");
+                stream.write_all(msg.as_bytes()).await.expect("write");
+                let mut buf = vec![0u8; msg.len()];
+                stream.read_exact(&mut buf).await.expect("read echo");
+                assert_eq!(buf, msg.as_bytes());
+            }));
+        }
+        for c in clients {
+            c.await.expect("db client ok");
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(semaphore.available_permits(), 20);
+
+        // 2. Early client disconnect while upstream is silent releases permit in <500ms
+        let mut stalled_client = TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .expect("connect stalled");
+        stalled_client
+            .write_all(b"SILENT")
+            .await
+            .expect("write silent");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(semaphore.available_permits(), 19);
+
+        drop(stalled_client);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while semaphore.available_permits() != 20 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "DB tunnel semaphore permit was not released within 500ms"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        cancel.cancel();
+        accept_task.abort();
+        tls_server.abort();
     }
 }
