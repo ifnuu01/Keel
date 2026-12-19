@@ -364,6 +364,42 @@ pub fn parse_daemon_registry_fields(raw: &str) -> KeelResult<(Vec<String>, Vec<S
     ))
 }
 
+/// Minimum permitted `BuildKit` GC `defaultKeepStorage` retention (in GiB).
+pub const MIN_BUILDKIT_KEEP_STORAGE_GB: u32 = 2;
+
+/// Maximum permitted `BuildKit` GC `defaultKeepStorage` retention (in GiB).
+pub const MAX_BUILDKIT_KEEP_STORAGE_GB: u32 = 32;
+
+/// Default `BuildKit` GC `defaultKeepStorage` retention (in GiB).
+pub const DEFAULT_BUILDKIT_KEEP_STORAGE_GB: u32 = 6;
+
+/// Validated `BuildKit` GC `defaultKeepStorage` retention in GiB (`2..=32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildKitKeepStorageGb(u32);
+
+impl BuildKitKeepStorageGb {
+    pub fn parse(gb: u32) -> KeelResult<Self> {
+        if (MIN_BUILDKIT_KEEP_STORAGE_GB..=MAX_BUILDKIT_KEEP_STORAGE_GB).contains(&gb) {
+            Ok(Self(gb))
+        } else {
+            Err(KeelError::new(
+                "INVALID_BUILDKIT_GC_STORAGE",
+                format!(
+                    "BuildKit GC defaultKeepStorage must be between {MIN_BUILDKIT_KEEP_STORAGE_GB} and {MAX_BUILDKIT_KEEP_STORAGE_GB} GB (got {gb} GB)"
+                ),
+            ))
+        }
+    }
+
+    pub const fn as_gb(self) -> u32 {
+        self.0
+    }
+
+    pub fn to_daemon_value(self) -> String {
+        format!("{}GB", self.0)
+    }
+}
+
 /// Parsed `builder.gc` settings from `/etc/docker/daemon.json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildKitGcConfig {
@@ -378,13 +414,20 @@ pub struct BuildKitGcUpdate {
     pub keep_storage_gb: Option<u32>,
 }
 
-/// Parses `"2GB"`, `"6GiB"`, `"6144MB"`, or plain numbers into whole GiB (minimum 1 GiB when > 0).
+/// Parses `"2GB"`, `"6GiB"`, `"6G"`, `"6144MB"`, or plain numbers into whole GiB (minimum 1 GiB when > 0).
 fn parse_keep_storage_gb(val: &serde_json::Value) -> Option<u32> {
     if let Some(num) = val.as_u64() {
+        if num == 0 {
+            return None;
+        }
         return u32::try_from((num / (1024 * 1024 * 1024)).max(1)).ok();
     }
     let raw = val.as_str()?.trim().to_ascii_lowercase();
-    if let Some(gb) = raw.strip_suffix("gib").or_else(|| raw.strip_suffix("gb")) {
+    if let Some(gb) = raw
+        .strip_suffix("gib")
+        .or_else(|| raw.strip_suffix("gb"))
+        .or_else(|| raw.strip_suffix('g'))
+    {
         return gb.trim().parse::<u32>().ok().filter(|&v| v > 0);
     }
     if let Some(mb) = raw.strip_suffix("mib").or_else(|| raw.strip_suffix("mb")) {
@@ -526,10 +569,10 @@ pub fn merge_daemon_json_with_gc(
             gc_obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
         }
         if let Some(gb) = gc_update.keep_storage_gb {
-            let clamped = gb.clamp(1, 500);
+            let validated = BuildKitKeepStorageGb::parse(gb)?;
             gc_obj.insert(
                 "defaultKeepStorage".to_string(),
-                serde_json::Value::String(format!("{clamped}GB")),
+                serde_json::Value::String(validated.to_daemon_value()),
             );
         }
 
@@ -718,7 +761,7 @@ async fn list_custom_ca_hosts() -> KeelResult<Vec<String>> {
     Ok(Vec::new())
 }
 
-/// Reads the current Docker daemon registry and BuildKit GC configuration (`daemon.json` + custom CA certs).
+/// Reads the current Docker daemon registry and `BuildKit` GC configuration (`daemon.json` + custom CA certs).
 pub async fn read_daemon_config() -> KeelResult<DockerDaemonConfig> {
     let raw = read_daemon_json_raw().await?;
     let (insecure_registries, registry_mirrors) = parse_daemon_registry_fields(&raw)?;
@@ -733,7 +776,7 @@ pub async fn read_daemon_config() -> KeelResult<DockerDaemonConfig> {
     })
 }
 
-/// Validates and non-destructively writes registry lists and BuildKit GC settings to
+/// Validates and non-destructively writes registry lists and `BuildKit` GC settings to
 /// `/etc/docker/daemon.json` via `stdin` pipe + atomic `mv`, optionally restarting `dockerd`.
 pub async fn update_daemon_config(
     raw_insecure: &[String],
@@ -1028,6 +1071,77 @@ mod tests {
             serde_json::json!(["192.168.1.50:5000"])
         );
         assert!(empty_parsed.get("registry-mirrors").is_none());
+    }
+
+    #[test]
+    fn buildkit_keep_storage_gb_validates_2_to_32_range() {
+        for valid in [2, 6, 12, 32] {
+            let parsed = BuildKitKeepStorageGb::parse(valid).expect("valid retention");
+            assert_eq!(parsed.as_gb(), valid);
+            assert_eq!(parsed.to_daemon_value(), format!("{valid}GB"));
+        }
+
+        for invalid in [0, 1, 33, 500] {
+            let err = BuildKitKeepStorageGb::parse(invalid).expect_err("out of range must fail");
+            assert_eq!(err.code, "INVALID_BUILDKIT_GC_STORAGE");
+        }
+    }
+
+    #[test]
+    fn merge_buildkit_gc_preserves_registries_mirrors_and_custom_keys() {
+        let existing = r#"{
+  "storage-driver": "overlay2",
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "dns": ["1.1.1.1"],
+  "live-restore": true,
+  "insecure-registries": ["192.168.1.50:5000"],
+  "registry-mirrors": ["https://mirror.gcr.io"],
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultKeepStorage": "2GB",
+      "policy": [{"keepStorage": "10GB"}]
+    }
+  }
+}"#;
+        let hosts = vec![RegistryHost::parse("192.168.1.50:5000").expect("host")];
+        let mirrors = vec![RegistryMirrorUrl::parse("https://mirror.gcr.io").expect("mirror")];
+
+        let merged = merge_daemon_json_with_gc(
+            existing,
+            &hosts,
+            &mirrors,
+            BuildKitGcUpdate {
+                enabled: Some(true),
+                keep_storage_gb: Some(12),
+            },
+        )
+        .expect("merge ok");
+
+        let val: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(val["storage-driver"], "overlay2");
+        assert_eq!(val["log-opts"]["max-size"], "10m");
+        assert_eq!(val["log-opts"]["max-file"], "3");
+        assert_eq!(val["dns"], serde_json::json!(["1.1.1.1"]));
+        assert_eq!(val["live-restore"], true);
+        assert_eq!(
+            val["insecure-registries"],
+            serde_json::json!(["192.168.1.50:5000"])
+        );
+        assert_eq!(
+            val["registry-mirrors"],
+            serde_json::json!(["https://mirror.gcr.io"])
+        );
+        assert_eq!(val["builder"]["gc"]["enabled"], true);
+        assert_eq!(val["builder"]["gc"]["defaultKeepStorage"], "12GB");
+        assert_eq!(
+            val["builder"]["gc"]["policy"],
+            serde_json::json!([{"keepStorage": "10GB"}])
+        );
     }
 
     #[test]

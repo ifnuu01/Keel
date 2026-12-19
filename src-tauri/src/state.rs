@@ -1,7 +1,7 @@
 use crate::config;
 use crate::contracts::{
-    AppConfig, BuildRecord, BuildStatus, BuildStep, EngineMode, KeelError, KeelResult,
-    TelemetrySnapshot, TrayCloseBehavior,
+    AppConfig, BuildRecord, BuildStatus, BuildStep, ContainerState, EngineMode, KeelError,
+    KeelResult, TelemetrySnapshot, TrayCloseBehavior,
 };
 use crate::databases::DatabaseManager;
 use crate::docker::builds_networks::{
@@ -24,7 +24,9 @@ use crate::docker::{
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
 use crate::wsl::supervisor::WslKeepaliveSupervisor;
+use futures_util::StreamExt as _;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -97,6 +99,73 @@ pub fn merge_completed_cli_build(
 pub const KEEL_APP_NAME: &str = "Keel";
 pub const KEEL_WSL_DISTRO: &str = "keel-wsl";
 pub const DOCKER_DELTA_EVENT_NAME: &str = "docker:delta-event";
+
+/// Per-container Docker stop grace period (seconds) during explicit quit or `stop_engine`.
+pub const GRACEFUL_CONTAINER_STOP_SECS: i64 = 4;
+
+/// Total wall-clock budget for stopping all running containers before VM termination.
+pub const GRACEFUL_SHUTDOWN_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum concurrent `docker stop` requests issued during graceful shutdown.
+const MAX_CONCURRENT_GRACEFUL_STOPS: usize = 16;
+
+/// Outcome summary returned by [`stop_containers_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GracefulStopSummary {
+    pub attempted: usize,
+    pub stopped: usize,
+    pub failed: usize,
+    pub timed_out: bool,
+}
+
+/// Runs `stop_fn` concurrently across `container_ids` bounded by `total_timeout`.
+/// Partial completions are counted accurately even if one or more containers hang past the deadline.
+pub async fn stop_containers_bounded<F, Fut>(
+    container_ids: Vec<String>,
+    total_timeout: Duration,
+    stop_fn: F,
+) -> GracefulStopSummary
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = KeelResult<()>>,
+{
+    let attempted = container_ids.len();
+    if attempted == 0 {
+        return GracefulStopSummary::default();
+    }
+
+    let stopped = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+
+    let work = futures_util::stream::iter(container_ids)
+        .map(|id| {
+            let fut = stop_fn(id);
+            let stopped_ref = &stopped;
+            let failed_ref = &failed;
+            async move {
+                match fut.await {
+                    Ok(()) => {
+                        stopped_ref.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(err) => {
+                        failed_ref.fetch_add(1, Ordering::AcqRel);
+                        debug!(error = %err, "Container graceful stop returned error");
+                    }
+                }
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_GRACEFUL_STOPS)
+        .collect::<Vec<()>>();
+
+    let timed_out = tokio::time::timeout(total_timeout, work).await.is_err();
+
+    GracefulStopSummary {
+        attempted,
+        stopped: stopped.load(Ordering::Acquire),
+        failed: failed.load(Ordering::Acquire),
+        timed_out,
+    }
+}
 
 /// RAII guard incrementing `AppState::active_builds` on creation and decrementing on drop.
 pub struct ActiveBuildGuard {
@@ -285,6 +354,11 @@ impl AppState {
 
     pub fn mark_quitting(&self) {
         self.quitting.store(true, Ordering::Release);
+    }
+
+    /// Atomically marks the app as quitting. Returns `true` only for the first caller.
+    pub fn begin_quitting(&self) -> bool {
+        !self.quitting.swap(true, Ordering::AcqRel)
     }
 
     /// Marks the cached `Docker` `/system/df` disk usage probe as stale so the next
@@ -1075,12 +1149,81 @@ impl AppState {
         }
     }
 
+    /// Attempts a bounded parallel graceful stop of all currently `Running` containers so
+    /// database WAL/transactions can flush cleanly before `keel-wsl` is terminated.
+    pub async fn gracefully_stop_running_containers(&self) -> GracefulStopSummary {
+        if is_named_pipe_sleeping() || is_named_pipe_waking() {
+            return GracefulStopSummary::default();
+        }
+        let client_opt = {
+            let guard = self.docker_client.read().await;
+            guard.clone()
+        };
+        let Some(client) = client_opt else {
+            return GracefulStopSummary::default();
+        };
+
+        let started = Instant::now();
+        let list_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::docker::list_containers(&client, false),
+        )
+        .await;
+        let running_ids: Vec<String> = match list_res {
+            Ok(Ok(containers)) => containers
+                .into_iter()
+                .filter(|c| c.state == ContainerState::Running)
+                .map(|c| c.id)
+                .collect(),
+            Ok(Err(err)) => {
+                debug!(error = %err, "Skipping graceful container stop: list_containers failed");
+                return GracefulStopSummary::default();
+            }
+            Err(_) => {
+                debug!("Skipping graceful container stop: list_containers timed out");
+                return GracefulStopSummary::default();
+            }
+        };
+
+        if running_ids.is_empty() {
+            return GracefulStopSummary::default();
+        }
+
+        let remaining = GRACEFUL_SHUTDOWN_TOTAL_TIMEOUT.saturating_sub(started.elapsed());
+        let summary = stop_containers_bounded(running_ids, remaining, |id| {
+            let c = client.clone();
+            async move {
+                crate::docker::stop_container(&c, &id, Some(GRACEFUL_CONTAINER_STOP_SECS)).await
+            }
+        })
+        .await;
+
+        if summary.timed_out {
+            warn!(
+                attempted = summary.attempted,
+                stopped = summary.stopped,
+                failed = summary.failed,
+                "Graceful container stop hit total timeout; proceeding with shutdown"
+            );
+        } else {
+            debug!(
+                attempted = summary.attempted,
+                stopped = summary.stopped,
+                failed = summary.failed,
+                "Completed graceful container stop before engine termination"
+            );
+        }
+
+        summary
+    }
+
     /// Stops the active WSL2 bridge, cancels the keepalive supervisor, terminates the active WSL2 distro,
     /// closes the Named Pipe bridge, and clears the cached Docker client.
     pub async fn stop_engine(&self) -> EngineStatus {
         self.stop_generation.fetch_add(1, Ordering::AcqRel);
         self.stop_docker_event_bridge();
         abort_named_pipe_wake();
+        let _ = self.gracefully_stop_running_containers().await;
         stop_named_pipe_bridge();
         stop_wsl_docker_bridge();
         {
@@ -1298,6 +1441,44 @@ impl AppState {
         self.wsl_supervisor.stop();
         stop_named_pipe_bridge();
         stop_wsl_docker_bridge();
+    }
+
+    /// Performs bounded graceful container shutdown before terminating `keel-wsl` and cleaning up
+    /// all background services on explicit application quit.
+    pub async fn shutdown_all_background_services_graceful(&self) {
+        self.stop_generation.fetch_add(1, Ordering::AcqRel);
+        self.stop_background_ui_tasks();
+        self.idle_sleep_monitor.stop();
+        abort_named_pipe_wake();
+
+        let active_distro = self.wsl_supervisor.active_distro();
+        let engine_mode = {
+            let guard = self.config.read().await;
+            guard.engine_mode
+        };
+
+        if active_distro.is_some()
+            || active_wsl_bridge_distro().is_some()
+            || engine_mode == EngineMode::KeelIsolated
+        {
+            let _ = self.gracefully_stop_running_containers().await;
+        }
+
+        {
+            let mut guard = self.docker_client.write().await;
+            *guard = None;
+        }
+
+        if let Some(ref target_distro) = active_distro {
+            touch_dockerd_stop_sentinel(target_distro).await;
+            if target_distro.eq_ignore_ascii_case(KEEL_WSL_DISTRO) {
+                self.wsl_supervisor.stop_and_terminate(None).await;
+            } else {
+                self.wsl_supervisor.stop();
+            }
+        }
+
+        self.shutdown_all_background_services();
     }
 }
 
@@ -1591,5 +1772,77 @@ mod tests {
         state.mark_disk_usage_dirty();
         assert!(state.take_disk_usage_dirty());
         assert!(!state.take_disk_usage_dirty());
+    }
+
+    #[tokio::test]
+    async fn stop_containers_bounded_runs_in_parallel_and_counts_outcomes() {
+        let ids = vec![
+            "c1".to_string(),
+            "c2".to_string(),
+            "c3".to_string(),
+            "c4".to_string(),
+        ];
+        let started = Instant::now();
+        let summary = stop_containers_bounded(ids, Duration::from_secs(2), |id| async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            if id == "c3" {
+                Err(KeelError::new("STOP_FAIL", "simulated failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "expected parallel execution, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            summary,
+            GracefulStopSummary {
+                attempted: 4,
+                stopped: 3,
+                failed: 1,
+                timed_out: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_containers_bounded_enforces_deadline_when_container_hangs() {
+        let ids = vec!["fast".to_string(), "hanging".to_string()];
+        let started = Instant::now();
+        let summary = stop_containers_bounded(ids, Duration::from_millis(120), |id| async move {
+            if id == "fast" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(())
+            } else {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(())
+            }
+        })
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "expected bounded timeout, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(summary.attempted, 2);
+        assert_eq!(summary.stopped, 1);
+        assert!(summary.timed_out);
+    }
+
+    #[test]
+    fn begin_quitting_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("keel_quit_flag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.to_string_lossy().to_string());
+
+        assert!(!state.is_quitting());
+        assert!(state.begin_quitting());
+        assert!(state.is_quitting());
+        assert!(!state.begin_quitting());
     }
 }

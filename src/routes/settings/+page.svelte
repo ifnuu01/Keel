@@ -161,14 +161,30 @@
 		buildkitGcEnabled: false,
 		buildkitGcKeepStorageGb: 6
 	});
-	const gcKeepOptions: readonly DropdownOption<string>[] = [
+	const BUILDKIT_GC_MIN_GB = 2;
+	const BUILDKIT_GC_MAX_GB = 32;
+	const gcKeepPresets: readonly DropdownOption<string>[] = [
+		{ value: '2', label: '2 GB keep', hint: 'Minimal disk footprint' },
 		{ value: '4', label: '4 GB keep', hint: 'Tight disk footprint' },
 		{ value: '6', label: '6 GB keep', hint: 'Balanced default' },
 		{ value: '8', label: '8 GB keep', hint: 'Node / Rust multi-stage' },
 		{ value: '12', label: '12 GB keep', hint: 'Large monorepo builds' },
-		{ value: '20', label: '20 GB keep', hint: 'Heavy multi-project cache' }
+		{ value: '16', label: '16 GB keep', hint: 'Heavy multi-project cache' },
+		{ value: '24', label: '24 GB keep', hint: 'Large local build farm' },
+		{ value: '32', label: '32 GB keep', hint: 'Maximum retention cap' }
 	];
 	let gcKeepSelection = $derived(String(daemonConfig.buildkitGcKeepStorageGb ?? 6));
+	const gcKeepDropdownOptions = $derived.by<DropdownOption<string>[]>(() => {
+		const current = daemonConfig.buildkitGcKeepStorageGb ?? 6;
+		const exists = gcKeepPresets.some((opt) => Number(opt.value) === current);
+		if (exists || current < BUILDKIT_GC_MIN_GB || current > BUILDKIT_GC_MAX_GB) {
+			return [...gcKeepPresets];
+		}
+		return [
+			...gcKeepPresets,
+			{ value: String(current), label: `${current} GB keep`, hint: 'Custom daemon.json value' }
+		].sort((a, b) => Number(a.value) - Number(b.value));
+	});
 	const lowWslMemoryGuardrail = $derived(
 		Number(wslMemory) <= 2 && (wslStatus?.recommended?.hostRamGb ?? 0) >= 12
 	);
@@ -1200,6 +1216,61 @@
 		}
 	}
 
+	async function runCompactVhdx(forceShutdownOtherDistros: boolean): Promise<boolean> {
+		if (!isTauriRuntime()) {
+			await new Promise((resolve) => setTimeout(resolve, 450));
+			const reclaimed = 312 * 1024 * 1024;
+			engineStore.reduceReclaimableBytes(reclaimed);
+			navStore.pushToast({
+				tone: 'success',
+				title: 'Compacted ext4.vhdx · Reclaimed 312 MB on Windows NTFS'
+			});
+			return true;
+		}
+
+		try {
+			const result = await keelClient.compactKeelVhdx(forceShutdownOtherDistros);
+			if (wslStatus) {
+				wslStatus = { ...wslStatus, vhdxSizeBytes: result.afterBytes };
+			}
+			void engineStore.refresh();
+			navStore.pushToast({
+				tone: 'success',
+				title: `Compacted ext4.vhdx · Reclaimed ${formatReclaimedSpace(result.reclaimedBytes)} on Windows NTFS`,
+				detail: `${formatBytes(result.beforeBytes)} → ${formatBytes(result.afterBytes)} in ${(result.durationMs / 1000).toFixed(1)}s.`
+			});
+			return true;
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			if (!forceShutdownOtherDistros && normalized.code === 'WSL_OTHER_DISTROS_RUNNING') {
+				const distros = normalized.detail ?? 'other running distro(s)';
+				const forceAccepted = await navStore.confirm({
+					title: 'Other WSL2 distros are running',
+					message: `Compacting ext4.vhdx requires wsl --shutdown, which will also stop: ${distros}. Save work inside those distros before continuing.`,
+					confirmLabel: 'Force Shutdown & Compact',
+					cancelLabel: 'Cancel',
+					danger: true
+				});
+				if (!forceAccepted) {
+					navStore.pushToast({
+						tone: 'info',
+						title: 'VHDX compaction cancelled',
+						detail: `Left running WSL2 distro(s) untouched: ${distros}.`
+					});
+					return false;
+				}
+				return runCompactVhdx(true);
+			}
+
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'VHDX compaction failed',
+				detail: normalized.detail ?? normalized.message
+			});
+			return false;
+		}
+	}
+
 	async function handleCompactVhdx(): Promise<void> {
 		if (compactingVhdx) return;
 		const accepted = await navStore.confirm({
@@ -1214,33 +1285,7 @@
 
 		compactingVhdx = true;
 		try {
-			if (isTauriRuntime()) {
-				const result = await keelClient.compactKeelVhdx();
-				if (wslStatus) {
-					wslStatus = { ...wslStatus, vhdxSizeBytes: result.afterBytes };
-				}
-				void engineStore.refresh();
-				navStore.pushToast({
-					tone: 'success',
-					title: `Compacted ext4.vhdx · Reclaimed ${formatReclaimedSpace(result.reclaimedBytes)} on Windows NTFS`,
-					detail: `${formatBytes(result.beforeBytes)} → ${formatBytes(result.afterBytes)} in ${(result.durationMs / 1000).toFixed(1)}s.`
-				});
-			} else {
-				await new Promise((resolve) => setTimeout(resolve, 450));
-				const reclaimed = 312 * 1024 * 1024;
-				engineStore.reduceReclaimableBytes(reclaimed);
-				navStore.pushToast({
-					tone: 'success',
-					title: 'Compacted ext4.vhdx · Reclaimed 312 MB on Windows NTFS'
-				});
-			}
-		} catch (err: unknown) {
-			const normalized = normalizeKeelError(err);
-			navStore.pushToast({
-				tone: 'danger',
-				title: 'VHDX compaction failed',
-				detail: normalized.detail ?? normalized.message
-			});
+			await runCompactVhdx(false);
 		} finally {
 			compactingVhdx = false;
 		}
@@ -1349,6 +1394,15 @@
 
 	async function handleSaveDaemonConfig(restartDaemon: boolean): Promise<void> {
 		if (savingDaemonConfig) return;
+		const keepStorageGb = daemonConfig.buildkitGcKeepStorageGb ?? 6;
+		if (
+			!Number.isInteger(keepStorageGb) ||
+			keepStorageGb < BUILDKIT_GC_MIN_GB ||
+			keepStorageGb > BUILDKIT_GC_MAX_GB
+		) {
+			daemonValidationError = `BuildKit GC retention must be an integer between ${BUILDKIT_GC_MIN_GB} and ${BUILDKIT_GC_MAX_GB} GB.`;
+			return;
+		}
 		if (restartDaemon) {
 			const accepted = await navStore.confirm({
 				title: 'Apply daemon.json & reload dockerd?',
@@ -1380,7 +1434,7 @@
 				registryMirrors: daemonConfig.registryMirrors,
 				restartDaemon,
 				buildkitGcEnabled: daemonConfig.buildkitGcEnabled,
-				buildkitGcKeepStorageGb: daemonConfig.buildkitGcKeepStorageGb ?? 6
+				buildkitGcKeepStorageGb: keepStorageGb
 			});
 			daemonConfig = updated;
 			daemonConfigDirty = false;
@@ -1751,15 +1805,15 @@
 				{#if lowWslMemoryGuardrail}
 					<div class="flex flex-wrap items-center justify-between gap-3 bg-[var(--k-warning-soft)] px-5 py-3 text-[12px] text-[var(--k-warning)]">
 						<span>
-							Current <strong>{wslMemory} GB</strong> cap risks OOM failures (exit 137/134) during Node/TypeScript Docker builds. Recommended ceiling is <strong>{wslStatus?.recommended?.memoryLimitGb ?? 6} GB</strong> (idle RAM stays low via <span class="font-keel-code">autoMemoryReclaim=gradual</span>).
+							Current <strong>{wslMemory} GB</strong> cap risks OOM failures (exit 137/134) during Node/TypeScript Docker builds. Recommended ceiling is <strong>{wslStatus?.recommended?.memoryLimitGb ?? 4} GB</strong> (idle RAM stays low via <span class="font-keel-code">autoMemoryReclaim={wslStatus?.recommended?.autoMemoryReclaim ?? 'dropcache'}</span>).
 						</span>
 						<button
 							type="button"
 							disabled={savingConfig || savingWsl}
-							onclick={() => void handleWslMemoryChange(String(wslStatus?.recommended?.memoryLimitGb ?? 6))}
+							onclick={() => void handleWslMemoryChange(String(wslStatus?.recommended?.memoryLimitGb ?? 4))}
 							class="k-btn btn-calm h-7 px-3 text-[11.5px]"
 						>
-							Raise to {wslStatus?.recommended?.memoryLimitGb ?? 6} GB
+							Raise to {wslStatus?.recommended?.memoryLimitGb ?? 4} GB
 						</button>
 					</div>
 				{/if}
@@ -1945,7 +1999,7 @@
 								<CustomDropdown
 									variant="inline"
 									align="right"
-									options={gcKeepOptions}
+									options={gcKeepDropdownOptions}
 									value={gcKeepSelection}
 									disabled={savingDaemonConfig}
 									ariaLabel="BuildKit GC Keep Storage"
