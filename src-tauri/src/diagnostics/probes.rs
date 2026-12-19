@@ -1,7 +1,11 @@
 use crate::contracts::{AutoMemoryReclaimMode, KeelResult};
 use crate::docker::client::{BackoffPolicy, DockerClient};
+use crate::docker::mtls_relay::build_single_line_wsl_sh_wrapper;
 use crate::state::{AppState, KEEL_WSL_DISTRO};
-use crate::wsl::config_merge;
+use crate::wsl::alpine_bootstrap::{
+    build_host_gateway_readiness_probe_script, parse_host_gateway_ip,
+};
+use crate::wsl::config_merge::{self, WslNetworkingMode};
 use crate::wsl::hardware::find_available_disk_bytes;
 use crate::wsl::{
     build_hidden_command, decode_windows_output, resolve_vhdx_path, resolve_wslconfig_path,
@@ -40,6 +44,15 @@ pub struct WslConfigSnapshot {
     pub memory_limit_gb: u32,
     pub has_auto_memory_reclaim: bool,
     pub auto_memory_reclaim: AutoMemoryReclaimMode,
+    pub networking_mode: WslNetworkingMode,
+    pub host_address_loopback: Option<bool>,
+}
+
+/// Read-only readiness probe for `host.docker.internal` inside `keel-wsl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostGatewayProbe {
+    pub hosts_entry_present: bool,
+    pub host_gateway_ip: Option<String>,
 }
 
 /// Disk size and free space around `keel-wsl`'s `ext4.vhdx`.
@@ -66,6 +79,7 @@ pub trait DiagnosticsProbe: Send + Sync {
     fn registry_docker_hosts(&self) -> Vec<RegistryDockerHost>;
     fn running_other_engines(&self) -> Vec<OtherEngineProcess>;
     fn inspect_wsl_config(&self) -> WslConfigSnapshot;
+    fn inspect_host_gateway(&self) -> KeelResult<HostGatewayProbe>;
     fn inspect_disk_status(&self) -> DiskInspection;
     fn is_keel_sleeping(&self) -> bool;
 }
@@ -100,7 +114,10 @@ impl DiagnosticsProbe for SystemDiagnosticsProbe {
     fn ping_keel_wsl_dockerd(&self) -> KeelResult<String> {
         // socat and dockerd live inside keel-wsl; send an HTTP _ping directly to the Unix socket.
         let script = "if command -v socat >/dev/null 2>&1; then printf 'GET /_ping HTTP/1.0\\r\\n\\r\\n' | socat -t 2 - UNIX-CONNECT:/var/run/docker.sock; elif command -v curl >/dev/null 2>&1; then curl -sf --max-time 2 --unix-socket /var/run/docker.sock http://localhost/_ping; else docker info --format '{{.ServerVersion}}'; fi";
-        let out = SystemCommandRunner.run("wsl.exe", &["-d", KEEL_WSL_DISTRO, "--", "sh", "-c", script])?;
+        let out = SystemCommandRunner.run(
+            "wsl.exe",
+            &["-d", KEEL_WSL_DISTRO, "--", "sh", "-c", script],
+        )?;
         if out.success && (out.stdout.contains("OK") || !out.stdout.trim().is_empty()) {
             let line = out
                 .stdout
@@ -134,11 +151,10 @@ impl DiagnosticsProbe for SystemDiagnosticsProbe {
         timeout_ms: u64,
     ) -> Pin<Box<dyn Future<Output = KeelResult<()>> + Send + 'a>> {
         Box::pin(async move {
-            let clamped = timeout_ms.clamp(250, PIPE_PING_TIMEOUT_MS.max(DOCKER_HOST_PING_TIMEOUT_MS));
-            let fut = DockerClient::connect_endpoint_and_ping(
-                endpoint,
-                BackoffPolicy::new(1, 100, 200),
-            );
+            let clamped =
+                timeout_ms.clamp(250, PIPE_PING_TIMEOUT_MS.max(DOCKER_HOST_PING_TIMEOUT_MS));
+            let fut =
+                DockerClient::connect_endpoint_and_ping(endpoint, BackoffPolicy::new(1, 100, 200));
             match tokio::time::timeout(Duration::from_millis(clamped), fut).await {
                 Ok(Ok(_client)) => Ok(()),
                 Ok(Err(err)) => Err(err),
@@ -223,6 +239,8 @@ impl DiagnosticsProbe for SystemDiagnosticsProbe {
                 memory_limit_gb: 0,
                 has_auto_memory_reclaim: false,
                 auto_memory_reclaim: AutoMemoryReclaimMode::Disabled,
+                networking_mode: WslNetworkingMode::Nat,
+                host_address_loopback: None,
             };
         };
 
@@ -235,12 +253,15 @@ impl DiagnosticsProbe for SystemDiagnosticsProbe {
                 memory_limit_gb: 0,
                 has_auto_memory_reclaim: false,
                 auto_memory_reclaim: AutoMemoryReclaimMode::Disabled,
+                networking_mode: WslNetworkingMode::Nat,
+                host_address_loopback: None,
             };
         }
 
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         let (has_memory_cap, has_auto_memory_reclaim) = detect_wslconfig_keys(&content);
         let parsed = config_merge::read_wsl_config(&path).unwrap_or_default();
+        let networking = config_merge::inspect_wslconfig_networking(&content);
 
         WslConfigSnapshot {
             exists: true,
@@ -249,7 +270,42 @@ impl DiagnosticsProbe for SystemDiagnosticsProbe {
             memory_limit_gb: parsed.memory_limit_gb,
             has_auto_memory_reclaim,
             auto_memory_reclaim: parsed.auto_memory_reclaim,
+            networking_mode: networking.networking_mode,
+            host_address_loopback: networking.host_address_loopback,
         }
+    }
+
+    fn inspect_host_gateway(&self) -> KeelResult<HostGatewayProbe> {
+        let wrapper = build_single_line_wsl_sh_wrapper(build_host_gateway_readiness_probe_script());
+        let out = SystemCommandRunner.run(
+            "wsl.exe",
+            &[
+                "-d",
+                KEEL_WSL_DISTRO,
+                "-u",
+                "root",
+                "--exec",
+                "sh",
+                "-c",
+                &wrapper,
+            ],
+        )?;
+        if !out.success {
+            let detail = if out.stderr.trim().is_empty() {
+                out.stdout.trim().to_string()
+            } else {
+                out.stderr.trim().to_string()
+            };
+            return Err(crate::contracts::KeelError::new(
+                "HOST_GATEWAY_PROBE_FAILED",
+                if detail.is_empty() {
+                    String::from("Failed probing host.docker.internal inside keel-wsl")
+                } else {
+                    detail
+                },
+            ));
+        }
+        Ok(parse_host_gateway_probe(&out.stdout))
     }
 
     fn inspect_disk_status(&self) -> DiskInspection {
@@ -329,4 +385,24 @@ pub fn detect_wslconfig_keys(content: &str) -> (bool, bool) {
         }
     }
     (has_memory, has_reclaim)
+}
+
+/// Parses stdout from [`build_host_gateway_readiness_probe_script`] into a [`HostGatewayProbe`].
+pub fn parse_host_gateway_probe(stdout: &str) -> HostGatewayProbe {
+    let mut hosts_entry_present = false;
+    let mut host_gateway_ip = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "hosts_entry=1" {
+            hosts_entry_present = true;
+        } else if let Some(ip) = parse_host_gateway_ip(trimmed) {
+            host_gateway_ip = Some(ip.to_string());
+        }
+    }
+
+    HostGatewayProbe {
+        hosts_entry_present,
+        host_gateway_ip,
+    }
 }

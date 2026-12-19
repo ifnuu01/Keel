@@ -5,6 +5,7 @@ use crate::docker::client::DEFAULT_KEEL_PIPE;
 use crate::docker::wsl_bridge::parse_wsl_list_verbose_distros;
 use crate::state::{AppState, KEEL_WSL_DISTRO};
 use crate::wsl::cli_shim::KEEL_DOCKER_CONTEXT_NAME;
+use crate::wsl::config_merge::WslNetworkingMode;
 use probes::{DiagnosticsProbe, SystemDiagnosticsProbe};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -72,14 +73,14 @@ pub struct DiagnosticsReport {
     pub checks: Vec<DiagnosticCheck>,
 }
 
-/// Tauri IPC command executing all 9 Keel Doctor diagnostics cleanly without modifying host state.
+/// Tauri IPC command executing all 10 Keel Doctor diagnostics cleanly without modifying host state.
 #[tauri::command]
 pub async fn run_diagnostics(state: State<'_, AppState>) -> KeelResult<DiagnosticsReport> {
     let probe = SystemDiagnosticsProbe::new(state.data_dir.clone());
     Ok(run_diagnostics_with_probe(&probe).await)
 }
 
-/// Run all 9 diagnostic checks in deterministic order using the provided probe implementation.
+/// Run all 10 diagnostic checks in deterministic order using the provided probe implementation.
 pub async fn run_diagnostics_with_probe(probe: &dyn DiagnosticsProbe) -> DiagnosticsReport {
     let distros = probe
         .run_wsl_list_verbose()
@@ -92,7 +93,7 @@ pub async fn run_diagnostics_with_probe(probe: &dyn DiagnosticsProbe) -> Diagnos
         .find(|d| d.name.eq_ignore_ascii_case(KEEL_WSL_DISTRO))
         .cloned();
 
-    let mut checks = Vec::with_capacity(9);
+    let mut checks = Vec::with_capacity(10);
     checks.push(check_wsl2_present(probe));
     checks.push(check_keel_wsl_distro(keel_distro.as_ref()));
     checks.push(check_keel_wsl_dockerd(probe, keel_distro.as_ref()));
@@ -101,6 +102,7 @@ pub async fn run_diagnostics_with_probe(probe: &dyn DiagnosticsProbe) -> Diagnos
     checks.push(check_docker_host_overrides(probe).await);
     checks.push(check_other_engines(probe, &distros));
     checks.push(check_wslconfig(probe));
+    checks.push(check_wsl_networking(probe, keel_distro.as_ref()));
     checks.push(check_disk_space(probe));
 
     summarize_report(checks)
@@ -152,9 +154,7 @@ fn check_wsl2_present(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
                     lower.contains("wsl version") || lower.contains("default version")
                 })
                 .map(str::to_string);
-            let is_wsl1_default = combined
-                .to_ascii_lowercase()
-                .contains("default version: 1");
+            let is_wsl1_default = combined.to_ascii_lowercase().contains("default version: 1");
 
             DiagnosticCheck {
                 id: String::from("wsl2_installed"),
@@ -198,14 +198,19 @@ fn check_wsl2_present(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
     }
 }
 
-fn check_keel_wsl_distro(distro: Option<&crate::docker::wsl_bridge::WslDistroInfo>) -> DiagnosticCheck {
+fn check_keel_wsl_distro(
+    distro: Option<&crate::docker::wsl_bridge::WslDistroInfo>,
+) -> DiagnosticCheck {
     match distro {
         Some(info) if info.is_running() && info.is_wsl2() => DiagnosticCheck {
             id: String::from("keel_wsl_distro"),
             title: String::from("keel-wsl Distro"),
             severity: DiagnosticSeverity::Ok,
             summary: String::from("keel-wsl is registered on WSL2 and Running"),
-            detail: Some(format!("Distro: {} · Version: WSL{}", info.name, info.version)),
+            detail: Some(format!(
+                "Distro: {} · Version: WSL{}",
+                info.name, info.version
+            )),
             fix_kind: None,
             fix_label: None,
             fix_command: None,
@@ -268,7 +273,9 @@ fn check_keel_wsl_dockerd(
             title: String::from("keel-wsl dockerd"),
             severity: DiagnosticSeverity::Info,
             summary: String::from("Skipped _ping while keel-wsl is stopped to stay read-only"),
-            detail: Some(String::from("Start or wake Keel Engine to verify /var/run/docker.sock.")),
+            detail: Some(String::from(
+                "Start or wake Keel Engine to verify /var/run/docker.sock.",
+            )),
             fix_kind: Some(DiagnosticFixKind::StartEngine),
             fix_label: Some(String::from("Start Engine")),
             fix_command: None,
@@ -321,7 +328,9 @@ async fn check_keel_named_pipe(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck 
             title: String::from("Keel Named Pipe"),
             severity: DiagnosticSeverity::Ok,
             summary: format!("{KEEL_NAMED_PIPE_DISPLAY} answered _ping"),
-            detail: Some(String::from("Round-trip HTTP over Windows Named Pipe succeeded.")),
+            detail: Some(String::from(
+                "Round-trip HTTP over Windows Named Pipe succeeded.",
+            )),
             fix_kind: None,
             fix_label: None,
             fix_command: None,
@@ -361,7 +370,11 @@ fn check_docker_context(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
                     severity: DiagnosticSeverity::Warn,
                     summary: format!(
                         "Active docker context is '{}', expected '{KEEL_DOCKER_CONTEXT_NAME}'",
-                        if current.is_empty() { "<empty>" } else { current }
+                        if current.is_empty() {
+                            "<empty>"
+                        } else {
+                            current
+                        }
                     ),
                     detail: Some(String::from(
                         "Switch Docker CLI context to 'keel' so CLI commands hit Keel's engine.",
@@ -517,12 +530,14 @@ fn check_wslconfig(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
             )),
             fix_kind: Some(DiagnosticFixKind::CopyCommand),
             fix_label: Some(String::from("Copy Recommended Config")),
-            fix_command: Some(String::from("[wsl2]\nmemory=6GB\nautoMemoryReclaim=gradual")),
+            fix_command: Some(String::from(
+                "[wsl2]\nmemory=6GB\nautoMemoryReclaim=gradual",
+            )),
         };
     }
 
-    let reclaim_ok = snap.has_auto_memory_reclaim
-        && snap.auto_memory_reclaim != AutoMemoryReclaimMode::Disabled;
+    let reclaim_ok =
+        snap.has_auto_memory_reclaim && snap.auto_memory_reclaim != AutoMemoryReclaimMode::Disabled;
 
     if snap.has_memory_cap && reclaim_ok {
         return DiagnosticCheck {
@@ -545,8 +560,7 @@ fn check_wslconfig(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
     if !snap.has_memory_cap {
         missing.push("memory=<N>GB");
     }
-    if !snap.has_auto_memory_reclaim
-        || snap.auto_memory_reclaim == AutoMemoryReclaimMode::Disabled
+    if !snap.has_auto_memory_reclaim || snap.auto_memory_reclaim == AutoMemoryReclaimMode::Disabled
     {
         missing.push("autoMemoryReclaim=gradual");
     }
@@ -559,7 +573,89 @@ fn check_wslconfig(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
         detail: Some(format!("Inspected {}", snap.path)),
         fix_kind: Some(DiagnosticFixKind::CopyCommand),
         fix_label: Some(String::from("Copy Config Snippet")),
-        fix_command: Some(String::from("[wsl2]\nmemory=6GB\nautoMemoryReclaim=gradual")),
+        fix_command: Some(String::from(
+            "[wsl2]\nmemory=6GB\nautoMemoryReclaim=gradual",
+        )),
+    }
+}
+
+fn check_wsl_networking(
+    probe: &dyn DiagnosticsProbe,
+    distro: Option<&crate::docker::wsl_bridge::WslDistroInfo>,
+) -> DiagnosticCheck {
+    let snap = probe.inspect_wsl_config();
+    let gateway_note = if distro.is_some_and(crate::docker::wsl_bridge::WslDistroInfo::is_running)
+        && !probe.is_keel_sleeping()
+    {
+        match probe.inspect_host_gateway() {
+            Ok(gw) if gw.hosts_entry_present => match gw.host_gateway_ip {
+                Some(ip) => Some(format!("host.docker.internal ready ({ip})")),
+                None => Some(String::from("host.docker.internal present in /etc/hosts")),
+            },
+            Ok(gw) => match gw.host_gateway_ip {
+                Some(ip) => Some(format!(
+                    "host.docker.internal not yet synced in /etc/hosts (gateway {ip})"
+                )),
+                None => Some(String::from(
+                    "host.docker.internal not yet synced in /etc/hosts",
+                )),
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    if snap.networking_mode == WslNetworkingMode::Mirrored
+        && snap.host_address_loopback != Some(true)
+    {
+        let mut detail = String::from(
+            "In mirrored mode without [experimental] hostAddressLoopback=true, Windows localhost may fail to reach published container ports until you add the snippet below and run `wsl --shutdown`. Keel's automatic port forwarder mitigates published TCP ports while running.",
+        );
+        if let Some(note) = gateway_note {
+            detail.push_str(" · ");
+            detail.push_str(&note);
+        }
+        return DiagnosticCheck {
+            id: String::from("wsl_networking"),
+            title: String::from("WSL2 Networking & Host Gateway"),
+            severity: DiagnosticSeverity::Warn,
+            summary: String::from(
+                "networkingMode=mirrored active without hostAddressLoopback=true",
+            ),
+            detail: Some(detail),
+            fix_kind: Some(DiagnosticFixKind::CopyCommand),
+            fix_label: Some(String::from("Copy Loopback Config")),
+            fix_command: Some(String::from("[experimental]\nhostAddressLoopback=true")),
+        };
+    }
+
+    let base_summary = match snap.networking_mode {
+        WslNetworkingMode::Mirrored => {
+            String::from("networkingMode=mirrored with hostAddressLoopback=true enabled")
+        }
+        WslNetworkingMode::Nat
+        | WslNetworkingMode::VirtioProxy
+        | WslNetworkingMode::None
+        | WslNetworkingMode::Other => {
+            String::from("WSL2 NAT networking active (localhost forwarding enabled)")
+        }
+    };
+
+    let summary = match &gateway_note {
+        Some(note) => format!("{base_summary} · {note}"),
+        None => base_summary,
+    };
+
+    DiagnosticCheck {
+        id: String::from("wsl_networking"),
+        title: String::from("WSL2 Networking & Host Gateway"),
+        severity: DiagnosticSeverity::Ok,
+        summary,
+        detail: Some(snap.path),
+        fix_kind: None,
+        fix_label: None,
+        fix_command: None,
     }
 }
 
@@ -575,7 +671,10 @@ fn check_disk_space(probe: &dyn DiagnosticsProbe) -> DiagnosticCheck {
             id: String::from("disk_space"),
             title: String::from("VHDX & Drive Free Space"),
             severity: DiagnosticSeverity::Warn,
-            summary: format!("Low free disk space ({} remaining) · {vhdx_label}", format_size(free)),
+            summary: format!(
+                "Low free disk space ({} remaining) · {vhdx_label}",
+                format_size(free)
+            ),
             detail: Some(format!(
                 "Path: {} · Prune unused images or compact VHDX under Settings -> WSL2.",
                 disk.vhdx_path
@@ -688,10 +787,13 @@ where
     Some(run_cli_doctor(json_mode))
 }
 
-/// Synchronously run all 9 Keel Doctor checks, print to stdout, and return CLI exit code (0/1).
+/// Synchronously run all 10 Keel Doctor checks, print to stdout, and return CLI exit code (0/1).
 pub fn run_cli_doctor(json: bool) -> i32 {
     let Ok(rt) = tokio::runtime::Runtime::new() else {
-        let _ = writeln!(std::io::stderr(), "Failed to initialize Tokio runtime for keel doctor");
+        let _ = writeln!(
+            std::io::stderr(),
+            "Failed to initialize Tokio runtime for keel doctor"
+        );
         return 1;
     };
 
@@ -732,10 +834,13 @@ mod tests {
     use super::*;
     use crate::contracts::{KeelError, KeelResult};
     use crate::wsl::CommandOutput;
-    use probes::{DiskInspection, OtherEngineProcess, RegistryDockerHost, WslConfigSnapshot};
+    use probes::{
+        DiskInspection, HostGatewayProbe, OtherEngineProcess, RegistryDockerHost, WslConfigSnapshot,
+    };
     use std::collections::HashSet;
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct MockDiagnosticsProbe {
         wsl_status: KeelResult<CommandOutput>,
@@ -747,6 +852,8 @@ mod tests {
         reg_hosts: Vec<RegistryDockerHost>,
         other_engines: Vec<OtherEngineProcess>,
         wslconfig: WslConfigSnapshot,
+        host_gateway: KeelResult<HostGatewayProbe>,
+        host_gateway_called: AtomicBool,
         disk: DiskInspection,
         sleeping: bool,
     }
@@ -763,7 +870,9 @@ mod tests {
                 wsl_list: Ok(CommandOutput {
                     status_code: Some(0),
                     success: true,
-                    stdout: String::from("  NAME        STATE           VERSION\n* keel-wsl    Running         2"),
+                    stdout: String::from(
+                        "  NAME        STATE           VERSION\n* keel-wsl    Running         2",
+                    ),
                     stderr: String::new(),
                 }),
                 dockerd_ping: Ok(String::from("OK")),
@@ -784,7 +893,14 @@ mod tests {
                     memory_limit_gb: 6,
                     has_auto_memory_reclaim: true,
                     auto_memory_reclaim: AutoMemoryReclaimMode::Gradual,
+                    networking_mode: WslNetworkingMode::Nat,
+                    host_address_loopback: None,
                 },
+                host_gateway: Ok(HostGatewayProbe {
+                    hosts_entry_present: true,
+                    host_gateway_ip: Some(String::from("172.24.160.1")),
+                }),
+                host_gateway_called: AtomicBool::new(false),
                 disk: DiskInspection {
                     data_dir: String::from(r"C:\Users\dev\AppData\Local\Keel"),
                     vhdx_path: String::from(r"C:\Users\dev\AppData\Local\Keel\wsl\ext4.vhdx"),
@@ -835,6 +951,10 @@ mod tests {
         fn inspect_wsl_config(&self) -> WslConfigSnapshot {
             self.wslconfig.clone()
         }
+        fn inspect_host_gateway(&self) -> KeelResult<HostGatewayProbe> {
+            self.host_gateway_called.store(true, Ordering::Release);
+            self.host_gateway.clone()
+        }
         fn inspect_disk_status(&self) -> DiskInspection {
             self.disk.clone()
         }
@@ -844,12 +964,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthy_probe_produces_9_ok_checks() {
+    async fn healthy_probe_produces_10_ok_checks() {
         let probe = MockDiagnosticsProbe::default();
         let report = run_diagnostics_with_probe(&probe).await;
         assert!(report.passed);
-        assert_eq!(report.checks.len(), 9);
-        assert_eq!(report.ok_count, 9);
+        assert_eq!(report.checks.len(), 10);
+        assert_eq!(report.ok_count, 10);
         assert_eq!(report.fail_count, 0);
         let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
@@ -863,6 +983,7 @@ mod tests {
                 "docker_host_env",
                 "other_engines",
                 "wslconfig_tuning",
+                "wsl_networking",
                 "disk_space",
             ]
         );
@@ -886,13 +1007,21 @@ mod tests {
             .find(|c| c.id == "docker_context")
             .expect("docker_context check present");
         assert_eq!(ctx_check.severity, DiagnosticSeverity::Warn);
-        assert_eq!(ctx_check.fix_kind, Some(DiagnosticFixKind::SwitchContextKeel));
-        assert_eq!(ctx_check.fix_command.as_deref(), Some("docker context use keel"));
+        assert_eq!(
+            ctx_check.fix_kind,
+            Some(DiagnosticFixKind::SwitchContextKeel)
+        );
+        assert_eq!(
+            ctx_check.fix_command.as_deref(),
+            Some("docker context use keel")
+        );
     }
 
     #[tokio::test]
     async fn docker_host_redacts_secrets_and_fails_when_unreachable() {
-        let secret_url = String::from("https://user:super_secret_token@prod-docker.internal:2376/v1?token=leak123#frag");
+        let secret_url = String::from(
+            "https://user:super_secret_token@prod-docker.internal:2376/v1?token=leak123#frag",
+        );
         let mut failing = HashSet::new();
         failing.insert(secret_url.clone());
 
@@ -938,22 +1067,40 @@ mod tests {
                 memory_limit_gb: 4,
                 has_auto_memory_reclaim: false,
                 auto_memory_reclaim: AutoMemoryReclaimMode::Disabled,
+                networking_mode: WslNetworkingMode::Nat,
+                host_address_loopback: None,
             },
             ..Default::default()
         };
 
         let report = run_diagnostics_with_probe(&probe).await;
-        let pipe = report.checks.iter().find(|c| c.id == "keel_named_pipe").expect("pipe");
+        let pipe = report
+            .checks
+            .iter()
+            .find(|c| c.id == "keel_named_pipe")
+            .expect("pipe");
         assert_eq!(pipe.severity, DiagnosticSeverity::Info);
 
-        let other = report.checks.iter().find(|c| c.id == "other_engines").expect("other");
+        let other = report
+            .checks
+            .iter()
+            .find(|c| c.id == "other_engines")
+            .expect("other");
         assert_eq!(other.severity, DiagnosticSeverity::Info);
         assert!(other.summary.contains("1420 MB"));
 
-        let wslcfg = report.checks.iter().find(|c| c.id == "wslconfig_tuning").expect("wslconfig");
+        let wslcfg = report
+            .checks
+            .iter()
+            .find(|c| c.id == "wslconfig_tuning")
+            .expect("wslconfig");
         assert_eq!(wslcfg.severity, DiagnosticSeverity::Warn);
 
-        let disk = report.checks.iter().find(|c| c.id == "disk_space").expect("disk");
+        let disk = report
+            .checks
+            .iter()
+            .find(|c| c.id == "disk_space")
+            .expect("disk");
         assert_eq!(disk.severity, DiagnosticSeverity::Warn);
         assert!(disk.summary.contains("7.0 GB"));
     }
@@ -972,5 +1119,81 @@ mod tests {
             redact_docker_host("npipe:////./pipe/keel_docker_engine?opt=1"),
             "npipe:////./pipe/keel_docker_engine"
         );
+    }
+
+    #[tokio::test]
+    async fn mirrored_without_host_address_loopback_warns_with_fix_snippet() {
+        let probe = MockDiagnosticsProbe {
+            wslconfig: WslConfigSnapshot {
+                networking_mode: WslNetworkingMode::Mirrored,
+                host_address_loopback: Some(false),
+                ..MockDiagnosticsProbe::default().wslconfig
+            },
+            ..Default::default()
+        };
+
+        let report = run_diagnostics_with_probe(&probe).await;
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == "wsl_networking")
+            .expect("wsl_networking check present");
+        assert_eq!(check.severity, DiagnosticSeverity::Warn);
+        assert!(check.summary.contains("hostAddressLoopback=true"));
+        assert_eq!(check.fix_kind, Some(DiagnosticFixKind::CopyCommand));
+        assert_eq!(
+            check.fix_command.as_deref(),
+            Some("[experimental]\nhostAddressLoopback=true")
+        );
+        assert!(check
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("host.docker.internal ready (172.24.160.1)")));
+    }
+
+    #[tokio::test]
+    async fn mirrored_with_host_address_loopback_passes_with_host_gateway_note() {
+        let probe = MockDiagnosticsProbe {
+            wslconfig: WslConfigSnapshot {
+                networking_mode: WslNetworkingMode::Mirrored,
+                host_address_loopback: Some(true),
+                ..MockDiagnosticsProbe::default().wslconfig
+            },
+            ..Default::default()
+        };
+
+        let report = run_diagnostics_with_probe(&probe).await;
+        let check = report
+            .checks
+            .iter()
+            .find(|c| c.id == "wsl_networking")
+            .expect("wsl_networking check present");
+        assert_eq!(check.severity, DiagnosticSeverity::Ok);
+        assert!(check.summary.contains("networkingMode=mirrored"));
+        assert!(check.summary.contains("host.docker.internal ready"));
+    }
+
+    #[tokio::test]
+    async fn stopped_or_sleeping_distro_skips_live_host_gateway_probe() {
+        let sleeping_probe = MockDiagnosticsProbe {
+            sleeping: true,
+            ..Default::default()
+        };
+        let _ = run_diagnostics_with_probe(&sleeping_probe).await;
+        assert!(!sleeping_probe.host_gateway_called.load(Ordering::Acquire));
+
+        let stopped_probe = MockDiagnosticsProbe {
+            wsl_list: Ok(CommandOutput {
+                status_code: Some(0),
+                success: true,
+                stdout: String::from(
+                    "  NAME        STATE           VERSION\n* keel-wsl    Stopped         2",
+                ),
+                stderr: String::new(),
+            }),
+            ..Default::default()
+        };
+        let _ = run_diagnostics_with_probe(&stopped_probe).await;
+        assert!(!stopped_probe.host_gateway_called.load(Ordering::Acquire));
     }
 }

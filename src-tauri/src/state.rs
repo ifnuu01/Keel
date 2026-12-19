@@ -16,10 +16,11 @@ use crate::docker::{
     abort_named_pipe_wake, active_wsl_bridge_distro, docker_desktop_exe_exists,
     ensure_named_pipe_bridge_with_wake, ensure_wsl_docker_bridge_for_mode, is_named_pipe_sleeping,
     is_named_pipe_waking, set_named_pipe_sleeping, spawn_event_watcher_with_offline_hook,
-    stop_named_pipe_bridge, stop_wsl_docker_bridge, BackoffPolicy, DockerClient,
-    DockerClientConfig, DockerEventBus, EngineLifecycleState, EngineStatus, EventWatcherHandle,
-    ImportCancellationRegistry, LogsExecManager, OfflineCallback, PipeWakeCallback,
-    PushCancellationRegistry, DEFAULT_KEEL_PIPE, DEFAULT_OFFLINE_FAILURE_THRESHOLD,
+    stop_named_pipe_bridge, stop_wsl_docker_bridge, BackoffPolicy, ContainerPortForwarder,
+    DockerClient, DockerClientConfig, DockerEventBus, EngineLifecycleState, EngineStatus,
+    EventWatcherHandle, ImportCancellationRegistry, LogsExecManager, OfflineCallback,
+    PipeWakeCallback, PushCancellationRegistry, DEFAULT_KEEL_PIPE,
+    DEFAULT_OFFLINE_FAILURE_THRESHOLD,
 };
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
@@ -116,6 +117,7 @@ pub struct AppState {
     pub databases: DatabaseManager,
     pub docker_client: RwLock<Option<DockerClient>>,
     pub docker_events: DockerEventBus,
+    pub port_forwarder: ContainerPortForwarder,
     pub logs_exec: LogsExecManager,
     pub push_cancellations: PushCancellationRegistry,
     pub import_cancellations: ImportCancellationRegistry,
@@ -168,6 +170,7 @@ impl AppState {
             databases,
             docker_client: RwLock::new(None),
             docker_events: DockerEventBus::default(),
+            port_forwarder: ContainerPortForwarder::new(),
             logs_exec: LogsExecManager::new(),
             push_cancellations: PushCancellationRegistry::default(),
             import_cancellations: ImportCancellationRegistry::default(),
@@ -891,6 +894,8 @@ impl AppState {
                             *guard = Some(client.clone());
                         }
                         post_state.mark_disk_usage_dirty();
+                        post_state
+                            .ensure_port_forwarder_running(client.clone(), distro_post.clone());
                         if app_post.get_webview_window("main").is_some() {
                             post_state.start_docker_event_bridge(app_post.clone());
                         }
@@ -996,6 +1001,19 @@ impl AppState {
         if let Ok(mut guard) = self.sleep_distro.lock() {
             *guard = Some(distro.to_string());
         }
+        if distro.eq_ignore_ascii_case(KEEL_WSL_DISTRO) {
+            let sync_distro = distro.to_string();
+            drop(tokio::task::spawn_blocking(move || {
+                let runner = crate::wsl::SystemCommandRunner;
+                if let Err(err) = crate::wsl::alpine_bootstrap::ensure_host_gateway_hosts_entry(
+                    &runner,
+                    &sync_distro,
+                ) {
+                    warn!(distro = %sync_distro, error = %err, "Non-fatal host.docker.internal sync skipped");
+                }
+            }));
+        }
+        self.ensure_port_forwarder_running(client.clone(), distro.to_string());
         self.update_tray_lifecycle(EngineLifecycleState::Running);
 
         Ok(client.to_engine_status(
@@ -1039,6 +1057,7 @@ impl AppState {
     /// Puts the WSL2 VM to sleep while keeping the Windows Named Pipe open for wake-on-demand CLI calls.
     pub async fn sleep_engine(&self) -> EngineStatus {
         self.stop_docker_event_bridge();
+        self.port_forwarder.stop_all().await;
         stop_wsl_docker_bridge();
         {
             let mut guard = self.docker_client.write().await;
@@ -1080,6 +1099,7 @@ impl AppState {
     pub async fn stop_engine(&self) -> EngineStatus {
         self.stop_generation.fetch_add(1, Ordering::AcqRel);
         self.stop_docker_event_bridge();
+        self.port_forwarder.stop_all().await;
         abort_named_pipe_wake();
         stop_named_pipe_bridge();
         stop_wsl_docker_bridge();
@@ -1106,6 +1126,15 @@ impl AppState {
         EngineStatus::offline(None, Some("Docker Engine stopped".to_string()))
     }
 
+    /// Starts the event-driven host-side container port forwarder when the engine is awake.
+    pub fn ensure_port_forwarder_running(&self, client: DockerClient, distro: String) {
+        if is_named_pipe_sleeping() || is_named_pipe_waking() {
+            return;
+        }
+        let rx = self.docker_events.subscribe();
+        self.port_forwarder.start(client, distro, rx);
+    }
+
     /// Starts the Docker `/events` watcher and forwards normalized `DockerDeltaEvent`s to `"main"`.
     pub fn start_docker_event_bridge(&self, app: AppHandle) {
         self.stop_docker_event_bridge();
@@ -1119,6 +1148,13 @@ impl AppState {
             debug!("Docker client unavailable; skipping Docker event watcher startup");
             return;
         };
+
+        if let Some(distro) = active_wsl_bridge_distro()
+            .or_else(|| self.wsl_supervisor.active_distro())
+            .or_else(|| self.sleep_distro.lock().ok().and_then(|g| g.clone()))
+        {
+            self.ensure_port_forwarder_running(client.clone(), distro);
+        }
 
         let watcher_pipe = client.active_pipe().to_string();
         let watcher_app = app.clone();
@@ -1295,6 +1331,7 @@ impl AppState {
         self.databases.import_cancels.cancel_all();
         self.databases.sql_sessions.cancel_all();
         self.databases.stop_all_tunnels();
+        self.port_forwarder.stop_all_sync();
         self.wsl_supervisor.stop();
         stop_named_pipe_bridge();
         stop_wsl_docker_bridge();

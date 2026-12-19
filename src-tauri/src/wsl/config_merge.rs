@@ -1,5 +1,6 @@
 use crate::config::{MAX_WSL_MEMORY_GB, MIN_WSL_MEMORY_GB};
 use crate::contracts::{AutoMemoryReclaimMode, KeelError, KeelResult, WslConfigUpdate};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,99 @@ pub fn validate_wsl_config_update(update: &WslConfigUpdate) -> KeelResult<WslCon
     Ok(update.clone())
 }
 
+/// Parsed WSL2 `networkingMode` value from `%USERPROFILE%\.wslconfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WslNetworkingMode {
+    #[default]
+    Nat,
+    Mirrored,
+    VirtioProxy,
+    None,
+    Other,
+}
+
+impl WslNetworkingMode {
+    pub fn parse_wslconfig(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nat" => Self::Nat,
+            "mirrored" => Self::Mirrored,
+            "virtioproxy" => Self::VirtioProxy,
+            "none" => Self::None,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Networking snapshot extracted from `%USERPROFILE%\.wslconfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslNetworkingInspection {
+    pub networking_mode: WslNetworkingMode,
+    pub raw_networking_mode: Option<String>,
+    pub host_address_loopback: Option<bool>,
+}
+
+impl WslNetworkingInspection {
+    pub const fn is_mirrored(&self) -> bool {
+        matches!(self.networking_mode, WslNetworkingMode::Mirrored)
+    }
+
+    pub const fn mirrored_missing_loopback(&self) -> bool {
+        self.is_mirrored() && !matches!(self.host_address_loopback, Some(true))
+    }
+}
+
+/// Inspect `.wslconfig` text for `[wsl2] networkingMode` and `[experimental] hostAddressLoopback`.
+///
+/// Prefers `[experimental] hostAddressLoopback` over a misplaced `[wsl2]` entry.
+pub fn inspect_wslconfig_networking(content: &str) -> WslNetworkingInspection {
+    let mut networking_mode = WslNetworkingMode::Nat;
+    let mut raw_networking_mode = None;
+    let mut exp_loopback = None;
+    let mut wsl2_loopback = None;
+
+    let mut current_section = String::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = parse_section_header(trimmed) {
+            current_section = section.to_ascii_lowercase();
+            continue;
+        }
+        if current_section != "wsl2" && current_section != "experimental" {
+            continue;
+        }
+        let Some((key, val)) = parse_key_value_clean(trimmed) else {
+            continue;
+        };
+
+        match key.to_ascii_lowercase().as_str() {
+            "networkingmode" if current_section == "wsl2" => {
+                networking_mode = WslNetworkingMode::parse_wslconfig(&val);
+                raw_networking_mode = Some(val);
+            }
+            "hostaddressloopback" if current_section == "experimental" => {
+                if let Some(parsed) = parse_bool(&val) {
+                    exp_loopback = Some(parsed);
+                }
+            }
+            "hostaddressloopback" if current_section == "wsl2" => {
+                if let Some(parsed) = parse_bool(&val) {
+                    wsl2_loopback = Some(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    WslNetworkingInspection {
+        networking_mode,
+        raw_networking_mode,
+        host_address_loopback: exp_loopback.or(wsl2_loopback),
+    }
+}
+
 /// Parse an existing `.wslconfig` file (if present) and extract managed values.
 pub fn read_wsl_config(path: &Path) -> KeelResult<WslConfigUpdate> {
     let mut result = WslConfigUpdate::default();
@@ -51,6 +145,9 @@ pub fn read_wsl_config(path: &Path) -> KeelResult<WslConfigUpdate> {
     })?;
 
     let mut current_section = String::new();
+    let mut exp_host_address_loopback = None;
+    let mut wsl2_host_address_loopback = None;
+
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
@@ -103,10 +200,21 @@ pub fn read_wsl_config(path: &Path) -> KeelResult<WslConfigUpdate> {
                     result.gui_applications = parsed;
                 }
             }
+            "hostaddressloopback" if current_section == "experimental" => {
+                if let Some(parsed) = parse_bool(&val) {
+                    exp_host_address_loopback = Some(parsed);
+                }
+            }
+            "hostaddressloopback" if current_section == "wsl2" => {
+                if let Some(parsed) = parse_bool(&val) {
+                    wsl2_host_address_loopback = Some(parsed);
+                }
+            }
             _ => {}
         }
     }
 
+    result.host_address_loopback = exp_host_address_loopback.or(wsl2_host_address_loopback);
     Ok(result)
 }
 
@@ -119,6 +227,7 @@ struct UpdatedKeys {
     dns_tunneling: bool,
     auto_proxy: bool,
     gui_applications: bool,
+    host_address_loopback: bool,
 }
 
 fn format_swap_value(swap_gb: u32) -> String {
@@ -184,8 +293,10 @@ fn append_section_with_lines(lines: &mut Vec<String>, header: &str, entries: Vec
 /// Non-destructively merge Keel's managed WSL2 settings into an arbitrary `.wslconfig` text.
 ///
 /// Places `[wsl2]` settings (`memory`, `swap`, `dnsTunneling`, `autoProxy`, `guiApplications`) in `[wsl2]`
-/// and experimental keys (`autoMemoryReclaim`, `sparseVhd`) in `[experimental]`, migrating misplaced
-/// `[wsl2]` occurrences of those experimental keys into `[experimental]` cleanly.
+/// and experimental keys (`autoMemoryReclaim`, `sparseVhd`, `hostAddressLoopback`) in `[experimental]`,
+/// migrating misplaced `[wsl2]` occurrences of those experimental keys into `[experimental]` cleanly.
+/// Never modifies or injects `networkingMode`. When `networkingMode=mirrored` is active and
+/// `hostAddressLoopback` is unset in both `existing` and `update`, enables `hostAddressLoopback=true`.
 /// Preserves line endings, comments (`#`/`;`), blank lines, unrelated keys, and custom sections.
 /// Idempotent: running twice produces byte-for-byte identical output with zero duplicate keys.
 pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> String {
@@ -198,10 +309,24 @@ pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> Stri
     let proxy_val = format_bool_value(update.auto_proxy);
     let gui_val = format_bool_value(update.gui_applications);
 
+    let existing_net = inspect_wslconfig_networking(existing);
+    let effective_host_address_loopback = if let Some(explicit) = update.host_address_loopback {
+        Some(explicit)
+    } else if existing_net.is_mirrored() && existing_net.host_address_loopback.is_none() {
+        Some(true)
+    } else {
+        existing_net.host_address_loopback
+    };
+
     if existing.trim().is_empty() {
-        return format!(
+        let mut content = format!(
             "[wsl2]{line_ending}memory={memory_val}{line_ending}swap={swap_val}{line_ending}dnsTunneling={dns_val}{line_ending}autoProxy={proxy_val}{line_ending}guiApplications={gui_val}{line_ending}{line_ending}[experimental]{line_ending}autoMemoryReclaim={reclaim_val}{line_ending}sparseVhd={sparse_val}{line_ending}"
         );
+        if let Some(loopback) = effective_host_address_loopback {
+            let loopback_val = format_bool_value(loopback);
+            let _ = write!(content, "hostAddressLoopback={loopback_val}{line_ending}");
+        }
+        return content;
     }
 
     let raw_lines: Vec<String> = {
@@ -217,7 +342,7 @@ pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> Stri
 
     let mut current_section = String::new();
     let mut seen = UpdatedKeys::default();
-    let mut lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 8);
+    let mut lines: Vec<String> = Vec::with_capacity(raw_lines.len() + 9);
 
     for mut line in raw_lines {
         let trimmed = line.trim();
@@ -240,10 +365,12 @@ pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> Stri
         };
 
         let key_lower = parts.key.to_ascii_lowercase();
-        // Migrate autoMemoryReclaim / sparseVhd out of [wsl2] into [experimental] so newer WSL builds
-        // do not emit "Unknown key 'wsl2.autoMemoryReclaim'" and ignore them.
+        // Migrate autoMemoryReclaim / sparseVhd / hostAddressLoopback out of [wsl2] into
+        // [experimental] so newer WSL builds do not emit "Unknown key 'wsl2.<key>'" and ignore them.
         if current_section == "wsl2"
-            && (key_lower == "automemoryreclaim" || key_lower == "sparsevhd")
+            && (key_lower == "automemoryreclaim"
+                || key_lower == "sparsevhd"
+                || key_lower == "hostaddressloopback")
         {
             continue;
         }
@@ -268,6 +395,14 @@ pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> Stri
             "sparsevhd" if current_section == "experimental" && !seen.sparse => {
                 line = rewrite_assignment(&parts, sparse_val);
                 seen.sparse = true;
+            }
+            "hostaddressloopback"
+                if current_section == "experimental" && !seen.host_address_loopback =>
+            {
+                if let Some(loopback) = effective_host_address_loopback {
+                    line = rewrite_assignment(&parts, format_bool_value(loopback));
+                }
+                seen.host_address_loopback = true;
             }
             "dnstunneling" if !seen.dns_tunneling => {
                 line = rewrite_assignment(&parts, dns_val);
@@ -317,6 +452,14 @@ pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> Stri
     if !seen.sparse {
         missing_experimental.push(format!("sparseVhd={sparse_val}"));
     }
+    if !seen.host_address_loopback {
+        if let Some(loopback) = effective_host_address_loopback {
+            missing_experimental.push(format!(
+                "hostAddressLoopback={}",
+                format_bool_value(loopback)
+            ));
+        }
+    }
 
     if !missing_experimental.is_empty() {
         if let Some(insert_idx) = find_section_insert_index(&lines, "experimental") {
@@ -331,6 +474,13 @@ pub fn merge_wslconfig_content(existing: &str, update: &WslConfigUpdate) -> Stri
     let mut output = lines.join(line_ending);
     output.push_str(line_ending);
     output
+}
+
+/// Enable `[experimental] hostAddressLoopback=true` atomically without altering other settings.
+pub fn enable_mirrored_host_address_loopback(path: &Path) -> KeelResult<String> {
+    let mut current = read_wsl_config(path)?;
+    current.host_address_loopback = Some(true);
+    merge_wslconfig_file(path, &current)
 }
 
 /// Atomically merge and write `%USERPROFILE%\.wslconfig` using a temporary sibling file + rename.
@@ -543,6 +693,7 @@ mod tests {
             dns_tunneling: true,
             auto_proxy: true,
             gui_applications: false,
+            host_address_loopback: None,
         }
     }
 
@@ -594,6 +745,7 @@ myKey=keepMe ; important
             dns_tunneling: true,
             auto_proxy: false,
             gui_applications: false,
+            host_address_loopback: None,
         };
         let first = merge_wslconfig_content(fixture, &update);
         let second = merge_wslconfig_content(&first, &update);
@@ -604,7 +756,10 @@ myKey=keepMe ; important
         assert!(first.contains("memory=6GB # old limit\n"));
         assert!(first.contains("swap=4GB\n"));
         assert!(first.contains("guiApplications=false\n"));
-        assert!(first.contains("[experimental]\nautoMemoryReclaim=dropcache\nsparseVhd=true\n"));
+        assert!(first.contains(
+            "[experimental]\nautoMemoryReclaim=dropcache\nsparseVhd=true\nhostAddressLoopback=true\n"
+        ));
+        assert!(first.contains("networkingMode=mirrored\n"));
         assert!(first.contains("dnsTunneling=true\n"));
         assert!(first.contains("autoProxy=false\n"));
         assert!(first.contains("[custom]\nmyKey=keepMe ; important\n"));
@@ -630,6 +785,7 @@ autoProxy=true
             dns_tunneling: true,
             auto_proxy: true,
             gui_applications: false,
+            host_address_loopback: None,
         };
         let merged = merge_wslconfig_content(fixture, &update);
         let merged_twice = merge_wslconfig_content(&merged, &update);
@@ -675,6 +831,7 @@ autoProxy=true
             dns_tunneling: false,
             auto_proxy: true,
             gui_applications: false,
+            host_address_loopback: None,
         };
 
         let merged = merge_wslconfig_file(&cfg_path, &update).expect("atomic merge");
@@ -734,6 +891,90 @@ autoProxy=true
         fs::write(&cfg_path, "[wsl2]\nmemory=4GB\n").expect("write without gui key");
         let parsed_absent = read_wsl_config(&cfg_path).expect("read without gui key");
         assert!(!parsed_absent.gui_applications);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_wslconfig_networking_handles_mirrored_nat_comments_and_casing() {
+        let mirrored = "\
+[WSL2]
+NetworkingMode = Mirrored # user preference
+";
+        let net = inspect_wslconfig_networking(mirrored);
+        assert_eq!(net.networking_mode, WslNetworkingMode::Mirrored);
+        assert_eq!(net.raw_networking_mode.as_deref(), Some("Mirrored"));
+        assert_eq!(net.host_address_loopback, None);
+        assert!(net.is_mirrored());
+        assert!(net.mirrored_missing_loopback());
+
+        let with_loopback =
+            "[wsl2]\nnetworkingMode=mirrored\n[experimental]\nhostAddressLoopback=true ; enabled\n";
+        let ok = inspect_wslconfig_networking(with_loopback);
+        assert!(ok.is_mirrored());
+        assert_eq!(ok.host_address_loopback, Some(true));
+        assert!(!ok.mirrored_missing_loopback());
+
+        let nat = "[wsl2]\nnetworkingMode=nat\n";
+        let nat_net = inspect_wslconfig_networking(nat);
+        assert_eq!(nat_net.networking_mode, WslNetworkingMode::Nat);
+        assert!(!nat_net.is_mirrored());
+        assert!(!nat_net.mirrored_missing_loopback());
+
+        let misplaced = "[wsl2]\nnetworkingMode=mirrored\nhostAddressLoopback=true\n";
+        let misplaced_net = inspect_wslconfig_networking(misplaced);
+        assert_eq!(misplaced_net.host_address_loopback, Some(true));
+    }
+
+    #[test]
+    fn merge_migrates_host_address_loopback_and_preserves_explicit_false() {
+        let fixture = "\
+[wsl2]
+networkingMode=mirrored
+memory=6GB
+hostAddressLoopback=false
+";
+        let first = merge_wslconfig_content(fixture, &sample_update(6));
+        let second = merge_wslconfig_content(&first, &sample_update(6));
+        assert_eq!(first, second);
+        assert_eq!(first.matches("hostAddressLoopback").count(), 1);
+        assert!(first.contains("networkingMode=mirrored"));
+        let exp_pos = first.find("[experimental]").expect("experimental header");
+        let lb_pos = first
+            .find("hostAddressLoopback=false")
+            .expect("explicit false preserved");
+        assert!(lb_pos > exp_pos);
+
+        let enabled = merge_wslconfig_content(
+            &first,
+            &WslConfigUpdate {
+                host_address_loopback: Some(true),
+                ..sample_update(6)
+            },
+        );
+        assert_eq!(enabled.matches("hostAddressLoopback").count(), 1);
+        assert!(enabled.contains("hostAddressLoopback=true"));
+    }
+
+    #[test]
+    fn enable_mirrored_host_address_loopback_updates_file_atomically() {
+        let dir = unique_temp_dir("mirrored_loopback_enable");
+        let _ = fs::create_dir_all(&dir);
+        let cfg_path = dir.join(".wslconfig");
+        fs::write(
+            &cfg_path,
+            "[wsl2]\nmemory=6GB\nnetworkingMode=mirrored\n\n[experimental]\nhostAddressLoopback=false\n",
+        )
+        .expect("seed .wslconfig");
+
+        let updated =
+            enable_mirrored_host_address_loopback(&cfg_path).expect("enable loopback helper");
+        assert!(updated.contains("networkingMode=mirrored"));
+        assert!(updated.contains("hostAddressLoopback=true"));
+
+        let read_back = read_wsl_config(&cfg_path).expect("read updated");
+        assert_eq!(read_back.memory_limit_gb, 6);
+        assert_eq!(read_back.host_address_loopback, Some(true));
 
         let _ = fs::remove_dir_all(&dir);
     }
