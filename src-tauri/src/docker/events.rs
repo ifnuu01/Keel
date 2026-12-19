@@ -22,19 +22,24 @@ pub const DEFAULT_OFFLINE_FAILURE_THRESHOLD: u32 = 3;
 pub type OfflineCallback =
     Arc<dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Input state evaluated by [`should_notify_offline`] to decide whether to emit
+/// an offline notification and trigger a recovery check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfflineNotifyState {
+    pub consecutive_failures: u32,
+    pub threshold: u32,
+    pub is_sleeping: bool,
+    pub is_waking: bool,
+    pub already_notified: bool,
+}
+
 /// Returns `true` when the watcher should emit an offline notification / recovery check.
-pub const fn should_notify_offline(
-    consecutive_failures: u32,
-    threshold: u32,
-    is_sleeping: bool,
-    is_waking: bool,
-    already_notified: bool,
-) -> bool {
-    !is_sleeping
-        && !is_waking
-        && !already_notified
-        && threshold > 0
-        && consecutive_failures >= threshold
+pub const fn should_notify_offline(state: OfflineNotifyState) -> bool {
+    !state.is_sleeping
+        && !state.is_waking
+        && !state.already_notified
+        && state.threshold > 0
+        && state.consecutive_failures >= state.threshold
 }
 
 /// Broadcast bus for [`DockerDeltaEvent`] consumed by UI emitters (`TKT-KEEL-03`)
@@ -223,13 +228,13 @@ pub fn spawn_event_watcher_with_offline_hook(
                                         "Docker events stream error; backing off"
                                     );
                                 }
-                                if should_notify_offline(
+                                if should_notify_offline(OfflineNotifyState {
                                     consecutive_failures,
-                                    offline_threshold,
-                                    is_named_pipe_sleeping(),
-                                    is_named_pipe_waking(),
-                                    offline_notified,
-                                ) {
+                                    threshold: offline_threshold,
+                                    is_sleeping: is_named_pipe_sleeping(),
+                                    is_waking: is_named_pipe_waking(),
+                                    already_notified: offline_notified,
+                                }) {
                                     offline_notified = true;
                                     if let Some(ref hook) = on_offline {
                                         let hook_fn = Arc::clone(hook);
@@ -245,13 +250,13 @@ pub fn spawn_event_watcher_with_offline_hook(
                             None => {
                                 if !stream_had_event {
                                     consecutive_failures = consecutive_failures.saturating_add(1);
-                                    if should_notify_offline(
+                                    if should_notify_offline(OfflineNotifyState {
                                         consecutive_failures,
-                                        offline_threshold,
-                                        is_named_pipe_sleeping(),
-                                        is_named_pipe_waking(),
-                                        offline_notified,
-                                    ) {
+                                        threshold: offline_threshold,
+                                        is_sleeping: is_named_pipe_sleeping(),
+                                        is_waking: is_named_pipe_waking(),
+                                        already_notified: offline_notified,
+                                    }) {
                                         offline_notified = true;
                                         if let Some(ref hook) = on_offline {
                                             let hook_fn = Arc::clone(hook);
@@ -377,13 +382,55 @@ mod tests {
 
     #[test]
     fn offline_notification_guard_respects_threshold_and_sleep_state() {
-        assert!(!should_notify_offline(2, 3, false, false, false));
-        assert!(should_notify_offline(3, 3, false, false, false));
-        assert!(should_notify_offline(5, 3, false, false, false));
-        assert!(!should_notify_offline(5, 3, true, false, false));
-        assert!(!should_notify_offline(5, 3, false, true, false));
-        assert!(!should_notify_offline(5, 3, false, false, true));
-        assert!(!should_notify_offline(5, 0, false, false, false));
+        assert!(!should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 2,
+            threshold: 3,
+            is_sleeping: false,
+            is_waking: false,
+            already_notified: false,
+        }));
+        assert!(should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 3,
+            threshold: 3,
+            is_sleeping: false,
+            is_waking: false,
+            already_notified: false,
+        }));
+        assert!(should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 5,
+            threshold: 3,
+            is_sleeping: false,
+            is_waking: false,
+            already_notified: false,
+        }));
+        assert!(!should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 5,
+            threshold: 3,
+            is_sleeping: true,
+            is_waking: false,
+            already_notified: false,
+        }));
+        assert!(!should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 5,
+            threshold: 3,
+            is_sleeping: false,
+            is_waking: true,
+            already_notified: false,
+        }));
+        assert!(!should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 5,
+            threshold: 3,
+            is_sleeping: false,
+            is_waking: false,
+            already_notified: true,
+        }));
+        assert!(!should_notify_offline(OfflineNotifyState {
+            consecutive_failures: 5,
+            threshold: 0,
+            is_sleeping: false,
+            is_waking: false,
+            already_notified: false,
+        }));
     }
 
     #[tokio::test]

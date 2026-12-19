@@ -794,7 +794,6 @@ impl AppState {
 
         let gen_before = self.stop_generation();
         self.wsl_supervisor.stop();
-        touch_dockerd_stop_sentinel(distro).await;
         let _ = terminate_wsl_distro(distro).await;
 
         if self.stop_generation() != gen_before {
@@ -1045,9 +1044,9 @@ impl AppState {
             let mut guard = self.docker_client.write().await;
             *guard = None;
         }
-        let distro = self
-            .wsl_supervisor
-            .active_distro()
+        let active_distro = self.wsl_supervisor.active_distro();
+        let distro = active_distro
+            .clone()
             .or_else(|| self.sleep_distro.lock().ok().and_then(|g| g.clone()));
         let fallback_distro = if self.config.read().await.engine_mode == EngineMode::KeelIsolated {
             Some(KEEL_WSL_DISTRO)
@@ -1060,7 +1059,7 @@ impl AppState {
             }
         }
         set_named_pipe_sleeping(true);
-        if let Some(target_distro) = distro.as_deref().or(fallback_distro) {
+        if let Some(target_distro) = active_distro.as_deref() {
             touch_dockerd_stop_sentinel(target_distro).await;
         }
         self.wsl_supervisor
@@ -1096,9 +1095,8 @@ impl AppState {
         } else {
             None
         };
-        let active_distro = self.wsl_supervisor.active_distro();
-        if let Some(target_distro) = active_distro.as_deref().or(fallback_distro) {
-            touch_dockerd_stop_sentinel(target_distro).await;
+        if let Some(target_distro) = self.wsl_supervisor.active_distro() {
+            touch_dockerd_stop_sentinel(&target_distro).await;
         }
         self.wsl_supervisor
             .stop_and_terminate(fallback_distro)

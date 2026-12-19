@@ -42,7 +42,7 @@ pub use containers::{
 pub use events::{
     normalize_docker_event, should_notify_offline, spawn_event_watcher,
     spawn_event_watcher_with_offline_hook, DockerEventBus, EventWatcherHandle, OfflineCallback,
-    DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_OFFLINE_FAILURE_THRESHOLD,
+    OfflineNotifyState, DEFAULT_EVENT_BUS_CAPACITY, DEFAULT_OFFLINE_FAILURE_THRESHOLD,
 };
 pub use images_volumes::{
     extract_blocking_containers, list_images, list_volumes, map_push_error,

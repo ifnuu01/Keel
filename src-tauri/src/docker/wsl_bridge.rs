@@ -784,6 +784,8 @@ async fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()
 /// - exits cleanly whenever `/run/keel-dockerd.stop` appears (sleep/stop/terminate),
 /// - backs off exponentially (`1s` -> `2s` -> `4s` -> `8s` -> `16s`) and stops after 5 crashes
 ///   so an invalid daemon configuration never spins CPU 100%,
+/// - resets `retries` and `delay` after `>= 30s` of stable uptime so sporadic crashes hours apart
+///   do not permanently exhaust `max_retries`,
 /// - records its PID in `/run/keel-dockerd-supervisor.pid` to avoid duplicate loops.
 pub fn build_start_dockerd_script() -> &'static str {
     concat!(
@@ -805,8 +807,10 @@ pub fn build_start_dockerd_script() -> &'static str {
         "    sleep 1; ",
         "    continue; ",
         "  fi; ",
+        "  start_ts=$(date +%s); ",
         "  dockerd </dev/null >>/var/log/keel-dockerd.log 2>&1; ",
         "  if [ -f /run/keel-dockerd.stop ]; then exit 0; fi; ",
+        "  if [ \"$(($(date +%s) - start_ts))\" -ge 30 ]; then retries=0; delay=1; fi; ",
         "  retries=$((retries + 1)); ",
         "  if [ \"$retries\" -ge \"$max_retries\" ]; then exit 1; fi; ",
         "  sleep \"$delay\"; ",
@@ -1297,6 +1301,10 @@ mod tests {
         let script = build_start_dockerd_script();
         assert!(script.contains("rm -f /run/keel-dockerd.stop"));
         assert!(script.contains("[ ! -f /run/keel-dockerd.stop ]"));
+        assert!(script.contains("start_ts=$(date +%s)"));
+        assert!(script.contains("$(($(date +%s) - start_ts))"));
+        assert!(script.contains("-ge 30"));
+        assert!(script.contains("retries=0; delay=1"));
         assert!(script.contains("max_retries=5"));
         assert!(script.contains("delay=$((delay * 2))"));
         assert!(script.contains("/run/keel-dockerd-supervisor.pid"));
