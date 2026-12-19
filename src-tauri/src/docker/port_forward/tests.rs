@@ -2,6 +2,7 @@ use super::*;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -399,4 +400,81 @@ async fn stop_all_tears_down_all_forwarders_for_sleep_and_stop_engine() {
         .await
         .expect("p2 released");
     drop((l1, l2));
+}
+
+#[test]
+fn extract_ports_from_inspect_prefers_network_settings_for_dynamic_ports() {
+    use bollard::models::{
+        ContainerInspectResponse, HostConfig, NetworkSettings, PortBinding as BollardPortBinding,
+    };
+    use std::collections::HashMap;
+
+    let mut host_bindings = HashMap::new();
+    host_bindings.insert(
+        String::from("80/tcp"),
+        Some(vec![BollardPortBinding {
+            host_ip: Some(String::from("0.0.0.0")),
+            host_port: Some(String::new()),
+        }]),
+    );
+
+    let mut runtime_ports = HashMap::new();
+    runtime_ports.insert(
+        String::from("80/tcp"),
+        Some(vec![BollardPortBinding {
+            host_ip: Some(String::from("0.0.0.0")),
+            host_port: Some(String::from("32768")),
+        }]),
+    );
+
+    let dynamic_inspect = ContainerInspectResponse {
+        host_config: Some(HostConfig {
+            port_bindings: Some(host_bindings),
+            ..Default::default()
+        }),
+        network_settings: Some(NetworkSettings {
+            ports: Some(runtime_ports),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let extracted = watcher::extract_ports_from_inspect(&dynamic_inspect);
+    assert_eq!(
+        extracted,
+        vec![PortBinding {
+            host_ip: String::from("0.0.0.0"),
+            host_port: Some(32768),
+            container_port: 80,
+            protocol: String::from("tcp"),
+        }]
+    );
+
+    let mut fallback_bindings = HashMap::new();
+    fallback_bindings.insert(
+        String::from("5432/tcp"),
+        Some(vec![BollardPortBinding {
+            host_ip: Some(String::from("127.0.0.1")),
+            host_port: Some(String::from("55457")),
+        }]),
+    );
+    let fallback_inspect = ContainerInspectResponse {
+        host_config: Some(HostConfig {
+            port_bindings: Some(fallback_bindings),
+            ..Default::default()
+        }),
+        network_settings: None,
+        ..Default::default()
+    };
+
+    let fallback = watcher::extract_ports_from_inspect(&fallback_inspect);
+    assert_eq!(
+        fallback,
+        vec![PortBinding {
+            host_ip: String::from("127.0.0.1"),
+            host_port: Some(55457),
+            container_port: 5432,
+            protocol: String::from("tcp"),
+        }]
+    );
 }

@@ -104,11 +104,11 @@ impl WslPortRelayFactory {
         }
     }
 
-    fn mirrored_missing_loopback_on_host() -> bool {
+    async fn mirrored_missing_loopback_on_host() -> bool {
         let Ok(path) = resolve_wslconfig_path() else {
             return false;
         };
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = tokio::fs::read_to_string(path).await else {
             return false;
         };
         config_merge::inspect_wslconfig_networking(&content).mirrored_missing_loopback()
@@ -120,7 +120,7 @@ impl WslPortRelayFactory {
         binding: &PublishedTcpPort,
     ) -> Option<PersistentMtlsRelayHandle> {
         let pid = binding.container_pid.filter(|&p| p > 0)?;
-        if Self::mirrored_missing_loopback_on_host() {
+        if Self::mirrored_missing_loopback_on_host().await {
             debug!(
                 host_port = binding.host_port,
                 "Skipping mTLS loopback relay while mirrored mode lacks hostAddressLoopback=true"
@@ -179,14 +179,8 @@ impl PortRelayFactory for WslPortRelayFactory {
                 }
             };
 
-            let fallback_target = match binding.container_pid.filter(|&p| p > 0) {
-                Some(pid) => ForwardTarget::ContainerNetns {
-                    pid,
-                    container_port: binding.container_port,
-                },
-                None => ForwardTarget::WslHostLoopback {
-                    host_port: binding.host_port,
-                },
+            let fallback_target = ForwardTarget::WslHostLoopback {
+                host_port: binding.host_port,
             };
             let exec_args = build_wsl_port_relay_exec_args(distro, fallback_target);
             let cancel = CancellationToken::new();
