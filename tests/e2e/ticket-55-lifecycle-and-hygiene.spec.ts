@@ -57,6 +57,8 @@ test.describe('TKT-KEEL-55: Frontend Lifecycle, Race Guards & Hygiene', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								theme: 'light',
@@ -215,6 +217,8 @@ test.describe('TKT-KEEL-55: Frontend Lifecycle, Race Guards & Hygiene', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							appConfigCalls += 1;
 							return {

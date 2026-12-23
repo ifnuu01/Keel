@@ -586,6 +586,94 @@ impl<F: FnOnce()> Drop for PauseGuard<F> {
     }
 }
 
+/// IDs of the containers that run right now, so a planned engine stop can start them again.
+pub(crate) async fn running_container_ids(state: &AppState) -> Vec<String> {
+    let Some(client) = state.docker_client.read().await.clone() else {
+        return Vec::new();
+    };
+    crate::docker::list_containers(&client, false)
+        .await
+        .map_or_else(
+            |_| Vec::new(),
+            |list| list.into_iter().map(|c| c.id).collect(),
+        )
+}
+
+/// Starts containers that ran before a planned engine stop and did not come back by themselves.
+pub(crate) async fn start_containers_again(state: &AppState, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(client) = state.docker_client.read().await.clone() else {
+        tracing::warn!(
+            count = ids.len(),
+            "Engine is not connected; stopped containers were not started again"
+        );
+        return;
+    };
+    for id in ids {
+        // Starting a container that is already running is a no-op for dockerd.
+        if let Err(err) = crate::docker::start_container(&client, id).await {
+            tracing::warn!(container = %id, error = %err, "Could not start container again");
+        }
+    }
+}
+
+/// Reads the engine component versions installed in `keel-wsl`.
+#[tauri::command]
+pub async fn get_engine_package_versions() -> KeelResult<alpine_bootstrap::EnginePackageVersions> {
+    run_engine_package_task(|runner| {
+        alpine_bootstrap::read_engine_package_versions(runner, KEEL_WSL_DISTRO)
+    })
+    .await
+}
+
+/// Upgrades the engine packages inside `keel-wsl`, restarts the engine and resumes containers.
+#[tauri::command]
+pub async fn upgrade_engine_packages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> KeelResult<alpine_bootstrap::EnginePackageVersions> {
+    let _task = state.begin_engine_task();
+    if state.docker_client.read().await.is_none() {
+        state.start_and_connect().await?;
+    }
+    if !state
+        .wsl_supervisor
+        .active_distro()
+        .is_some_and(|d| d.eq_ignore_ascii_case(KEEL_WSL_DISTRO))
+    {
+        return Err(KeelError::new(
+            "ENGINE_NOT_KEEL_WSL",
+            "Engine packages can only be updated while Keel runs its own keel-wsl engine",
+        ));
+    }
+
+    run_engine_package_task(|runner| {
+        alpine_bootstrap::upgrade_engine_packages(runner, KEEL_WSL_DISTRO)
+    })
+    .await?;
+
+    let status = state.restart_engine().await?;
+    state.start_docker_event_bridge(app.clone());
+    let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
+    get_engine_package_versions().await
+}
+
+async fn run_engine_package_task<T: Send + 'static>(
+    task: impl FnOnce(&SystemCommandRunner) -> KeelResult<T> + Send + 'static,
+) -> KeelResult<T> {
+    tokio::task::spawn_blocking(move || task(&SystemCommandRunner))
+        .await
+        .map_err(|err| {
+            KeelError::with_detail(
+                "WSL_TASK_JOIN_ERROR",
+                "Engine package task failed",
+                err.to_string(),
+            )
+        })?
+}
+
 #[tauri::command]
 pub async fn compact_keel_vhdx(
     app: AppHandle,
@@ -610,6 +698,9 @@ pub async fn compact_keel_vhdx(
             )
         })??;
     }
+
+    vhdx_compact::ensure_compactable(&state.data_dir)?;
+    let running_before = running_container_ids(&state).await;
 
     // Pause telemetry and idle-sleep probes before stopping/compacting WSL2, and guarantee resume.
     state.telemetry_controller.stop();
@@ -647,8 +738,9 @@ pub async fn compact_keel_vhdx(
 
     match state.start_and_connect().await {
         Ok(status) => {
-            if status.connected && app.get_webview_window("main").is_some() {
+            if status.connected {
                 state.start_docker_event_bridge(app.clone());
+                start_containers_again(&state, &running_before).await;
             }
             let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
         }
@@ -749,7 +841,26 @@ pub async fn setup_docker_context_keel(
 }
 
 #[tauri::command]
-pub async fn restart_wsl2(app: AppHandle, state: State<'_, AppState>) -> KeelResult<EngineStatus> {
+pub async fn restart_wsl2(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_shutdown_other_distros: Option<bool>,
+) -> KeelResult<EngineStatus> {
+    if !force_shutdown_other_distros.unwrap_or(false) {
+        tokio::task::spawn_blocking(|| {
+            let runner = SystemCommandRunner;
+            vhdx_compact::ensure_no_other_running_distros(&runner, KEEL_WSL_DISTRO)
+        })
+        .await
+        .map_err(|err| {
+            KeelError::with_detail(
+                "WSL_TASK_JOIN_ERROR",
+                "WSL running distro check task failed",
+                err.to_string(),
+            )
+        })??;
+    }
+
     let _ = state.stop_engine().await;
 
     let shutdown_task = tokio::task::spawn_blocking(|| {
@@ -777,6 +888,7 @@ pub async fn restart_wsl2(app: AppHandle, state: State<'_, AppState>) -> KeelRes
     }
 
     let status = state.start_and_connect().await?;
+    state.start_docker_event_bridge(app.clone());
     let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
     Ok(status)
 }

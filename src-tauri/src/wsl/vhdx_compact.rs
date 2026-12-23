@@ -1,10 +1,13 @@
 use crate::contracts::{KeelError, KeelResult, VhdxCompactResult};
 use crate::state::KEEL_WSL_DISTRO;
+use crate::wsl::elevation::{build_elevated_launcher_ps, WIN32_ERROR_CANCELLED};
 use crate::wsl::provision;
 use crate::wsl::{resolve_vhdx_path, CommandRunner};
+use base64::Engine as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::warn;
 
 /// Policy for handling other running WSL2 distributions before invoking `wsl.exe --shutdown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,7 +73,7 @@ fn other_distros_running_error(other_running: &[String]) -> KeelError {
     KeelError::with_detail(
         "WSL_OTHER_DISTROS_RUNNING",
         format!(
-            "Other WSL2 distro(s) are currently running ({joined}). Compacting VHDX requires 'wsl --shutdown', which will stop them too."
+            "Other WSL2 distro(s) are currently running ({joined}). This needs 'wsl --shutdown', which stops them too."
         ),
         joined,
     )
@@ -82,11 +85,14 @@ pub fn ensure_no_other_running_distros(
     runner: &dyn CommandRunner,
     excluded_distro: &str,
 ) -> KeelResult<()> {
-    let Ok(output) = runner.run("wsl.exe", &["--list", "--verbose"]) else {
-        return Ok(());
-    };
+    // Fail closed: without a reliable list, `wsl --shutdown` could kill someone else's work.
+    let output = runner.run("wsl.exe", &["--list", "--verbose"])?;
     if !output.success {
-        return Ok(());
+        return Err(KeelError::with_detail(
+            "WSL_LIST_FAILED",
+            "Could not check whether other WSL2 distros are running",
+            pick_error_text(&output.stdout, &output.stderr),
+        ));
     }
     let other_running = parse_other_running_distros(&output.stdout, excluded_distro);
     if !other_running.is_empty() {
@@ -162,6 +168,14 @@ pub fn compact_keel_vhdx_with_policy(
         OtherDistroShutdownPolicy::ForceShutdown => {}
     }
 
+    // Tell the virtual disk which blocks are free, otherwise compaction has little to reclaim.
+    if let Err(err) = runner.run(
+        "wsl.exe",
+        &["-d", KEEL_WSL_DISTRO, "-u", "root", "--exec", "fstrim", "/"],
+    ) {
+        warn!(error = %err, "fstrim before compaction failed; continuing");
+    }
+
     // Step 1: Safe WSL shutdown so ext4.vhdx is completely unmounted and unlocked
     let shutdown_out = runner.run("wsl.exe", &["--shutdown"])?;
     if !shutdown_out.success {
@@ -173,7 +187,11 @@ pub fn compact_keel_vhdx_with_policy(
     }
 
     // Step 2: Primary compaction via Optimize-VHD, with automatic diskpart fallback
-    let compact_result = run_optimize_vhd_with_fallback(runner, &vhdx_path);
+    let compact_result = if is_process_elevated(runner) {
+        run_optimize_vhd_with_fallback(runner, &vhdx_path)
+    } else {
+        run_elevated_compaction(runner, &vhdx_path)
+    };
 
     // Step 3: Always attempt to bring keel-wsl & dockerd back online
     let restart_res = provision::start_keel_engine(runner);
@@ -211,6 +229,103 @@ pub fn compact_keel_vhdx(
     data_dir: &str,
 ) -> KeelResult<VhdxCompactResult> {
     compact_keel_vhdx_with_policy(runner, data_dir, OtherDistroShutdownPolicy::RefuseIfRunning)
+}
+
+/// Fails early, before anything is stopped, when compaction cannot work on this disk.
+pub fn ensure_compactable(data_dir: &str) -> KeelResult<()> {
+    let vhdx_path = resolve_vhdx_path(data_dir);
+    let metadata = fs::metadata(&vhdx_path).map_err(|err| {
+        KeelError::with_detail(
+            "VHDX_NOT_FOUND",
+            "ext4.vhdx was not found for keel-wsl",
+            format!("{}: {err}", vhdx_path.display()),
+        )
+    })?;
+    if is_sparse_file(&metadata) {
+        return Err(KeelError::new(
+            "VHDX_ALREADY_SPARSE",
+            "This disk is sparse: Windows already gets freed space back automatically, so there is nothing to compact",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_sparse_file(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+    metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0
+}
+
+#[cfg(not(windows))]
+fn is_sparse_file(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// Returns `false` only when Windows positively reports a non-administrator token.
+fn is_process_elevated(runner: &dyn CommandRunner) -> bool {
+    let probe = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+    runner
+        .run(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", probe],
+        )
+        .map_or(true, |out| !out.stdout.trim().eq_ignore_ascii_case("false"))
+}
+
+/// Builds the script the elevated PowerShell runs: `Optimize-VHD`, then `diskpart` as fallback.
+fn build_elevated_compact_script(vhdx_path: &Path) -> String {
+    let path = escape_powershell_single_quoted(&vhdx_path.to_string_lossy());
+    let diskpart = escape_powershell_single_quoted(&build_diskpart_compact_script(vhdx_path));
+    format!(
+        "$ErrorActionPreference='Stop'\n\
+         try {{ Optimize-VHD -Path '{path}' -Mode Full; exit 0 }} catch {{ }}\n\
+         $script = Join-Path $env:SystemRoot ('Temp\\keel_compact_' + [Guid]::NewGuid().ToString('N') + '.txt')\n\
+         [IO.File]::WriteAllText($script, '{diskpart}', [Text.Encoding]::Unicode)\n\
+         try {{ & \"$env:SystemRoot\\System32\\diskpart.exe\" /s $script | Out-Null; $code = $LASTEXITCODE }} finally {{ Remove-Item -LiteralPath $script -Force }}\n\
+         exit $code"
+    )
+}
+
+fn encode_powershell_command(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+/// Asks for administrator rights (UAC) just for the compaction step.
+fn run_elevated_compaction(runner: &dyn CommandRunner, vhdx_path: &Path) -> KeelResult<()> {
+    let encoded = encode_powershell_command(&build_elevated_compact_script(vhdx_path));
+    let launcher = build_elevated_launcher_ps(
+        "powershell.exe",
+        &format!(
+            "'-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','{encoded}'"
+        ),
+    );
+    let out = runner.run(
+        "powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &launcher,
+        ],
+    )?;
+    if out.success {
+        return Ok(());
+    }
+    if out.status_code == Some(WIN32_ERROR_CANCELLED) {
+        return Err(KeelError::new(
+            "VHDX_ELEVATION_CANCELLED",
+            "Administrator permission was declined, so ext4.vhdx was not compacted",
+        ));
+    }
+    Err(KeelError::with_detail(
+        "VHDX_COMPACT_FAILED",
+        "Windows could not compact ext4.vhdx (Optimize-VHD and diskpart both failed)",
+        pick_error_text(&out.stdout, &out.stderr),
+    ))
 }
 
 fn run_optimize_vhd_with_fallback(runner: &dyn CommandRunner, vhdx_path: &Path) -> KeelResult<()> {
@@ -373,6 +488,59 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         std::env::temp_dir().join(format!("keel_vhdx_test_{label}_{nanos}"))
+    }
+
+    #[test]
+    fn declined_uac_prompt_reports_cancelled_and_still_restarts_engine() {
+        let dir = unique_temp_dir("uac_declined");
+        let vhdx = resolve_vhdx_path(&dir.to_string_lossy());
+        fs::create_dir_all(vhdx.parent().expect("vhdx parent")).expect("create wsl dir");
+        fs::write(&vhdx, vec![0u8; 64]).expect("write vhdx");
+
+        let runner = MockRunner::new(|prog, args| {
+            let script = args.last().copied().unwrap_or("");
+            if args == ["--list", "--verbose"] {
+                return ok_out("  NAME        STATE    VERSION\n* keel-wsl    Running  2\n");
+            }
+            if prog == "powershell.exe" && script.contains("IsInRole") {
+                return ok_out("False\r\n");
+            }
+            if prog == "powershell.exe" && script.contains("-Verb RunAs") {
+                return Ok(CommandOutput {
+                    status_code: Some(WIN32_ERROR_CANCELLED),
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            ok_out("")
+        });
+        let err = compact_keel_vhdx(&runner, &dir.to_string_lossy()).expect_err("declined");
+        assert_eq!(err.code, "VHDX_ELEVATION_CANCELLED");
+
+        let calls = runner.recorded_calls();
+        assert!(!calls.iter().any(|(prog, _)| prog == "diskpart.exe"));
+        let (last_prog, last_args) = calls.last().expect("calls");
+        assert_eq!(last_prog, "wsl.exe");
+        assert!(
+            last_args.contains(&"sh".to_string()),
+            "engine is started again"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_distro_list_refuses_shutdown() {
+        let runner = MockRunner::new(|_, _| {
+            Ok(CommandOutput {
+                status_code: Some(1),
+                success: false,
+                stdout: String::new(),
+                stderr: "boom".to_string(),
+            })
+        });
+        let err = ensure_no_other_running_distros(&runner, "keel-wsl").expect_err("fail closed");
+        assert_eq!(err.code, "WSL_LIST_FAILED");
     }
 
     #[test]

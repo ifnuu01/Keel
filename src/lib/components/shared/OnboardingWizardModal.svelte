@@ -780,7 +780,7 @@
 									id="keel-custom-rootfs-path"
 									type="text"
 									bind:value={customRootfsPath}
-									placeholder="Leave empty to auto-download verified Alpine 3.21 minirootfs (~3.6 MB)"
+									placeholder="Leave empty to auto-download verified Alpine 3.22 minirootfs (~3.6 MB)"
 									class="k-input h-8 w-full px-2.5 font-mono text-[11.5px]"
 								/>
 							</div>
@@ -860,7 +860,7 @@
 										id="keel-retry-rootfs-path"
 										type="text"
 										bind:value={customRootfsPath}
-										placeholder="C:\\path\\to\\alpine-minirootfs-3.21.3-x86_64.tar.gz"
+										placeholder="C:\\path\\to\\alpine-minirootfs-3.22.8-x86_64.tar.gz"
 										class="k-input h-8 w-full px-2.5 font-mono text-[11.5px]"
 									/>
 								</div>

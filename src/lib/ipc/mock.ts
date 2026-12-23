@@ -797,6 +797,17 @@ function handleCommand(cmd: string, args: Record<string, unknown> = {}): unknown
 				reclaimedBytes: 900_000_000,
 				durationMs: 1420
 			};
+		case 'get_engine_package_versions':
+			return { ...state.enginePackages };
+		case 'upgrade_engine_packages':
+			state.enginePackages = {
+				alpine: '3.22.8',
+				docker: '28.3.3-r7',
+				containerd: '2.1.5-r5',
+				runc: '1.3.7-r0',
+				updateAvailable: false
+			};
+			return { ...state.enginePackages };
 		case 'get_cli_shim_status':
 			return state.cliShim;
 		case 'set_cli_shim_enabled': {

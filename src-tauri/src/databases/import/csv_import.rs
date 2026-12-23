@@ -917,6 +917,14 @@ async fn import_csv_libsql<R: AsyncBufRead + Unpin>(
     Ok(finish_ok(ctx, sink, done))
 }
 
+/// MySQL rejects `BEGIN` in the prepared statement protocol (error 1295), so it is sent as text.
+async fn mysql_tx_control(
+    conn: &mut sqlx::MySqlConnection,
+    sql: &str,
+) -> Result<sqlx::mysql::MySqlQueryResult, sqlx::Error> {
+    sqlx::Executor::execute(conn, sql).await
+}
+
 async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
     pool: &sqlx::MySqlPool,
     reader: &mut R,
@@ -949,16 +957,13 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
         )
     };
 
-    sqlx::query("BEGIN")
-        .execute(&mut *conn)
-        .await
-        .map_err(|err| {
-            KeelError::with_detail(
-                "DB_TX_ERROR",
-                "Failed to start transaction.",
-                err.to_string(),
-            )
-        })?;
+    mysql_tx_control(&mut conn, "BEGIN").await.map_err(|err| {
+        KeelError::with_detail(
+            "DB_TX_ERROR",
+            "Failed to start transaction.",
+            err.to_string(),
+        )
+    })?;
 
     let mut done: u64 = 0;
     let mut since_commit: u32 = 0;
@@ -966,7 +971,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
 
     loop {
         if cancel_token.is_cancelled() {
-            let rolled_back = sqlx::query("ROLLBACK").execute(&mut *conn).await.is_ok();
+            let rolled_back = mysql_tx_control(&mut conn, "ROLLBACK").await.is_ok();
             return Ok(finish_failed(
                 ctx,
                 sink,
@@ -981,7 +986,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
         let batch = match read_next_batch(reader, &mut pending_first, ctx.batch_size).await {
             Ok(b) => b,
             Err(err) => {
-                let rolled_back = sqlx::query("ROLLBACK").execute(&mut *conn).await.is_ok();
+                let rolled_back = mysql_tx_control(&mut conn, "ROLLBACK").await.is_ok();
                 return Ok(finish_failed(
                     ctx,
                     sink,
@@ -1021,7 +1026,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
 
                 if let ImportCommitMode::CommitEvery { rows } = ctx.commit_mode {
                     if since_commit >= rows.max(1) {
-                        if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                        if let Err(err) = mysql_tx_control(&mut conn, "COMMIT").await {
                             return Ok(finish_failed(
                                 ctx,
                                 sink,
@@ -1032,7 +1037,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
                                 false,
                             ));
                         }
-                        if let Err(err) = sqlx::query("BEGIN").execute(&mut *conn).await {
+                        if let Err(err) = mysql_tx_control(&mut conn, "BEGIN").await {
                             return Ok(finish_failed(
                                 ctx,
                                 sink,
@@ -1052,7 +1057,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
                 }
             }
             BatchInsertStep::Cancelled => {
-                let rolled_back = sqlx::query("ROLLBACK").execute(&mut *conn).await.is_ok();
+                let rolled_back = mysql_tx_control(&mut conn, "ROLLBACK").await.is_ok();
                 return Ok(finish_failed(
                     ctx,
                     sink,
@@ -1065,7 +1070,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
             }
             BatchInsertStep::Err(msg) => {
                 let failing_row = done.saturating_add(1);
-                let rolled_back = sqlx::query("ROLLBACK").execute(&mut *conn).await.is_ok();
+                let rolled_back = mysql_tx_control(&mut conn, "ROLLBACK").await.is_ok();
                 return Ok(finish_failed(
                     ctx,
                     sink,
@@ -1079,7 +1084,7 @@ async fn import_csv_mysql<R: AsyncBufRead + Unpin>(
         }
     }
 
-    if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+    if let Err(err) = mysql_tx_control(&mut conn, "COMMIT").await {
         return Ok(finish_failed(
             ctx,
             sink,

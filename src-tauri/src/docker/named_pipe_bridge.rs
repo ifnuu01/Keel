@@ -31,7 +31,19 @@ const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
 #[cfg(windows)]
 const WIN32_ERROR_PIPE_BUSY: i32 = 231;
 
-const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for a full wake (`WAKE_ENGINE_TIMEOUT` inside the callback plus relay startup).
+const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Upper bound for `dockerd` becoming ready during a wake. Must stay above the sum of the
+/// capability probe, `dockerd` start and socket wait budgets, and below [`WAKE_TIMEOUT`] so the
+/// wake callback always gets to clean up after itself.
+pub const WAKE_ENGINE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Backoff bounds while re-creating a pipe instance after a transient OS failure.
+#[cfg(windows)]
+const PIPE_RECREATE_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+#[cfg(windows)]
+const PIPE_RECREATE_MAX_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Async callback invoked by the Named Pipe bridge when a CLI request arrives while sleeping.
 pub type PipeWakeCallback =
@@ -206,6 +218,7 @@ pub struct NamedPipeBridgeHandle {
     pipe_name: String,
     cancel: CancellationToken,
     active_connections: Arc<AtomicUsize>,
+    external_connections: Arc<AtomicUsize>,
     wake: Arc<WakeCoordinator>,
     relay: Arc<DockerMtlsRelayManager>,
 }
@@ -221,6 +234,11 @@ impl NamedPipeBridgeHandle {
 
     pub fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Acquire)
+    }
+
+    /// Connections opened by processes other than Keel itself (docker CLI, IDEs, compose...).
+    pub fn external_connections(&self) -> usize {
+        self.external_connections.load(Ordering::Acquire)
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -299,14 +317,23 @@ pub fn map_pipe_create_error(pipe_name: &str, err: &std::io::Error) -> KeelError
 /// RAII guard that increments/decrements the active connection count and holds a semaphore permit.
 struct ConnectionGuard {
     active_connections: Arc<AtomicUsize>,
+    external_connections: Option<Arc<AtomicUsize>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl ConnectionGuard {
-    fn new(active_connections: Arc<AtomicUsize>, permit: OwnedSemaphorePermit) -> Self {
+    fn new(
+        active_connections: Arc<AtomicUsize>,
+        external_connections: Option<Arc<AtomicUsize>>,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
         active_connections.fetch_add(1, Ordering::AcqRel);
+        if let Some(external) = external_connections.as_ref() {
+            external.fetch_add(1, Ordering::AcqRel);
+        }
         Self {
             active_connections,
+            external_connections,
             _permit: permit,
         }
     }
@@ -315,7 +342,32 @@ impl ConnectionGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.active_connections.fetch_sub(1, Ordering::AcqRel);
+        if let Some(external) = self.external_connections.as_ref() {
+            external.fetch_sub(1, Ordering::AcqRel);
+        }
     }
+}
+
+/// Returns `true` when the connected pipe client is this very Keel process.
+///
+/// Keel keeps its own `/events` and `BuildKit` streams open on the pipe; they must not count as
+/// user activity. An unknown client PID is treated as external so a real client is never missed.
+#[cfg(windows)]
+fn is_own_process_client(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let mut client_pid: u32 = 0;
+    #[allow(
+        unsafe_code,
+        reason = "GetNamedPipeClientProcessId only writes one u32 through a valid pointer for a live pipe handle"
+    )]
+    let ok = unsafe {
+        windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+            pipe.as_raw_handle().cast(),
+            &raw mut client_pid,
+        )
+    };
+    ok != 0 && client_pid == std::process::id()
 }
 
 fn build_hidden_socat_wsl(distro: &str, relay_args: &[String]) -> tokio::process::Command {
@@ -362,6 +414,8 @@ where
     let loop_cancel = cancel.clone();
     let active_connections = Arc::new(AtomicUsize::new(0));
     let loop_active = Arc::clone(&active_connections);
+    let external_connections = Arc::new(AtomicUsize::new(0));
+    let loop_external = Arc::clone(&external_connections);
     let semaphore = Arc::new(Semaphore::new(max_conns));
     let loop_pipe_name = pipe_name.clone();
     let handler = Arc::new(handler);
@@ -385,23 +439,14 @@ where
             }
 
             let connected_pipe = server;
+            let external =
+                (!is_own_process_client(&connected_pipe)).then(|| Arc::clone(&loop_external));
 
             // Create the next pipe instance immediately so new clients do not observe ERROR_PIPE_BUSY.
-            server = match ServerOptions::new()
+            let next_server = ServerOptions::new()
                 .first_pipe_instance(false)
                 .reject_remote_clients(true)
-                .create(&loop_pipe_name)
-            {
-                Ok(next) => next,
-                Err(err) => {
-                    warn!(
-                        pipe = %loop_pipe_name,
-                        error = %err,
-                        "Failed creating next Named Pipe instance; stopping accept loop"
-                    );
-                    break;
-                }
-            };
+                .create(&loop_pipe_name);
 
             let permit = tokio::select! {
                 () = loop_cancel.cancelled() => break,
@@ -413,7 +458,7 @@ where
                 }
             };
 
-            let guard = ConnectionGuard::new(Arc::clone(&loop_active), permit);
+            let guard = ConnectionGuard::new(Arc::clone(&loop_active), external, permit);
             let conn_handler = Arc::clone(&handler);
             let conn_cancel = loop_cancel.clone();
 
@@ -421,6 +466,23 @@ where
                 let _guard = guard;
                 conn_handler(connected_pipe, conn_cancel).await;
             });
+
+            // A transient failure must not leave Keel "running" without a listener: keep retrying.
+            server = match next_server {
+                Ok(next) => next,
+                Err(err) => {
+                    warn!(
+                        pipe = %loop_pipe_name,
+                        error = %err,
+                        "Failed creating next Named Pipe instance; retrying"
+                    );
+                    let Some(next) = recreate_pipe_instance(&loop_pipe_name, &loop_cancel).await
+                    else {
+                        break;
+                    };
+                    next
+                }
+            };
         }
     });
 
@@ -429,9 +491,39 @@ where
         pipe_name,
         cancel,
         active_connections,
+        external_connections,
         wake: Arc::new(WakeCoordinator::new()),
         relay: Arc::new(DockerMtlsRelayManager::new()),
     })
+}
+
+/// Re-creates a pipe instance with backoff until it succeeds or the bridge is cancelled.
+#[cfg(windows)]
+async fn recreate_pipe_instance(
+    pipe_name: &str,
+    cancel: &CancellationToken,
+) -> Option<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut delay = PIPE_RECREATE_INITIAL_BACKOFF;
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return None,
+            () = tokio::time::sleep(delay) => {}
+        }
+        match tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(false)
+            .reject_remote_clients(true)
+            .create(pipe_name)
+        {
+            Ok(server) => {
+                info!(pipe = %pipe_name, "Named Pipe instance re-created");
+                return Some(server);
+            }
+            Err(err) => {
+                debug!(pipe = %pipe_name, error = %err, "Named Pipe instance still unavailable");
+                delay = delay.saturating_mul(2).min(PIPE_RECREATE_MAX_BACKOFF);
+            }
+        }
+    }
 }
 
 /// Ensures the native Windows Named Pipe bridge (`\\.\pipe\keel_docker_engine`) is active for `distro`.
@@ -513,9 +605,7 @@ pub async fn ensure_named_pipe_bridge_with_wake(
                             };
                             let res = match tokio::time::timeout(WAKE_TIMEOUT, cb()).await {
                                 Ok(res) => res,
-                                Err(_) => {
-                                    Err("Timed out waiting for keel-wsl to wake (30 s)".to_string())
-                                }
+                                Err(_) => Err("Timed out waiting for keel-wsl to wake".to_string()),
                             };
                             if res.is_ok() {
                                 let _ = wake_relay.ensure_started(&wake_distro).await;
@@ -567,6 +657,7 @@ pub async fn ensure_named_pipe_bridge_with_wake(
             pipe_name: handle.pipe_name,
             cancel: handle.cancel,
             active_connections: handle.active_connections,
+            external_connections: handle.external_connections,
             wake,
             relay,
         };
@@ -647,6 +738,19 @@ pub fn active_named_pipe_connections() -> usize {
             guard
                 .as_ref()
                 .map(NamedPipeBridgeHandle::active_connections)
+        })
+        .unwrap_or(0)
+}
+
+/// Returns the number of active pipe connections opened by processes other than Keel itself.
+pub fn external_named_pipe_connections() -> usize {
+    active_pipe_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(NamedPipeBridgeHandle::external_connections)
         })
         .unwrap_or(0)
 }

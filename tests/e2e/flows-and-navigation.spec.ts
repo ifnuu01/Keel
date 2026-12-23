@@ -331,6 +331,8 @@ test.describe('Core Flows, Keyboard Navigation & Cross-Route Seams', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return { wslMemoryGb: 4, minimizeToTray: true, launchAtLogin: false, cliShimEnabled: true };
 						case 'get_engine_status':
@@ -423,6 +425,8 @@ test.describe('Core Flows, Keyboard Navigation & Cross-Route Seams', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								theme: 'dark',
@@ -634,6 +638,8 @@ test.describe('Core Flows, Keyboard Navigation & Cross-Route Seams', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return { wslMemoryGb: 4, minimizeToTray: true, launchAtLogin: false, cliShimEnabled: true };
 						case 'get_engine_status':
@@ -774,6 +780,8 @@ test.describe('Core Flows, Keyboard Navigation & Cross-Route Seams', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return { wslMemoryGb: 4, minimizeToTray: true, launchAtLogin: false, cliShimEnabled: true };
 						case 'get_engine_status':
@@ -915,6 +923,8 @@ test.describe('Core Flows, Keyboard Navigation & Cross-Route Seams', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return { wslMemoryGb: 4, minimizeToTray: true, launchAtLogin: false, cliShimEnabled: true };
 						case 'get_engine_status':

@@ -9,6 +9,7 @@ use crate::contracts::{
     RedisKeyType, RedisScanPage, RedisScanRequest,
 };
 use crate::databases::libsql_http::LibsqlClient;
+use crate::databases::sql_console::decode_mysql_cell;
 use serde::Serialize;
 use sqlx::mysql::MySqlRow;
 use sqlx::postgres::PgRow;
@@ -1002,7 +1003,9 @@ fn decode_mysql_row(row: &MySqlRow, col_defs: &[DbColumnDef]) -> HashMap<String,
                         row.try_get::<Vec<u8>, _>(idx)
                             .map(|b| DbCellValue::String(String::from_utf8_lossy(&b).into_owned()))
                     })
-                    .unwrap_or(DbCellValue::Null),
+                    // DECIMAL, DATETIME, JSON, UNSIGNED...: sqlx refuses them as text, and showing
+                    // NULL would hide a stored value.
+                    .unwrap_or_else(|_| decode_mysql_cell(row, idx, col)),
             }
         };
         map.insert(name, value);

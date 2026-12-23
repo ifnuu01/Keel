@@ -17,6 +17,7 @@ const MAX_BUILD_LOG_RING = 1000;
 function capBuildLogLines(lines: string[]): string[] {
 	return lines.length > MAX_BUILD_LOG_RING ? lines.slice(lines.length - MAX_BUILD_LOG_RING) : lines;
 }
+import { isEngineResync } from '$lib/ipc/contracts';
 import type {
 	BuildKitCacheEntry,
 	BuildRecord,
@@ -877,7 +878,7 @@ class BuildsNetworksStore {
 		void listen<DockerDeltaEvent>('docker:delta-event', (event) => {
 			if (disposed) return;
 			const t = event.payload.entityType;
-			if (t !== 'builder' && t !== 'image') return;
+			if (t !== 'builder' && t !== 'image' && !isEngineResync(event.payload)) return;
 			if (deltaTimer) clearTimeout(deltaTimer);
 			deltaTimer = setTimeout(() => {
 				if (!disposed) {

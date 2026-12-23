@@ -60,6 +60,8 @@ test.describe('TKT-KEEL-58: Turso / libSQL Engine & Studio Support', () => {
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								theme: 'light',

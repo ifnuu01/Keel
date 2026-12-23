@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State, Url};
+use tauri::{AppHandle, Emitter, Manager, State, Url};
 use tauri_plugin_updater::UpdaterExt;
 use tracing::{info, warn};
 
@@ -85,11 +85,7 @@ pub struct UpdateInstallResult {
 }
 
 /// Pure check enforcing auto-update toggle and 24-hour startup throttle.
-pub fn should_run_startup_check(
-    auto_check: bool,
-    last_check_ms: Option<i64>,
-    now_ms: i64,
-) -> bool {
+pub fn should_run_startup_check(auto_check: bool, last_check_ms: Option<i64>, now_ms: i64) -> bool {
     if !auto_check {
         return false;
     }
@@ -271,9 +267,7 @@ async fn persist_last_check_timestamp(state: &AppState, now_ms: i64) {
     };
     let data_dir = state.data_dir.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let mut persisted = config::load_persisted_config(&data_dir).unwrap_or_default();
-        persisted.apply_app_config(&updated_cfg);
-        config::save_persisted_config_atomic(&data_dir, &persisted)
+        config::persist_app_config_atomic(&data_dir, &updated_cfg)
     })
     .await;
 }
@@ -505,17 +499,44 @@ pub async fn install_available_update(
         })?;
 
     info!(
-        "Verified signed Keel update v{}; stopping host bridges (containers in keel-wsl remain running)",
+        "Verified signed Keel update v{}; stopping containers cleanly before installing",
         update.version
     );
     state.mark_quitting();
-    state.shutdown_all_background_services();
+    // The keepalive dies with Keel and takes keel-wsl down, so containers must exit first.
+    state.shutdown_all_background_services_graceful().await;
 
-    update
-        .install(&bytes)
-        .map_err(|err| classify_updater_error(&err.to_string()))?;
+    if let Err(err) = update.install(&bytes) {
+        warn!(error = %err, "Update install failed; bringing Keel's services back up");
+        restore_services_after_failed_install(&app).await;
+        return Err(classify_updater_error(&err.to_string()));
+    }
 
     app.restart();
+}
+
+/// Brings background services and the engine back when the installer could not be launched.
+async fn restore_services_after_failed_install(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.cancel_quitting();
+    state.idle_sleep_monitor.start(app.clone());
+    if app
+        .get_webview_window(crate::tray::MAIN_WINDOW_LABEL)
+        .is_some()
+    {
+        state.telemetry_controller.start(app.clone());
+    }
+    let status = match state.start_and_connect().await {
+        Ok(status) => {
+            state.start_docker_event_bridge(app.clone());
+            status
+        }
+        Err(err) => {
+            warn!(error = %err, "Engine did not come back after the failed update install");
+            crate::docker::EngineStatus::offline(None, Some(err.to_string()))
+        }
+    };
+    let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
 }
 
 #[cfg(test)]

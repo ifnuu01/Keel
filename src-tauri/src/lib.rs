@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod databases;
 pub mod diagnostics;
 pub mod docker;
+mod logging;
 pub mod radar;
 pub mod state;
 pub mod telemetry;
@@ -30,6 +31,7 @@ pub fn dispatch_cli_args(args: &[String]) -> Option<i32> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = AppState::resolve_default_data_dir();
+    logging::init(std::path::Path::new(&data_dir));
     let app_state = AppState::new(data_dir);
 
     let builder = tauri::Builder::default()
@@ -53,6 +55,12 @@ pub fn run() {
             state.idle_sleep_monitor.start(app.handle().clone());
             state.begin_startup_connect();
 
+            // An app update replaces keel-cli.exe; installed shims must follow it.
+            let shim_data_dir = state.data_dir.clone();
+            drop(tauri::async_runtime::spawn_blocking(move || {
+                wsl::cli_shim::refresh_installed_cli_shim(std::path::Path::new(&shim_data_dir));
+            }));
+
             let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = startup_app.state::<AppState>();
@@ -71,7 +79,7 @@ pub fn run() {
                 state.finish_startup_connect();
                 let _ = startup_app.emit(commands::ENGINE_STATUS_EVENT, &status);
 
-                if status.connected && startup_app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
+                if status.connected {
                     state.start_docker_event_bridge(startup_app.clone());
                 }
 
@@ -144,6 +152,8 @@ pub fn run() {
             wsl::update_wsl_config,
             wsl::provision_keel_wsl,
             wsl::compact_keel_vhdx,
+            wsl::get_engine_package_versions,
+            wsl::upgrade_engine_packages,
             wsl::get_cli_shim_status,
             wsl::set_cli_shim_enabled,
             wsl::setup_docker_context_keel,

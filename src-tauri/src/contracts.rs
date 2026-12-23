@@ -805,7 +805,10 @@ pub struct DbColumnDef {
     pub default_value: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Largest integer JavaScript represents exactly (`Number.MAX_SAFE_INTEGER`).
+pub const MAX_SAFE_JS_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum DbCellValue {
     Null,
@@ -813,6 +816,23 @@ pub enum DbCellValue {
     Int(i64),
     Float(f64),
     String(String),
+}
+
+impl Serialize for DbCellValue {
+    /// Integers JavaScript would round are sent as strings, so a `BIGINT` key shown in the grid is
+    /// the key stored in the table.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Int(i) if i.unsigned_abs() > MAX_SAFE_JS_INTEGER.unsigned_abs() => {
+                serializer.serialize_str(&i.to_string())
+            }
+            Self::Int(i) => serializer.serialize_i64(*i),
+            Self::Float(f) => serializer.serialize_f64(*f),
+            Self::String(s) => serializer.serialize_str(s),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1311,5 +1331,29 @@ mod tests {
             serde_json::from_str(legacy_profile_json).expect("deserialize legacy profile");
         assert_eq!(parsed.ssl_mode, SslMode::Prefer);
         assert_eq!(parsed.ca_cert_path, None);
+    }
+}
+
+#[cfg(test)]
+mod cell_value_tests {
+    use super::*;
+
+    #[test]
+    fn integers_beyond_js_precision_travel_as_strings() {
+        let json = |cell: &DbCellValue| serde_json::to_string(cell).unwrap_or_default();
+        assert_eq!(
+            json(&DbCellValue::Int(9_007_199_254_740_991)),
+            "9007199254740991"
+        );
+        assert_eq!(
+            json(&DbCellValue::Int(9_007_199_254_740_993)),
+            "\"9007199254740993\""
+        );
+        assert_eq!(
+            json(&DbCellValue::Int(i64::MIN)),
+            "\"-9223372036854775808\""
+        );
+        assert_eq!(json(&DbCellValue::Null), "null");
+        assert_eq!(json(&DbCellValue::Float(1.5)), "1.5");
     }
 }

@@ -1463,3 +1463,346 @@ async fn bench_10k_inserts_and_1m_select_live_postgres_and_mysql() -> TestResult
     })
     .await?
 }
+
+// ============================================================================
+// Row edits on typed columns and real dump formats
+// ============================================================================
+
+fn cells(pairs: &[(&str, &str)]) -> HashMap<String, DbCellValue> {
+    pairs
+        .iter()
+        .map(|(name, value)| {
+            (
+                (*name).to_string(),
+                DbCellValue::String((*value).to_string()),
+            )
+        })
+        .collect()
+}
+
+fn page_request(schema: &str, table: &str) -> DbRowQueryRequest {
+    DbRowQueryRequest {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        where_clause: None,
+        sort_column: None,
+        sort_direction: None,
+        limit: 50,
+        offset: 0,
+    }
+}
+
+fn dump_request(connection_id: &str) -> SqlImportRequest {
+    SqlImportRequest {
+        import_id: unique_ident("dump"),
+        connection_id: connection_id.to_string(),
+        db_name: None,
+        file_path: "dump.sql".to_string(),
+        commit_mode: ImportCommitMode::Atomic,
+        batch_size: Some(50),
+        batch_timeout_secs: Some(20),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_postgres_row_edits_on_typed_columns() -> TestResult {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = TempDirGuard::new("keel-it-pg-edit")?;
+        let mgr = new_test_manager(dir.path());
+        let profile = register_and_connect_uri(&mgr, "Live PG edit", &pg_test_url()).await?;
+        let pool = mgr.get_pool(&profile.id).await?;
+        let pool_ref = &pool;
+
+        with_pg_schema(&pool, |schema| async move {
+            let q = quote_ident_pg(&schema)?;
+            if let keel_lib::databases::schema_crud::ActiveDbPool::Postgres(ref pg) = **pool_ref {
+                for ddl in [
+                    format!("CREATE TYPE {q}.\"Mood\" AS ENUM ('ok', 'sad')"),
+                    format!(
+                        "CREATE TABLE {q}.things (id uuid, seq bigint, meta jsonb, price numeric(12,2), \
+                         mood {q}.\"Mood\", tags text[], at timestamptz, short varchar(5), code char(3), \
+                         flag boolean, raw bytea, span interval, PRIMARY KEY (id, seq))"
+                    ),
+                ] {
+                    sqlx::query(&ddl).execute(pg).await?;
+                }
+            }
+
+            let id = "6f1c1c9e-0b51-4a57-9d3a-0c3a2f1b7a10";
+            let mut row = cells(&[
+                ("id", id),
+                ("seq", "9007199254740993"),
+                ("meta", "{\"a\": 1}"),
+                ("price", "12.30"),
+                ("mood", "ok"),
+                ("tags", "{x,\"y z\"}"),
+                ("at", "2026-01-02 03:04:05+00"),
+                ("short", "abcde"),
+                ("code", "IDR"),
+                ("raw", "\\x00ff"),
+                ("span", "1 day"),
+            ]);
+            row.insert("flag".to_string(), DbCellValue::Bool(true));
+            assert_eq!(insert_row(pool_ref, &schema, "things", &row).await?, 1);
+            // The neighbour a rounded key would hit instead.
+            row.insert("seq".to_string(), DbCellValue::Int(9_007_199_254_740_992));
+            assert_eq!(insert_row(pool_ref, &schema, "things", &row).await?, 1);
+
+            let key = cells(&[("id", id), ("seq", "9007199254740993")]);
+            let mut updates = cells(&[
+                ("meta", "[1, 2]"),
+                ("price", "99.95"),
+                ("mood", "sad"),
+                ("tags", "{}"),
+                ("code", "USD"),
+            ]);
+            updates.insert("at".to_string(), DbCellValue::Null);
+            assert_eq!(update_row(pool_ref, &schema, "things", &key, &updates).await?, 1);
+
+            let page = query_rows(pool_ref, &page_request(&schema, "things")).await?;
+            let edited = page
+                .rows
+                .iter()
+                .find(|r| r["seq"] == DbCellValue::Int(9_007_199_254_740_993))
+                .expect("edited row");
+            assert_eq!(edited["price"], DbCellValue::String("99.95".to_string()));
+            assert_eq!(edited["mood"], DbCellValue::String("sad".to_string()));
+            assert_eq!(edited["code"], DbCellValue::String("USD".to_string()));
+            assert_eq!(edited["at"], DbCellValue::Null);
+            let neighbour = page
+                .rows
+                .iter()
+                .find(|r| r["seq"] == DbCellValue::Int(9_007_199_254_740_992))
+                .expect("neighbour row");
+            assert_eq!(neighbour["price"], DbCellValue::String("12.30".to_string()));
+
+            // Over-long and invalid values are refused, never cut or guessed.
+            for bad in [("short", "abcdef"), ("mood", "happy"), ("seq", "12abc")] {
+                let result = update_row(pool_ref, &schema, "things", &key, &cells(&[bad])).await;
+                assert!(result.is_err(), "{bad:?} must be rejected");
+            }
+
+            let deleted =
+                delete_rows_bulk(pool_ref, &schema, "things", std::slice::from_ref(&key)).await?;
+            assert_eq!(deleted, 1);
+            let left = query_rows(pool_ref, &page_request(&schema, "things")).await?;
+            assert_eq!(left.total_count, 1);
+            Ok(())
+        })
+        .await?;
+        mgr.disconnect(&profile.id).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_postgres_imports_pg_dump_with_copy_blocks() -> TestResult {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = TempDirGuard::new("keel-it-pg-dump")?;
+        let mgr = new_test_manager(dir.path());
+        let profile = register_and_connect_uri(&mgr, "Live PG dump", &pg_test_url()).await?;
+        let pool = mgr.get_pool(&profile.id).await?;
+        let pool_ref = &pool;
+        let conn_id = profile.id.clone();
+
+        with_pg_schema(&pool, |schema| async move {
+            let q = quote_ident_pg(&schema)?;
+            let dump = format!(
+                "--\n-- PostgreSQL database dump\n--\n\\restrict tok\nSET statement_timeout = 0;\n\
+                 SELECT pg_catalog.set_config('search_path', '', false);\n\
+                 CREATE FUNCTION {q}.two() RETURNS int LANGUAGE plpgsql AS $_$\nBEGIN\n  RETURN 2; -- ;\nEND;\n$_$;\n\
+                 CREATE TABLE {q}.t (id int PRIMARY KEY, note text);\n\
+                 -- Data for Name: t\nCOPY {q}.t (id, note) FROM stdin;\n\
+                 1\tsemi;colon 'quote\n2\t\\N\n3\ttab\\there\n\\.\n\n\
+                 COPY {q}.t (id, note) FROM stdin;\n\\.\n\n\
+                 INSERT INTO {q}.t VALUES (4, 'C:\\');\n\\unrestrict tok\n"
+            );
+            let import = |sql: String| {
+                let request = dump_request(&conn_id);
+                async move {
+                    import_sql_reader_on_pool(
+                        pool_ref,
+                        BufReader::new(Cursor::new(sql.into_bytes())),
+                        &request,
+                        &CancellationToken::new(),
+                        &ImportProgressSink::Noop,
+                    )
+                    .await
+                }
+            };
+            let done = import(dump).await?;
+            assert_eq!(done.error, None);
+
+            let mut request = page_request(&schema, "t");
+            request.sort_column = Some("id".to_string());
+            let page = query_rows(pool_ref, &request).await?;
+            assert_eq!(page.total_count, 4);
+            assert_eq!(page.rows[0]["note"], DbCellValue::String("semi;colon 'quote".to_string()));
+            assert_eq!(page.rows[1]["note"], DbCellValue::Null);
+            assert_eq!(page.rows[2]["note"], DbCellValue::String("tab\there".to_string()));
+            assert_eq!(page.rows[3]["note"], DbCellValue::String("C:\\".to_string()));
+
+            // A bad COPY row undoes the whole import.
+            let failed = import(format!(
+                "INSERT INTO {q}.t VALUES (10, 'x');\nCOPY {q}.t (id, note) FROM stdin;\n11\tok\n1\tduplicate\n\\.\n"
+            ))
+            .await?;
+            assert!(failed.rolled_back);
+            assert_eq!(failed.failed_row, Some(2));
+            assert_eq!(query_rows(pool_ref, &request).await?.total_count, 4);
+
+            // The dump's empty search_path must not stick to pooled connections.
+            if let keel_lib::databases::schema_crud::ActiveDbPool::Postgres(ref pg) = **pool_ref {
+                let path: String = sqlx::query_scalar("SHOW search_path").fetch_one(pg).await?;
+                assert!(path.contains("public"), "{path}");
+            }
+            Ok(())
+        })
+        .await?;
+        mgr.disconnect(&profile.id).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_postgres_closing_a_tab_ends_its_transaction() -> TestResult {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = TempDirGuard::new("keel-it-pg-tab")?;
+        let mgr = new_test_manager(dir.path());
+        let profile = register_and_connect_uri(&mgr, "Live PG tab", &pg_test_url()).await?;
+        let sql = "BEGIN; SET search_path = pg_catalog; CREATE TEMP TABLE leaked (id int);";
+        let opened = execute_sql_in_tab(&mgr, sql_req("a", &profile.id, None, sql)).await?;
+        assert_eq!(opened.error, None);
+        mgr.sql_sessions.close_tab("a").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let open_tx = "SELECT count(*)::int4 FROM pg_stat_activity \
+                       WHERE datname = current_database() AND state LIKE 'idle in transaction%' \
+                       AND query LIKE '%leaked%'";
+        let seen = execute_sql_in_tab(&mgr, sql_req("b", &profile.id, None, open_tx)).await?;
+        assert_eq!(seen.rows, vec![vec![DbCellValue::Int(0)]]);
+        mgr.disconnect(&profile.id).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_mysql_imports_mysqldump_and_edits_unsigned_keys() -> TestResult {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = TempDirGuard::new("keel-it-my-dump")?;
+        let mgr = new_test_manager(dir.path());
+        let profile = register_and_connect_uri(&mgr, "Live MySQL dump", &mysql_test_url()).await?;
+        let pool = mgr.get_pool(&profile.id).await?;
+        let pool_ref = &pool;
+        let schema = profile.database.clone();
+        let conn_id = profile.id.clone();
+
+        with_mysql_table(
+            &pool,
+            |q| format!("CREATE TABLE {q} (id BIGINT UNSIGNED PRIMARY KEY, note VARCHAR(64), parent BIGINT UNSIGNED)"),
+            |table| async move {
+                let q = quote_ident_mysql(&table)?;
+                // `parent` points at a row inserted later: only valid with FK checks off, which
+                // mysqldump does inside a version comment.
+                let dump = format!(
+                    "-- MySQL dump 10.13\n\
+                     /*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;\n\
+                     ALTER TABLE {q} ADD CONSTRAINT `{table}_fk` FOREIGN KEY (parent) REFERENCES {q} (id);\n\
+                     LOCK TABLES {q} WRITE;\n\
+                     /*!40000 ALTER TABLE {q} DISABLE KEYS */;\n\
+                     INSERT INTO {q} VALUES (18446744073709551614,'it\\'s; ok',18446744073709551615),(18446744073709551615,'b',NULL);\n\
+                     /*!40000 ALTER TABLE {q} ENABLE KEYS */;\n\
+                     UNLOCK TABLES;\n\
+                     /*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;\n"
+                );
+                let done = import_sql_reader_on_pool(
+                    pool_ref,
+                    BufReader::new(Cursor::new(dump.into_bytes())),
+                    &dump_request(&conn_id),
+                    &CancellationToken::new(),
+                    &ImportProgressSink::Noop,
+                )
+                .await?;
+                assert_eq!(done.error, None);
+
+                let key = cells(&[("id", "18446744073709551614")]);
+                let updated =
+                    update_row(pool_ref, &schema, &table, &key, &cells(&[("note", "edited")])).await?;
+                assert_eq!(updated, 1, "only the exact key may match");
+                let page = query_rows(pool_ref, &page_request(&schema, &table)).await?;
+                let note = |id: &str| {
+                    page.rows
+                        .iter()
+                        .find(|r| r["id"] == DbCellValue::String(id.to_string()))
+                        .map(|r| r["note"].clone())
+                };
+                assert_eq!(note("18446744073709551614"), Some(DbCellValue::String("edited".to_string())));
+                assert_eq!(note("18446744073709551615"), Some(DbCellValue::String("b".to_string())));
+                Ok(())
+            },
+        )
+        .await?;
+        mgr.disconnect(&profile.id).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_mysql_grid_shows_stored_values_of_every_type() -> TestResult {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dir = TempDirGuard::new("keel-it-my-grid")?;
+        let mgr = new_test_manager(dir.path());
+        let profile = register_and_connect_uri(&mgr, "Live MySQL grid", &mysql_test_url()).await?;
+        let pool = mgr.get_pool(&profile.id).await?;
+        let pool_ref = &pool;
+        let schema = profile.database.clone();
+
+        with_mysql_table(
+            &pool,
+            |q| {
+                format!(
+                    "CREATE TABLE {q} (id INT PRIMARY KEY, dec_v DECIMAL(12,2), dt DATETIME, ts TIMESTAMP NULL, \
+                     d DATE, t TIME, js JSON, u INT UNSIGNED, y YEAR, e ENUM('a','b'), f FLOAT, empty_v DECIMAL(5,2))"
+                )
+            },
+            |table| async move {
+                let mut row = cells(&[
+                    ("dec_v", "12.30"),
+                    ("dt", "2026-01-02 03:04:05"),
+                    ("ts", "2026-01-02 03:04:05"),
+                    ("d", "2026-01-02"),
+                    ("t", "03:04:05"),
+                    ("js", "{\"a\": 1}"),
+                    ("u", "4000000000"),
+                    ("y", "2026"),
+                    ("e", "b"),
+                    ("f", "1.5"),
+                ]);
+                row.insert("id".to_string(), DbCellValue::Int(1));
+                assert_eq!(insert_row(pool_ref, &schema, &table, &row).await?, 1);
+                let page = query_rows(pool_ref, &page_request(&schema, &table)).await?;
+                let shown = &page.rows[0];
+                for column in ["dec_v", "dt", "ts", "d", "t", "js", "u", "y", "e", "f"] {
+                    assert_non_null_decoded(&shown[column], column);
+                }
+                assert_eq!(shown["dec_v"], DbCellValue::String("12.30".to_string()));
+                assert_eq!(shown["u"], DbCellValue::Int(4_000_000_000));
+                assert_eq!(shown["empty_v"], DbCellValue::Null);
+                Ok(())
+            },
+        )
+        .await?;
+        mgr.disconnect(&profile.id).await?;
+        Ok(())
+    })
+    .await?
+}

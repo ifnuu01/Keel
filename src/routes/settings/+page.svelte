@@ -15,6 +15,7 @@
 		UpdateCheckResult,
 		UpdateProgressEvent,
 		EngineMode,
+		EnginePackageVersions,
 		RegistryProfile,
 		ThemePreference,
 		TrayCloseBehavior,
@@ -43,6 +44,7 @@
 	import { formatReclaimedSpace } from '$lib/stores/imagesVolumes.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
 	import { themeStore } from '$lib/stores/theme.svelte';
+	import { restartWsl2WithConsent } from '$lib/utils/wsl';
 	import RegistryLoginModal from './RegistryLoginModal.svelte';
 
 	function isTauriRuntime(): boolean {
@@ -136,6 +138,8 @@
 	let savingWsl = $state<boolean>(false);
 	let togglingShim = $state<boolean>(false);
 	let compactingVhdx = $state<boolean>(false);
+	let enginePackages = $state<EnginePackageVersions | null>(null);
+	let upgradingEngine = $state<boolean>(false);
 
 	const activeEndpointLabel = $derived(
 		engineStatus?.activePipe || engineStatus?.endpoint || '//./pipe/keel_docker_engine'
@@ -310,6 +314,7 @@
 			]);
 			if (eng) {
 				engineStatus = eng;
+				void loadEnginePackages();
 			}
 
 			// Preserve an explicit user/session theme preference in localStorage
@@ -591,6 +596,18 @@
 
 	async function handleSleepEngine(): Promise<void> {
 		if (sleepingEngine) return;
+		const running = engineStore.runningContainers;
+		if (running > 0) {
+			const accepted = await navStore.confirm({
+				title: `Sleep with ${running} running container${running === 1 ? '' : 's'}?`,
+				message:
+					'Sleeping shuts the engine down, so running containers are stopped. Containers with a restart policy start again when the engine wakes; the others stay stopped.',
+				confirmLabel: 'Stop Containers & Sleep',
+				cancelLabel: 'Keep Running',
+				danger: true
+			});
+			if (!accepted) return;
+		}
 		sleepingEngine = true;
 		try {
 			const status = await keelClient.sleepEngine();
@@ -829,7 +846,15 @@
 				'Saved .wslconfig',
 				'Restarting WSL2 to apply updated limits...'
 			);
-			const status = await keelClient.restartWsl2();
+			const status = await restartWsl2WithConsent();
+			if (!status) {
+				navStore.pushToast({
+					tone: 'info',
+					title: 'Settings saved, WSL2 not restarted',
+					detail: 'The new .wslconfig limits apply after the next WSL2 restart.'
+				});
+				return;
+			}
 			engineStatus = status;
 			if (isTauriRuntime()) {
 				await engineStore.refresh();
@@ -1216,6 +1241,47 @@
 		}
 	}
 
+	async function loadEnginePackages(): Promise<void> {
+		// Reading versions starts the distro, so leave a sleeping engine alone.
+		if (!isTauriRuntime() || engineStatus?.wslDistro !== 'keel-wsl' || !engineStatus.connected) {
+			return;
+		}
+		enginePackages = await keelClient.getEnginePackageVersions().catch(() => null);
+	}
+
+	async function handleUpgradeEnginePackages(): Promise<void> {
+		if (upgradingEngine) return;
+		const accepted = await navStore.confirm({
+			title: 'Update engine packages?',
+			message:
+				'Updates Alpine, Docker Engine, containerd and runc inside keel-wsl, then restarts the engine. Running containers stop briefly and are started again. Images, volumes and containers are kept.',
+			confirmLabel: 'Update & Restart Engine',
+			cancelLabel: 'Cancel',
+			danger: false
+		});
+		if (!accepted) return;
+
+		upgradingEngine = true;
+		try {
+			enginePackages = await keelClient.upgradeEnginePackages();
+			await engineStore.refresh();
+			navStore.pushToast({
+				tone: 'success',
+				title: 'Engine packages updated',
+				detail: `Docker ${enginePackages.docker} on Alpine ${enginePackages.alpine}.`
+			});
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Engine update failed',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			upgradingEngine = false;
+		}
+	}
+
 	async function runCompactVhdx(forceShutdownOtherDistros: boolean): Promise<boolean> {
 		if (!isTauriRuntime()) {
 			await new Promise((resolve) => setTimeout(resolve, 450));
@@ -1260,6 +1326,21 @@
 					return false;
 				}
 				return runCompactVhdx(true);
+			}
+
+			if (
+				normalized.code === 'VHDX_ALREADY_SPARSE' ||
+				normalized.code === 'VHDX_ELEVATION_CANCELLED'
+			) {
+				navStore.pushToast({
+					tone: 'info',
+					title:
+						normalized.code === 'VHDX_ALREADY_SPARSE'
+							? 'Nothing to compact'
+							: 'VHDX compaction cancelled',
+					detail: normalized.message
+				});
+				return false;
 			}
 
 			navStore.pushToast({
@@ -1854,6 +1935,32 @@
 						{configuringContext ? 'Configuring...' : 'Configure docker context keel'}
 					</button>
 				</div>
+
+				{#if enginePackages}
+					<div class="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
+						<div>
+							<div class="font-medium">Engine Packages</div>
+							<div class="font-keel-code mt-0.5 text-[11.5px] text-[var(--k-muted)]">
+								Docker {enginePackages.docker} &middot; containerd {enginePackages.containerd}
+								&middot; runc {enginePackages.runc} &middot; Alpine {enginePackages.alpine}
+							</div>
+						</div>
+						<button
+							type="button"
+							disabled={upgradingEngine}
+							onclick={() => void handleUpgradeEnginePackages()}
+							class="k-btn {enginePackages.updateAvailable
+								? 'btn-primary'
+								: 'btn-calm'} h-8 px-3 text-[12px]"
+						>
+							{upgradingEngine
+								? 'Updating...'
+								: enginePackages.updateAvailable
+									? 'Update Engine'
+									: 'Check for Fixes'}
+						</button>
+					</div>
+				{/if}
 
 				<div class="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
 					<div>

@@ -526,3 +526,106 @@ async fn multi_statement_select_collects_multiple_result_sets_and_caps_at_max(
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
 }
+
+#[test]
+fn splits_tagged_dollar_quotes_and_keeps_parameters_and_identifiers() {
+    let stmts = split_sql_statements(
+        "CREATE FUNCTION f() RETURNS int AS $body$ BEGIN; SELECT $$x;y$$; END; $body$ LANGUAGE plpgsql; SELECT $1; SELECT a$b$c; SELECT 2;",
+    );
+    assert_eq!(stmts.len(), 4, "{stmts:?}");
+    assert!(stmts[0].ends_with("LANGUAGE plpgsql"));
+    assert_eq!(stmts[2], "SELECT a$b$c");
+}
+
+#[test]
+fn keeps_mysql_version_comments_as_statements() {
+    let stmts =
+        split_sql_statements("/*!40014 SET FOREIGN_KEY_CHECKS=0 */; /* plain */; SELECT 1;");
+    assert_eq!(
+        stmts,
+        vec!["/*!40014 SET FOREIGN_KEY_CHECKS=0 */", "SELECT 1"]
+    );
+    assert!(detect_destructive_sql("/*!50000 DROP TABLE users */;").is_some());
+}
+
+#[test]
+fn detects_data_loss_hidden_in_ctes_and_alter_table() {
+    let kind = |sql: &str| detect_destructive_sql(sql).map(|warning| warning.kind);
+
+    assert_eq!(
+        kind("WITH gone AS (DELETE FROM users RETURNING *) SELECT count(*) FROM gone WHERE true"),
+        Some(DestructiveSqlKind::UnfilteredDelete)
+    );
+    assert_eq!(
+        kind("WITH a AS (SELECT 1 WHERE true), b AS (UPDATE users SET x = 1 RETURNING *) SELECT * FROM b"),
+        Some(DestructiveSqlKind::UnfilteredUpdate)
+    );
+    assert_eq!(
+        kind("EXPLAIN (ANALYZE) DELETE FROM users"),
+        Some(DestructiveSqlKind::UnfilteredDelete)
+    );
+    for sql in [
+        "ALTER TABLE users DROP COLUMN email",
+        "ALTER TABLE users DROP email",
+        "ALTER TABLE users DROP \"email\", ADD COLUMN x int",
+        "ALTER TABLE IF EXISTS ONLY users ADD y int, DROP COLUMN IF EXISTS z",
+    ] {
+        assert_eq!(kind(sql), Some(DestructiveSqlKind::Drop), "{sql}");
+    }
+
+    for sql in [
+        "WITH gone AS (DELETE FROM users WHERE id = 1 RETURNING *) SELECT * FROM gone",
+        "WITH a AS (SELECT id FROM t FOR UPDATE) SELECT * FROM a",
+        "EXPLAIN DELETE FROM users",
+        "ALTER TABLE users ALTER COLUMN email DROP NOT NULL",
+        "ALTER TABLE users DROP CONSTRAINT users_pkey",
+        "ALTER TABLE users ALTER email DROP DEFAULT",
+        "ALTER TABLE users ADD COLUMN age int",
+        "SELECT $q$ DROP TABLE users $q$",
+    ] {
+        assert_eq!(kind(sql), None, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn closing_a_tab_rolls_back_its_open_transaction() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = std::env::temp_dir().join(format!("keel-tab-tx-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir)?;
+    let db_file = temp_dir.join("tx.sqlite");
+    std::fs::write(&db_file, b"")?;
+    let manager = DatabaseManager::new(temp_dir.to_string_lossy().into_owned());
+    let profile = manager
+        .save_manual_connection(ManualConnectionInput {
+            id: None,
+            name: "tx".to_string(),
+            engine: DbEngine::Sqlite,
+            host: String::new(),
+            port: 0,
+            database: db_file.to_string_lossy().into_owned(),
+            username: String::new(),
+            password: None,
+            ssl_mode: crate::contracts::SslMode::Disable,
+            ca_cert_path: None,
+        })
+        .await?;
+    manager.connect(&profile.id).await?;
+
+    let setup = req("a", &profile.id, None, "CREATE TABLE t (id INTEGER)");
+    assert!(execute_sql_in_tab(&manager, setup).await?.error.is_none());
+    let open = req("a", &profile.id, None, "BEGIN; INSERT INTO t VALUES (1)");
+    assert!(execute_sql_in_tab(&manager, open).await?.error.is_none());
+    manager.sql_sessions.close_tab("a").await;
+
+    // A leaked transaction would keep the write lock and leave the row visible to the next tab
+    // that is handed the same connection.
+    let write = req("b", &profile.id, None, "INSERT INTO t VALUES (2)");
+    let written = execute_sql_in_tab(&manager, write).await?;
+    assert_eq!(written.error, None);
+    let read = req("b", &profile.id, None, "SELECT id FROM t");
+    let rows = execute_sql_in_tab(&manager, read).await?;
+    assert_eq!(rows.rows, vec![vec![DbCellValue::Int(2)]]);
+
+    manager.disconnect(&profile.id).await?;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}

@@ -1,6 +1,5 @@
-use crate::contracts::ContainerState;
 use crate::docker::{
-    self, active_named_pipe_connections, is_named_pipe_sleeping, is_named_pipe_waking,
+    self, external_named_pipe_connections, is_named_pipe_sleeping, is_named_pipe_waking,
 };
 use crate::state::AppState;
 use std::sync::Mutex;
@@ -16,9 +15,13 @@ pub const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EngineActivitySnapshot {
     pub engine_online: bool,
+    /// Containers holding a live process: running, paused or restarting.
     pub running_containers: u32,
-    pub active_pipe_connections: usize,
+    /// Named Pipe clients other than Keel itself (its own `/events` stream is always open).
+    pub external_pipe_connections: usize,
     pub active_builds: usize,
+    /// Long-running engine work Keel itself is doing (pulls, pushes, imports, prunes, compose).
+    pub active_engine_tasks: usize,
     pub waking_in_flight: bool,
 }
 
@@ -26,8 +29,9 @@ impl EngineActivitySnapshot {
     /// Returns `true` when any container, build, Named Pipe client, or in-flight wake is active.
     pub fn is_busy(self) -> bool {
         self.running_containers > 0
-            || self.active_pipe_connections > 0
+            || self.external_pipe_connections > 0
             || self.active_builds > 0
+            || self.active_engine_tasks > 0
             || self.waking_in_flight
     }
 }
@@ -233,6 +237,7 @@ async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
     }
 
     let active_builds = state.active_builds_count();
+    let active_engine_tasks = state.active_engine_tasks_count();
 
     let running_containers = match tokio::time::timeout(
         Duration::from_secs(2),
@@ -240,19 +245,16 @@ async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
     )
     .await
     {
-        Ok(Ok(list)) => u32::try_from(
-            list.iter()
-                .filter(|c| c.state == ContainerState::Running)
-                .count(),
-        )
-        .unwrap_or(u32::MAX),
+        // `all=false` lists every container with a live process, paused and restarting included.
+        Ok(Ok(list)) => u32::try_from(list.len()).unwrap_or(u32::MAX),
         // Conservative on probe error: assume busy so we never kill an active engine.
         Ok(Err(_)) | Err(_) => {
             return EngineActivitySnapshot {
                 engine_online: true,
                 running_containers: 1,
-                active_pipe_connections: active_named_pipe_connections(),
+                external_pipe_connections: external_named_pipe_connections(),
                 active_builds,
+                active_engine_tasks,
                 waking_in_flight,
             }
         }
@@ -261,8 +263,9 @@ async fn sample_engine_activity(state: &AppState) -> EngineActivitySnapshot {
     EngineActivitySnapshot {
         engine_online: true,
         running_containers,
-        active_pipe_connections: active_named_pipe_connections(),
+        external_pipe_connections: external_named_pipe_connections(),
         active_builds,
+        active_engine_tasks,
         waking_in_flight,
     }
 }
@@ -279,8 +282,9 @@ mod tests {
         let idle_online = EngineActivitySnapshot {
             engine_online: true,
             running_containers: 0,
-            active_pipe_connections: 0,
+            external_pipe_connections: 0,
             active_builds: 0,
+            active_engine_tasks: 0,
             waking_in_flight: false,
         };
         assert_eq!(
@@ -302,8 +306,9 @@ mod tests {
         let idle = EngineActivitySnapshot {
             engine_online: true,
             running_containers: 0,
-            active_pipe_connections: 0,
+            external_pipe_connections: 0,
             active_builds: 0,
+            active_engine_tasks: 0,
             waking_in_flight: false,
         };
 
@@ -324,7 +329,7 @@ mod tests {
 
         // Active Named Pipe client (e.g. docker exec / build) -> must reset
         let with_pipe = EngineActivitySnapshot {
-            active_pipe_connections: 1,
+            external_pipe_connections: 1,
             ..idle
         };
         assert_eq!(
@@ -339,6 +344,16 @@ mod tests {
         };
         assert_eq!(
             tracker.evaluate(t0 + Duration::from_secs(360), Some(5), with_build),
+            IdleDecision::ActiveReset
+        );
+
+        // Keel pulling an image itself -> must reset
+        let with_task = EngineActivitySnapshot {
+            active_engine_tasks: 1,
+            ..idle
+        };
+        assert_eq!(
+            tracker.evaluate(t0 + Duration::from_secs(380), Some(5), with_task),
             IdleDecision::ActiveReset
         );
 

@@ -1,4 +1,5 @@
 use crate::contracts::{DockerDaemonConfig, KeelError, KeelResult};
+use crate::docker::wsl_bridge::restart_dockerd;
 use crate::state::KEEL_WSL_DISTRO;
 use crate::wsl::{decode_windows_output, CREATE_NO_WINDOW};
 use serde::{Deserialize, Serialize};
@@ -21,9 +22,6 @@ const MAX_MIRROR_URL_LEN: usize = 512;
 
 /// Timeout for WSL file read/write commands.
 const WSL_IO_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Timeout for `dockerd` reload/restart inside `keel-wsl`.
-const DAEMON_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DAEMON_JSON_PATH: &str = "/etc/docker/daemon.json";
 const DAEMON_JSON_TMP_PATH: &str = "/etc/docker/daemon.json.keel.tmp";
@@ -809,6 +807,7 @@ pub async fn update_daemon_config(
     }
 
     write_wsl_file_via_stdin(DAEMON_JSON_TMP_PATH, merged.as_bytes()).await?;
+    validate_daemon_json(DAEMON_JSON_TMP_PATH).await?;
     let (mv_ok, _, mv_err) = run_wsl_command(
         &["mv", DAEMON_JSON_TMP_PATH, DAEMON_JSON_PATH],
         WSL_IO_TIMEOUT,
@@ -895,36 +894,37 @@ pub async fn delete_custom_ca_cert(raw_host: &str) -> KeelResult<DockerDaemonCon
     read_daemon_config().await
 }
 
-/// Reloads or restarts `dockerd` inside `keel-wsl` without shell interpolation.
+/// Restarts `dockerd` inside `keel-wsl` and waits until it accepts connections again.
 pub async fn restart_docker_daemon() -> KeelResult<()> {
-    let attempts: &[&[&str]] = &[
-        &["rc-service", "docker", "restart"],
-        &["service", "docker", "restart"],
-        &["killall", "-HUP", "dockerd"],
-    ];
+    restart_dockerd(KEEL_WSL_DISTRO).await.map_err(|err| {
+        KeelError::with_detail(
+            "DAEMON_RESTART_FAILED",
+            "Saved daemon.json, but dockerd did not come back up in keel-wsl. Check the settings you just changed, then restart the engine.",
+            err.detail.unwrap_or(err.message),
+        )
+    })
+}
 
-    let mut last_err = String::new();
-    for args in attempts {
-        match run_wsl_command(args, DAEMON_RESTART_TIMEOUT).await {
-            Ok((true, _, _)) => {
-                info!(command = ?args, "Reloaded/restarted dockerd inside keel-wsl");
-                return Ok(());
-            }
-            Ok((false, _, stderr)) => {
-                if !stderr.trim().is_empty() {
-                    last_err = stderr.trim().to_string();
-                }
-            }
-            Err(err) => {
-                last_err = err.to_string();
-            }
-        }
+/// Asks `dockerd` itself whether the pending config is valid, before it replaces the live one.
+async fn validate_daemon_json(remote_path: &str) -> KeelResult<()> {
+    let (ok, stdout, stderr) = run_wsl_command(
+        &["dockerd", "--validate", "--config-file", remote_path],
+        WSL_IO_TIMEOUT,
+    )
+    .await?;
+    if ok {
+        return Ok(());
     }
-
+    let _ = run_wsl_command(&["rm", "-f", remote_path], WSL_IO_TIMEOUT).await;
+    let reason = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
     Err(KeelError::with_detail(
-        "DAEMON_RESTART_FAILED",
-        "Saved daemon.json, but could not automatically restart dockerd in keel-wsl. Restart the engine from Settings.",
-        last_err,
+        "DAEMON_CONFIG_INVALID",
+        "dockerd rejected the new configuration; the current daemon.json was left unchanged",
+        reason.trim().to_string(),
     ))
 }
 

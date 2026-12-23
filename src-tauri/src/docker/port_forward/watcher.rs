@@ -120,6 +120,8 @@ impl ContainerPortForwarder {
             }
 
             registry.teardown_all().await;
+            // Mark this slot as finished so the next `start()` does not mistake it for a live one.
+            token.cancel();
         });
     }
 

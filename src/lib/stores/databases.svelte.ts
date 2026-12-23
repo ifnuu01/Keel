@@ -125,6 +125,8 @@ export function isIntegerColumn(col: DbColumnDef): boolean {
 	const dt = col.dataType.toLowerCase();
 	return (
 		!isBooleanColumn(col) &&
+		!dt.includes('point') &&
+		!dt.includes('interval') &&
 		(dt.includes('int') || dt === 'serial' || dt === 'bigserial' || dt === 'smallserial')
 	);
 }
@@ -228,19 +230,14 @@ function coerceCellForColumn(col: DbColumnDef, raw: DbCellValue): DbCellValue {
 		const lower = String(raw).trim().toLowerCase();
 		return lower === 'true' || lower === '1' || lower === 't' || lower === 'yes';
 	}
-	if (isIntegerColumn(col)) {
-		if (typeof raw === 'number') return Math.trunc(raw);
-		const trimmed = String(raw).trim();
-		if (trimmed === '') return col.nullable ? null : 0;
-		const parsed = Number.parseInt(trimmed, 10);
-		return Number.isNaN(parsed) ? raw : parsed;
-	}
-	if (isFloatColumn(col)) {
+	if (isIntegerColumn(col) || isFloatColumn(col)) {
 		if (typeof raw === 'number') return raw;
 		const trimmed = String(raw).trim();
 		if (trimmed === '') return col.nullable ? null : 0;
-		const parsed = Number.parseFloat(trimmed);
-		return Number.isNaN(parsed) ? raw : parsed;
+		// Only values JavaScript holds exactly become numbers. Large BIGINTs and decimals such as
+		// 12.30 stay text, and invalid input reaches the database so it can reject it.
+		const parsed = Number(trimmed);
+		return Number.isFinite(parsed) && String(parsed) === trimmed ? parsed : trimmed;
 	}
 	return typeof raw === 'string' ? raw : String(raw);
 }
@@ -1599,13 +1596,17 @@ class DatabasesStore {
 
 		this.savingRow = true;
 		try {
-			await keelClient.dbUpdateRow({
+			const affected = await keelClient.dbUpdateRow({
 				connectionId: this.selectedConnectionId,
 				schema: this.selectedTable.schema,
 				table: this.selectedTable.name,
 				primaryKeys,
 				updates
 			});
+			if (affected === 0) {
+				await this.reportRowGone('No row was updated');
+				return;
+			}
 			navStore.pushToast({
 				tone: 'success',
 				title: 'Row saved',
@@ -1618,6 +1619,16 @@ class DatabasesStore {
 		} finally {
 			this.savingRow = false;
 		}
+	}
+
+	/** The row was deleted or its key changed since it was loaded: say so instead of "saved". */
+	private async reportRowGone(title: string): Promise<void> {
+		navStore.pushToast({
+			tone: 'warning',
+			title,
+			detail: 'The row no longer exists with this key. The table was reloaded.'
+		});
+		await this.loadRows();
 	}
 
 	async deleteSelectedRow(): Promise<void> {
@@ -1660,13 +1671,17 @@ class DatabasesStore {
 
 		this.deletingRow = true;
 		try {
-			await keelClient.dbDeleteRow({
+			const affected = await keelClient.dbDeleteRow({
 				connectionId: this.selectedConnectionId,
 				schema: this.selectedTable.schema,
 				table: this.selectedTable.name,
 				primaryKeys
 			});
 			this.resetInspector();
+			if (affected === 0) {
+				await this.reportRowGone('No row was deleted');
+				return;
+			}
 			navStore.pushToast({
 				tone: 'success',
 				title: 'Row deleted',

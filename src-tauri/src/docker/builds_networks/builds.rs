@@ -1368,7 +1368,9 @@ mod path_guard_tests {
             r#"process "/bin/sh -c npm run build" did not complete successfully: exit code: 134"#
         ));
         assert!(is_oom_build_error("exit code: 137"));
-        assert!(is_oom_build_error("FATAL ERROR: JavaScript heap out of memory"));
+        assert!(is_oom_build_error(
+            "FATAL ERROR: JavaScript heap out of memory"
+        ));
         assert!(!is_oom_build_error("Dockerfile not found"));
     }
 

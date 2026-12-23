@@ -196,6 +196,11 @@ export interface DockerDeltaEvent {
 	timestamp: number;
 }
 
+/** Sent after the event stream (re)connects: anything may have changed while nobody listened. */
+export function isEngineResync(event: DockerDeltaEvent): boolean {
+	return event.entityType === 'daemon' && event.action === 'keel_resync';
+}
+
 // ============================================================================
 // Telemetry Snapshot
 // ============================================================================
@@ -274,6 +279,14 @@ export interface VhdxCompactResult {
 	afterBytes: number;
 	reclaimedBytes: number;
 	durationMs: number;
+}
+
+export interface EnginePackageVersions {
+	alpine: string;
+	docker: string;
+	containerd: string;
+	runc: string;
+	updateAvailable: boolean;
 }
 
 export interface DockerDaemonConfig {

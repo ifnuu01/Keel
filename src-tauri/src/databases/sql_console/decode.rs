@@ -246,7 +246,7 @@ pub fn decode_mysql_row_cells(row: &MySqlRow) -> Vec<DbCellValue> {
     cells
 }
 
-fn decode_mysql_cell(row: &MySqlRow, idx: usize, col: &MySqlColumn) -> DbCellValue {
+pub(crate) fn decode_mysql_cell(row: &MySqlRow, idx: usize, col: &MySqlColumn) -> DbCellValue {
     let type_name = col.type_info().name();
     match row.try_get_raw(idx) {
         Ok(raw) if raw.is_null() => return DbCellValue::Null,

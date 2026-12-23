@@ -6,7 +6,8 @@ use super::{
 use crate::contracts::{KeelError, KeelResult};
 use crate::databases::schema_crud::ActiveDbPool;
 use crate::databases::sql_console::{
-    resolve_pool_for_tab, ProgressThrottle, MAX_SINGLE_STATEMENT_BYTES,
+    dollar_tag_at, extract_sql_words_with_depth, resolve_pool_for_tab, ProgressThrottle,
+    MAX_SINGLE_STATEMENT_BYTES,
 };
 use crate::databases::DatabaseManager;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
+
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Request payload for streaming a `.sql` file in batches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +42,32 @@ pub struct StreamingSqlSplitter {
     buf: String,
     state: LexState,
     first_chunk: bool,
+    dialect: DumpDialect,
+    /// Backslash escapes apply to the string literal being read.
+    backslash_escapes: bool,
+    dollar_tag: String,
+    delimiter: String,
+}
+
+/// Lexical rules that differ between the dumps Keel imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DumpDialect {
+    #[default]
+    Generic,
+    Postgres,
+    Mysql,
+    Sqlite,
+}
+
+impl DumpDialect {
+    fn for_pool(pool: &ActiveDbPool) -> Self {
+        match pool {
+            ActiveDbPool::Postgres(_) => Self::Postgres,
+            ActiveDbPool::Mysql(_) => Self::Mysql,
+            ActiveDbPool::Sqlite(_) | ActiveDbPool::Libsql(_) => Self::Sqlite,
+            ActiveDbPool::Redis(_) | ActiveDbPool::Mongodb(_) => Self::Generic,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,9 +84,60 @@ enum LexState {
 impl StreamingSqlSplitter {
     pub fn new() -> Self {
         Self {
-            buf: String::new(),
-            state: LexState::Normal,
             first_chunk: true,
+            delimiter: ";".to_string(),
+            ..Self::default()
+        }
+    }
+
+    fn with_dialect(dialect: DumpDialect) -> Self {
+        Self {
+            dialect,
+            ..Self::new()
+        }
+    }
+
+    /// Handles lines meant for the `psql`/`mysql` client and not for the server.
+    fn consume_client_command(&mut self, line: &str) -> bool {
+        if self.state != LexState::Normal || self.has_executable_sql(&self.buf) {
+            return false;
+        }
+        match self.dialect {
+            // Recent pg_dump releases wrap the dump in `\restrict <token>` / `\unrestrict <token>`.
+            DumpDialect::Postgres => {
+                line.starts_with("\\restrict ") || line.starts_with("\\unrestrict ")
+            }
+            DumpDialect::Mysql => {
+                let mut words = line.split_whitespace();
+                let is_delimiter = words
+                    .next()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("DELIMITER"));
+                let Some(delimiter) = words.next().filter(|_| is_delimiter) else {
+                    return false;
+                };
+                self.delimiter = delimiter.to_string();
+                true
+            }
+            DumpDialect::Generic | DumpDialect::Sqlite => false,
+        }
+    }
+
+    fn has_executable_sql(&self, sql: &str) -> bool {
+        has_non_comment_sql(sql, self.dialect == DumpDialect::Mysql)
+    }
+
+    fn string_has_backslash_escapes(&self) -> bool {
+        match self.dialect {
+            DumpDialect::Generic | DumpDialect::Mysql => true,
+            DumpDialect::Sqlite => false,
+            // Standard-conforming strings, except `E'...'`.
+            DumpDialect::Postgres => {
+                let mut tail = self.buf.chars().rev();
+                matches!(tail.next(), Some('e' | 'E'))
+                    && !tail
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            }
         }
     }
 
@@ -69,6 +149,10 @@ impl StreamingSqlSplitter {
         } else {
             raw_line
         };
+
+        if self.consume_client_command(line) {
+            return Ok(());
+        }
 
         let bytes = line.as_bytes();
         let len = bytes.len();
@@ -90,13 +174,17 @@ impl StreamingSqlSplitter {
                         i += 2;
                         continue;
                     }
-                    if b == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
-                        self.buf.push_str("$$");
-                        self.state = LexState::DollarQuote;
-                        i += 2;
-                        continue;
+                    if matches!(self.dialect, DumpDialect::Generic | DumpDialect::Postgres) {
+                        if let Some(tag) = dollar_tag_at(line, i) {
+                            self.buf.push_str(tag);
+                            self.dollar_tag = tag.to_string();
+                            self.state = LexState::DollarQuote;
+                            i += tag.len();
+                            continue;
+                        }
                     }
                     if b == b'\'' {
+                        self.backslash_escapes = self.string_has_backslash_escapes();
                         self.buf.push('\'');
                         self.state = LexState::SingleQuote;
                         i += 1;
@@ -114,9 +202,12 @@ impl StreamingSqlSplitter {
                         i += 1;
                         continue;
                     }
-                    if b == b';' {
+                    if line
+                        .get(i..)
+                        .is_some_and(|rest| rest.starts_with(&self.delimiter))
+                    {
                         self.flush_buffer(out);
-                        i += 1;
+                        i += self.delimiter.len();
                         continue;
                     }
                     i = push_utf8_char(&mut self.buf, line, i);
@@ -131,7 +222,7 @@ impl StreamingSqlSplitter {
                             self.state = LexState::Normal;
                             i += 1;
                         }
-                    } else if b == b'\\' && i + 1 < len {
+                    } else if self.backslash_escapes && b == b'\\' && i + 1 < len {
                         self.buf.push('\\');
                         i = push_utf8_char(&mut self.buf, line, i + 1);
                     } else {
@@ -176,10 +267,13 @@ impl StreamingSqlSplitter {
                     }
                 }
                 LexState::DollarQuote => {
-                    if b == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
-                        self.buf.push_str("$$");
+                    if line
+                        .get(i..)
+                        .is_some_and(|rest| rest.starts_with(&self.dollar_tag))
+                    {
+                        self.buf.push_str(&self.dollar_tag);
                         self.state = LexState::Normal;
-                        i += 2;
+                        i += self.dollar_tag.len();
                     } else {
                         i = push_utf8_char(&mut self.buf, line, i);
                     }
@@ -207,7 +301,7 @@ impl StreamingSqlSplitter {
 
     fn flush_buffer(&mut self, out: &mut Vec<String>) {
         let trimmed = self.buf.trim();
-        if !trimmed.is_empty() && has_non_comment_sql(trimmed) {
+        if !trimmed.is_empty() && self.has_executable_sql(trimmed) {
             out.push(trimmed.to_string());
         }
         self.buf.clear();
@@ -223,7 +317,9 @@ fn push_utf8_char(dst: &mut String, src: &str, byte_idx: usize) -> usize {
     }
 }
 
-fn has_non_comment_sql(mut s: &str) -> bool {
+/// `version_comments_run`: MySQL executes the body of `/*!40014 ... */`, which is how `mysqldump`
+/// turns foreign key checks off and creates views and triggers.
+fn has_non_comment_sql(mut s: &str, version_comments_run: bool) -> bool {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("--") {
@@ -232,6 +328,9 @@ fn has_non_comment_sql(mut s: &str) -> bool {
                 None => return false,
             }
             continue;
+        }
+        if version_comments_run && (s.starts_with("/*!") || s.starts_with("/*M!")) {
+            return true;
         }
         if let Some(rest) = s.strip_prefix("/*") {
             match rest.find("*/") {
@@ -284,7 +383,19 @@ enum SqlConn {
 }
 
 impl SqlConn {
+    /// Dumps change session settings (`search_path`, `FOREIGN_KEY_CHECKS`), so server connections
+    /// are closed after the import and never handed back to the pool.
     async fn acquire(pool: &ActiveDbPool) -> KeelResult<Self> {
+        let mut conn = Self::acquire_from_pool(pool).await?;
+        match &mut conn {
+            Self::Postgres(c) => c.close_on_drop(),
+            Self::Mysql(c) => c.close_on_drop(),
+            Self::Sqlite(_) | Self::Libsql(_) => {}
+        }
+        Ok(conn)
+    }
+
+    async fn acquire_from_pool(pool: &ActiveDbPool) -> KeelResult<Self> {
         match pool {
             ActiveDbPool::Postgres(pg) => pg.acquire().await.map(Self::Postgres).map_err(|err| {
                 KeelError::with_detail(
@@ -321,8 +432,8 @@ impl SqlConn {
                 .execute(&mut **c)
                 .await
                 .map(|r| r.rows_affected()),
-            Self::Mysql(c) => sqlx::query(sql)
-                .execute(&mut **c)
+            // Text protocol: LOCK TABLES, CREATE TRIGGER and others cannot be prepared.
+            Self::Mysql(c) => sqlx::Executor::execute(&mut **c, sql)
                 .await
                 .map(|r| r.rows_affected()),
             Self::Sqlite(c) => sqlx::query(sql)
@@ -342,6 +453,89 @@ impl SqlConn {
             }
         };
         res.map_err(|err| err.to_string())
+    }
+}
+
+/// True for `COPY ... FROM stdin`, whose rows follow the statement in the dump itself.
+fn is_copy_from_stdin(stmt: &str) -> bool {
+    let words = extract_sql_words_with_depth(stmt);
+    let mut top_level = words
+        .iter()
+        .filter(|(_, depth)| *depth == 0)
+        .map(|(word, _)| word.as_str());
+    top_level.next() == Some("COPY")
+        && top_level
+            .skip_while(|word| *word != "FROM")
+            .nth(1)
+            .is_some_and(|word| word == "STDIN")
+}
+
+/// Streams the rows after a `COPY ... FROM stdin` statement up to the `\.` line.
+async fn run_copy_from_stdin<R: AsyncBufRead + Unpin>(
+    conn: &mut SqlConn,
+    copy_sql: &str,
+    reader: &mut R,
+    stmt_idx: u64,
+    timeout: Duration,
+    cancel_token: &CancellationToken,
+) -> SqlBatchStep {
+    let failed = |message: String| SqlBatchStep::Err { stmt_idx, message };
+    let SqlConn::Postgres(pg) = conn else {
+        return failed("COPY ... FROM stdin is only supported on PostgreSQL.".to_string());
+    };
+    let mut copy_in = match pg.copy_in_raw(copy_sql).await {
+        Ok(copy_in) => copy_in,
+        Err(err) => return failed(err.to_string()),
+    };
+
+    let mut chunk = String::with_capacity(COPY_CHUNK_BYTES * 2);
+    let mut at_end = false;
+    while !at_end {
+        let line_start = chunk.len();
+        match reader.read_line(&mut chunk).await {
+            Ok(0) => at_end = true,
+            Ok(_) => {
+                let line = chunk.get(line_start..).unwrap_or("");
+                if line.trim_end_matches(['\r', '\n']) == "\\." {
+                    chunk.truncate(line_start);
+                    at_end = true;
+                }
+            }
+            Err(err) => {
+                let _ = copy_in.abort("failed reading the SQL file").await;
+                return failed(format!("Failed reading SQL file: {err}"));
+            }
+        }
+        if chunk.is_empty() || (!at_end && chunk.len() < COPY_CHUNK_BYTES) {
+            continue;
+        }
+
+        let sent = tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => None,
+            res = tokio::time::timeout(timeout, copy_in.send(chunk.as_bytes())) => Some(res),
+        };
+        match sent {
+            Some(Ok(Ok(_))) => chunk.clear(),
+            None => {
+                let _ = copy_in.abort("cancelled by user").await;
+                return SqlBatchStep::Cancelled;
+            }
+            Some(Ok(Err(err))) => {
+                let _ = copy_in.abort("send failed").await;
+                return failed(err.to_string());
+            }
+            Some(Err(_)) => {
+                let _ = copy_in.abort("timed out").await;
+                return failed(format!("COPY timed out after {}s.", timeout.as_secs()));
+            }
+        }
+    }
+
+    match tokio::time::timeout(timeout, copy_in.finish()).await {
+        Ok(Ok(_)) => SqlBatchStep::Ok(1),
+        Ok(Err(err)) => failed(err.to_string()),
+        Err(_) => failed(format!("COPY timed out after {}s.", timeout.as_secs())),
     }
 }
 
@@ -367,7 +561,8 @@ pub async fn import_sql_reader_on_pool<R: AsyncBufRead + Unpin>(
         )
     })?;
 
-    let mut splitter = StreamingSqlSplitter::new();
+    let dialect = DumpDialect::for_pool(pool);
+    let mut splitter = StreamingSqlSplitter::with_dialect(dialect);
     let mut line = String::new();
     let mut pending: Vec<String> = Vec::with_capacity(batch_size);
     let mut done: u64 = 0;
@@ -390,7 +585,8 @@ pub async fn import_sql_reader_on_pool<R: AsyncBufRead + Unpin>(
             ));
         }
 
-        while !eof && pending.len() < batch_size {
+        let mut copy_stmt: Option<String> = None;
+        while !eof && pending.len() < batch_size && copy_stmt.is_none() {
             line.clear();
             let read_res = reader.read_line(&mut line).await;
             match read_res {
@@ -412,6 +608,9 @@ pub async fn import_sql_reader_on_pool<R: AsyncBufRead + Unpin>(
                             false,
                         ));
                     }
+                    if dialect == DumpDialect::Postgres {
+                        copy_stmt = pending.pop_if(|stmt| is_copy_from_stdin(stmt));
+                    }
                 }
                 Err(err) => {
                     let rolled_back = conn.exec("ROLLBACK").await.is_ok();
@@ -429,12 +628,29 @@ pub async fn import_sql_reader_on_pool<R: AsyncBufRead + Unpin>(
             }
         }
 
-        if pending.is_empty() {
+        if pending.is_empty() && copy_stmt.is_none() {
             break;
         }
 
         let batch = std::mem::take(&mut pending);
-        let step = run_sql_batch(&mut conn, &batch, done, timeout, cancel_token).await;
+        let mut step = run_sql_batch(&mut conn, &batch, done, timeout, cancel_token).await;
+        if let (SqlBatchStep::Ok(count), Some(copy_sql)) = (&step, &copy_stmt) {
+            let count = *count;
+            let stmt_idx = done.saturating_add(count).saturating_add(1);
+            step = match run_copy_from_stdin(
+                &mut conn,
+                copy_sql,
+                &mut reader,
+                stmt_idx,
+                timeout,
+                cancel_token,
+            )
+            .await
+            {
+                SqlBatchStep::Ok(copied) => SqlBatchStep::Ok(count.saturating_add(copied)),
+                other => other,
+            };
+        }
         match step {
             SqlBatchStep::Ok(count) => {
                 done = done.saturating_add(count);
@@ -599,5 +815,58 @@ fn sql_failed(
         cancelled,
         failed_row,
         error: Some(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(dialect: DumpDialect, sql: &str) -> Vec<String> {
+        let mut splitter = StreamingSqlSplitter::with_dialect(dialect);
+        let mut out = Vec::new();
+        for line in sql.split_inclusive('\n') {
+            splitter.push_line(line, &mut out).expect("line");
+        }
+        splitter.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn mysql_dump_runs_version_comments_and_custom_delimiters() {
+        let dump = "-- MySQL dump\n/*!40014 SET FOREIGN_KEY_CHECKS=0 */;\n/* note */;\nDELIMITER ;;\n/*!50003 CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.x = 1; END */;;\nDELIMITER ;\nINSERT INTO a VALUES ('it\\'s; ok');\n";
+        let stmts = split(DumpDialect::Mysql, dump);
+        assert_eq!(stmts.len(), 3, "{stmts:?}");
+        assert!(stmts[0].ends_with("/*!40014 SET FOREIGN_KEY_CHECKS=0 */"));
+        assert!(stmts[1].ends_with("END */"));
+        assert!(stmts[2].starts_with("INSERT INTO a"));
+
+        assert_eq!(
+            split(DumpDialect::Postgres, "/*!40014 SET x=0 */;\nSELECT 1;\n"),
+            vec!["SELECT 1"]
+        );
+    }
+
+    #[test]
+    fn postgres_dump_handles_tagged_quotes_backslashes_and_client_commands() {
+        let dump = "--\n-- PostgreSQL database dump\n--\n\n\\restrict abc\n\nCREATE FUNCTION f() RETURNS int AS $_$\nBEGIN\n  RETURN 1; -- $$ ; \nEND;\n$_$ LANGUAGE plpgsql;\nINSERT INTO p VALUES ('C:\\');\nINSERT INTO p VALUES (E'a\\';b');\n\\unrestrict abc\n";
+        let stmts = split(DumpDialect::Postgres, dump);
+        assert_eq!(stmts.len(), 3, "{stmts:?}");
+        assert!(stmts[0].ends_with("LANGUAGE plpgsql"));
+        assert_eq!(stmts[1], "INSERT INTO p VALUES ('C:\\')");
+        assert_eq!(stmts[2], "INSERT INTO p VALUES (E'a\\';b')");
+    }
+
+    #[test]
+    fn recognises_copy_from_stdin_only() {
+        assert!(is_copy_from_stdin(
+            "-- Data for Name: t\nCOPY public.t (id, \"from\") FROM stdin"
+        ));
+        assert!(is_copy_from_stdin("COPY t FROM STDIN WITH (FORMAT csv)"));
+        assert!(!is_copy_from_stdin("COPY t FROM '/tmp/x.csv'"));
+        assert!(!is_copy_from_stdin("COPY t TO stdout"));
+        assert!(!is_copy_from_stdin(
+            "INSERT INTO t VALUES ('COPY t FROM stdin')"
+        ));
     }
 }

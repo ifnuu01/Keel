@@ -97,7 +97,7 @@ function Cleanup-KeelTestContainers {
     $ids = @(docker ps -aq --filter "label=keel-test=true" 2>$null | Where-Object { $_ -and $_.Trim() -ne "" })
     if ($ids.Count -gt 0) {
         Write-Host "Cleaning up existing keel-test containers ($($ids.Count))..."
-        & docker rm -f @ids | Out-Null
+        & docker rm -f -v @ids | Out-Null
     }
 }
 

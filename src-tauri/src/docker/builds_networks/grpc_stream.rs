@@ -110,8 +110,10 @@ impl GrpcFrameDecoder {
                 "compressed gRPC messages are not supported".to_string(),
             ));
         }
-        let len = usize::try_from(u32::from_be_bytes([header[1], header[2], header[3], header[4]]))
-            .unwrap_or(usize::MAX);
+        let len = usize::try_from(u32::from_be_bytes([
+            header[1], header[2], header[3], header[4],
+        ]))
+        .unwrap_or(usize::MAX);
         if len > MAX_GRPC_MESSAGE_BYTES {
             return Err(GrpcError::Protocol(format!(
                 "gRPC message of {len} bytes exceeds the {MAX_GRPC_MESSAGE_BYTES}-byte safety cap"
@@ -324,7 +326,9 @@ pub(super) fn parse_upgrade_status(head: &[u8]) -> Result<(), GrpcError> {
 
 /// Reads the upgrade response head byte-by-byte so no HTTP/2 byte that follows `\r\n\r\n`
 /// (the server SETTINGS frame) is swallowed before the h2 handshake takes over the stream.
-async fn read_upgrade_head<R: AsyncRead + Unpin + ?Sized>(io: &mut R) -> Result<Vec<u8>, GrpcError> {
+async fn read_upgrade_head<R: AsyncRead + Unpin + ?Sized>(
+    io: &mut R,
+) -> Result<Vec<u8>, GrpcError> {
     let mut head = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     loop {
@@ -485,7 +489,9 @@ impl ConnectGate {
 pub(super) fn next_failure_count(previous: u32, outcome: SessionOutcome) -> u32 {
     match outcome {
         SessionOutcome::Cancelled => previous,
-        SessionOutcome::Ended { received_events: true } => 0,
+        SessionOutcome::Ended {
+            received_events: true,
+        } => 0,
         SessionOutcome::Ended {
             received_events: false,
         }
@@ -552,7 +558,12 @@ pub fn spawn_buildkit_history_watcher(
     });
 }
 
-async fn run_watcher(app: AppHandle, active_pipe: String, generation: u64, cancel: CancellationToken) {
+async fn run_watcher(
+    app: AppHandle,
+    active_pipe: String,
+    generation: u64,
+    cancel: CancellationToken,
+) {
     let Some(endpoint) = resolve_grpc_endpoint(&active_pipe) else {
         debug!(endpoint = %active_pipe, "No raw transport for BuildKit /grpc; using history.db fallback");
         return;
@@ -577,7 +588,12 @@ async fn run_watcher(app: AppHandle, active_pipe: String, generation: u64, cance
         }
         failures = next_failure_count(failures, outcome);
         let delay = RECONNECT_BACKOFF.delay_for_attempt(failures.max(1));
-        debug!(?outcome, failures, delay_ms = delay.as_millis() as u64, "BuildKit history stream ended; backing off");
+        debug!(
+            ?outcome,
+            failures,
+            delay_ms = delay.as_millis() as u64,
+            "BuildKit history stream ended; backing off"
+        );
         tokio::select! {
             () = cancel.cancelled() => break,
             () = tokio::time::sleep(delay) => {}
@@ -688,7 +704,12 @@ fn handle_history_event(
             };
             if record.status != BuildStatus::Running {
                 let handle = status_tasks.remove(&build_id);
-                tokio::spawn(finalize_cli_build(app.clone(), build_id, Some(record), handle));
+                tokio::spawn(finalize_cli_build(
+                    app.clone(),
+                    build_id,
+                    Some(record),
+                    handle,
+                ));
                 return;
             }
             if status_tasks.contains_key(&build_id) || !state.register_live_cli_build(record) {
@@ -701,12 +722,23 @@ fn handle_history_event(
                 build_id.clone(),
                 token.clone(),
             ));
-            status_tasks.insert(build_id.clone(), StatusTaskHandle { cancel: token, join });
+            status_tasks.insert(
+                build_id.clone(),
+                StatusTaskHandle {
+                    cancel: token,
+                    join,
+                },
+            );
             emit_active_builds_changed(app, "started", Some(build_id), Some("cli"), None);
         }
         HistoryEventKind::Complete => {
             let handle = status_tasks.remove(&build_id);
-            tokio::spawn(finalize_cli_build(app.clone(), build_id, event.record, handle));
+            tokio::spawn(finalize_cli_build(
+                app.clone(),
+                build_id,
+                event.record,
+                handle,
+            ));
         }
         HistoryEventKind::Deleted => {
             if let Some(handle) = status_tasks.remove(&build_id) {
@@ -728,7 +760,10 @@ async fn finalize_cli_build(
     handle: Option<StatusTaskHandle>,
 ) {
     if let Some(StatusTaskHandle { cancel, mut join }) = handle {
-        if tokio::time::timeout(STATUS_FINALIZE_GRACE, &mut join).await.is_err() {
+        if tokio::time::timeout(STATUS_FINALIZE_GRACE, &mut join)
+            .await
+            .is_err()
+        {
             cancel.cancel();
             let _ = join.await;
         }
@@ -791,7 +826,12 @@ async fn run_status_subscription(
     publish_status(&app, &build_id, &acc, &mut emitted_lines);
 }
 
-fn publish_status(app: &AppHandle, build_id: &str, acc: &StatusAccumulator, emitted_lines: &mut u64) {
+fn publish_status(
+    app: &AppHandle,
+    build_id: &str,
+    acc: &StatusAccumulator,
+    emitted_lines: &mut u64,
+) {
     let lines = acc.lines_since(*emitted_lines);
     *emitted_lines = acc.total_lines();
     let steps = acc.steps();
@@ -823,7 +863,13 @@ mod tests {
         pb_put_varint(v, out);
     }
 
-    fn history_record(build_ref: &str, tag: &str, created: u64, completed: Option<u64>, err: Option<&str>) -> Vec<u8> {
+    fn history_record(
+        build_ref: &str,
+        tag: &str,
+        created: u64,
+        completed: Option<u64>,
+        err: Option<&str>,
+    ) -> Vec<u8> {
         let mut rec = Vec::new();
         pb_bytes(1, build_ref.as_bytes(), &mut rec);
         let mut attr = Vec::new();
@@ -897,12 +943,18 @@ mod tests {
     fn encodes_history_and_status_requests() {
         assert_eq!(encode_build_history_request(true), vec![0x08, 0x01]);
         assert_eq!(encode_build_history_request(false), Vec::<u8>::new());
-        assert_eq!(encode_status_request("abc"), vec![0x0A, 3, b'a', b'b', b'c']);
+        assert_eq!(
+            encode_status_request("abc"),
+            vec![0x0A, 3, b'a', b'b', b'c']
+        );
     }
 
     #[test]
     fn decodes_started_and_complete_build_history_events() {
-        let started = history_event(0, &history_record("ref-1", "web:dev", 1_800_000_000, None, None));
+        let started = history_event(
+            0,
+            &history_record("ref-1", "web:dev", 1_800_000_000, None, None),
+        );
         let ev = decode_build_history_event(&started).expect("started decodes");
         assert_eq!(ev.kind, HistoryEventKind::Started);
         assert_eq!(ev.build_ref, "ref-1");
@@ -924,7 +976,13 @@ mod tests {
 
         let cancelled = history_event(
             1,
-            &history_record("ref-2", "web:dev", 1_800_000_000, Some(1_800_000_005), Some("context canceled")),
+            &history_record(
+                "ref-2",
+                "web:dev",
+                1_800_000_000,
+                Some(1_800_000_005),
+                Some("context canceled"),
+            ),
         );
         let rec = decode_build_history_event(&cancelled)
             .and_then(|e| e.record)
@@ -933,7 +991,8 @@ mod tests {
 
         let mut deleted_record = Vec::new();
         pb_bytes(1, b"ref-3", &mut deleted_record);
-        let deleted = decode_build_history_event(&history_event(2, &deleted_record)).expect("deleted decodes");
+        let deleted = decode_build_history_event(&history_event(2, &deleted_record))
+            .expect("deleted decodes");
         assert_eq!(deleted.kind, HistoryEventKind::Deleted);
         assert_eq!(deleted.build_ref, "ref-3");
         assert!(deleted.record.is_none());
@@ -944,7 +1003,10 @@ mod tests {
 
     #[test]
     fn upgrade_status_accepts_101_and_classifies_failures() {
-        assert!(parse_upgrade_status(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n").is_ok());
+        assert!(parse_upgrade_status(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+        )
+        .is_ok());
         assert!(matches!(
             parse_upgrade_status(b"HTTP/1.1 404 Not Found\r\n\r\n"),
             Err(GrpcError::Unsupported(_))
@@ -953,33 +1015,49 @@ mod tests {
             parse_upgrade_status(b"HTTP/1.1 503 Service Unavailable\r\n\r\n"),
             Err(GrpcError::Unavailable(_))
         ));
-        assert!(matches!(parse_upgrade_status(b"garbage"), Err(GrpcError::Protocol(_))));
+        assert!(matches!(
+            parse_upgrade_status(b"garbage"),
+            Err(GrpcError::Protocol(_))
+        ));
     }
 
     #[tokio::test]
     async fn upgrade_head_reader_stops_exactly_at_blank_line() {
-        let wire = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n\x00\x00\x12\x04".to_vec();
+        let wire =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n\x00\x00\x12\x04".to_vec();
         let mut cursor = std::io::Cursor::new(wire);
         let head = read_upgrade_head(&mut cursor).await.expect("head");
         assert!(head.ends_with(b"\r\n\r\n"));
         let mut rest = Vec::new();
         cursor.read_to_end(&mut rest).await.expect("rest");
-        assert_eq!(rest, vec![0x00, 0x00, 0x12, 0x04], "HTTP/2 bytes must stay unread");
+        assert_eq!(
+            rest,
+            vec![0x00, 0x00, 0x12, 0x04],
+            "HTTP/2 bytes must stay unread"
+        );
     }
 
     /// Minimal stand-in for `dockerd`'s `/grpc` route: HTTP/1.1 `101` upgrade, then an HTTP/2
     /// gRPC server answering `ListenBuildHistory` and `Status` like `BuildKit` does.
-    async fn fake_dockerd_grpc(mut io: tokio::io::DuplexStream, history: Vec<Vec<u8>>, status: Vec<Vec<u8>>) {
+    async fn fake_dockerd_grpc(
+        mut io: tokio::io::DuplexStream,
+        history: Vec<Vec<u8>>,
+        status: Vec<Vec<u8>>,
+    ) {
         let head = read_upgrade_head(&mut io).await.expect("upgrade head");
         let head_text = String::from_utf8_lossy(&head).to_string();
         assert!(head_text.starts_with("POST /grpc HTTP/1.1\r\n"));
         assert!(head_text.contains("Upgrade: h2c\r\n"));
         assert!(head_text.contains("Connection: Upgrade\r\n"));
-        io.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
-            .await
-            .expect("write 101");
+        io.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        )
+        .await
+        .expect("write 101");
 
-        let mut conn = h2::server::handshake(io).await.expect("h2 server handshake");
+        let mut conn = h2::server::handshake(io)
+            .await
+            .expect("h2 server handshake");
         while let Some(accepted) = conn.accept().await {
             let Ok((request, mut respond)) = accepted else {
                 break;
@@ -989,7 +1067,10 @@ mod tests {
             tokio::spawn(async move {
                 let path = request.uri().path().to_string();
                 assert_eq!(
-                    request.headers().get("content-type").and_then(|v| v.to_str().ok()),
+                    request
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok()),
                     Some("application/grpc")
                 );
                 let mut body = request.into_body();
@@ -1001,11 +1082,17 @@ mod tests {
                 }
                 let (code, messages) = match path.as_str() {
                     LISTEN_BUILD_HISTORY_PATH => {
-                        assert_eq!(request_bytes, encode_grpc_frame(&encode_build_history_request(true)));
+                        assert_eq!(
+                            request_bytes,
+                            encode_grpc_frame(&encode_build_history_request(true))
+                        );
                         ("0", history)
                     }
                     STATUS_PATH => {
-                        assert_eq!(request_bytes, encode_grpc_frame(&encode_status_request("ref-live")));
+                        assert_eq!(
+                            request_bytes,
+                            encode_grpc_frame(&encode_status_request("ref-live"))
+                        );
                         ("0", status)
                     }
                     _ => ("12", Vec::new()),
@@ -1015,13 +1102,17 @@ mod tests {
                     .header("content-type", "application/grpc")
                     .body(())
                     .expect("response");
-                let mut send = respond.send_response(response, false).expect("send headers");
+                let mut send = respond
+                    .send_response(response, false)
+                    .expect("send headers");
                 for message in messages {
                     // Split each frame in two DATA frames to exercise re-assembly.
                     let framed = encode_grpc_frame(&message);
                     let (a, b) = framed.split_at(framed.len() / 2);
-                    send.send_data(Bytes::copy_from_slice(a), false).expect("data a");
-                    send.send_data(Bytes::copy_from_slice(b), false).expect("data b");
+                    send.send_data(Bytes::copy_from_slice(a), false)
+                        .expect("data a");
+                    send.send_data(Bytes::copy_from_slice(b), false)
+                        .expect("data b");
                 }
                 let mut trailers = http::HeaderMap::new();
                 trailers.insert("grpc-status", http::HeaderValue::from_static(code));
@@ -1032,10 +1123,19 @@ mod tests {
 
     #[tokio::test]
     async fn h2c_upgrade_listen_build_history_and_status_end_to_end() {
-        let started = history_event(0, &history_record("ref-live", "web:dev", 1_800_000_000, None, None));
+        let started = history_event(
+            0,
+            &history_record("ref-live", "web:dev", 1_800_000_000, None, None),
+        );
         let complete = history_event(
             1,
-            &history_record("ref-live", "web:dev", 1_800_000_000, Some(1_800_000_009), None),
+            &history_record(
+                "ref-live",
+                "web:dev",
+                1_800_000_000,
+                Some(1_800_000_009),
+                None,
+            ),
         );
         let mut vertex = Vec::new();
         pb_bytes(1, b"sha256:vtx", &mut vertex);
@@ -1058,7 +1158,9 @@ mod tests {
             vec![status_vertex, status_log],
         ));
 
-        let connection = connect_over_io(Box::new(client_io)).await.expect("h2c upgrade + handshake");
+        let connection = connect_over_io(Box::new(client_io))
+            .await
+            .expect("h2c upgrade + handshake");
 
         let mut history = open_server_stream(
             &connection.send,
@@ -1072,9 +1174,13 @@ mod tests {
         assert_eq!(first.kind, HistoryEventKind::Started);
         assert_eq!(first.build_ref, "ref-live");
 
-        let mut status = open_server_stream(&connection.send, STATUS_PATH, &encode_status_request("ref-live"))
-            .await
-            .expect("Status opens on the same connection");
+        let mut status = open_server_stream(
+            &connection.send,
+            STATUS_PATH,
+            &encode_status_request("ref-live"),
+        )
+        .await
+        .expect("Status opens on the same connection");
         let mut acc = StatusAccumulator::default();
         while let Some(message) = status.next_message().await.expect("status ok") {
             acc.apply_status_response(&message);
@@ -1088,10 +1194,18 @@ mod tests {
         let second = history.next_message().await.expect("ok").expect("COMPLETE");
         let second = decode_build_history_event(&second).expect("decodes");
         assert_eq!(second.kind, HistoryEventKind::Complete);
-        assert_eq!(second.record.map(|r| r.status), Some(BuildStatus::Succeeded));
-        assert!(history.next_message().await.expect("clean trailers").is_none());
+        assert_eq!(
+            second.record.map(|r| r.status),
+            Some(BuildStatus::Succeeded)
+        );
+        assert!(history
+            .next_message()
+            .await
+            .expect("clean trailers")
+            .is_none());
 
-        let unknown = open_server_stream(&connection.send, "/moby.buildkit.v1.Control/Nope", &[]).await;
+        let unknown =
+            open_server_stream(&connection.send, "/moby.buildkit.v1.Control/Nope", &[]).await;
         let unknown_result = match unknown {
             Ok(mut stream) => stream.next_message().await.map(|_| ()),
             Err(err) => Err(err),
@@ -1107,7 +1221,9 @@ mod tests {
         let (client_io, mut server_io) = tokio::io::duplex(4 * 1024);
         let server = tokio::spawn(async move {
             let _ = read_upgrade_head(&mut server_io).await;
-            let _ = server_io.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = server_io
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await;
         });
         let result = connect_over_io(Box::new(client_io)).await;
         assert!(matches!(result, Err(GrpcError::Unsupported(_))));
@@ -1120,25 +1236,38 @@ mod tests {
         assert!(grpc_status_from_headers(&headers).is_none());
         assert!(check_grpc_status(&headers).is_ok());
         headers.insert("grpc-status", http::HeaderValue::from_static("12"));
-        headers.insert("grpc-message", http::HeaderValue::from_static("unknown method"));
+        headers.insert(
+            "grpc-message",
+            http::HeaderValue::from_static("unknown method"),
+        );
         assert_eq!(
             grpc_status_from_headers(&headers),
             Some((12, "unknown method".to_string()))
         );
-        assert!(matches!(check_grpc_status(&headers), Err(GrpcError::Unsupported(_))));
+        assert!(matches!(
+            check_grpc_status(&headers),
+            Err(GrpcError::Unsupported(_))
+        ));
         headers.insert("grpc-status", http::HeaderValue::from_static("14"));
-        assert!(matches!(check_grpc_status(&headers), Err(GrpcError::Status { code: 14, .. })));
+        assert!(matches!(
+            check_grpc_status(&headers),
+            Err(GrpcError::Status { code: 14, .. })
+        ));
     }
 
     #[test]
     fn resolves_named_pipe_and_loopback_endpoints() {
         assert_eq!(
             resolve_grpc_endpoint("//./pipe/keel_docker_engine"),
-            Some(GrpcEndpoint::NamedPipe(r"\\.\pipe\keel_docker_engine".to_string()))
+            Some(GrpcEndpoint::NamedPipe(
+                r"\\.\pipe\keel_docker_engine".to_string()
+            ))
         );
         assert_eq!(
             resolve_grpc_endpoint("npipe:////./pipe/docker_engine"),
-            Some(GrpcEndpoint::NamedPipe(r"\\.\pipe\docker_engine".to_string()))
+            Some(GrpcEndpoint::NamedPipe(
+                r"\\.\pipe\docker_engine".to_string()
+            ))
         );
         assert_eq!(
             resolve_grpc_endpoint("http://127.0.0.1:23750"),
@@ -1155,10 +1284,26 @@ mod tests {
             ..ConnectGate::default()
         };
         assert!(online.allows_connect());
-        assert!(!ConnectGate { cancelled: true, ..online }.allows_connect());
-        assert!(!ConnectGate { has_client: false, ..online }.allows_connect());
-        assert!(!ConnectGate { pipe_sleeping: true, ..online }.allows_connect());
-        assert!(!ConnectGate { pipe_waking: true, ..online }.allows_connect());
+        assert!(!ConnectGate {
+            cancelled: true,
+            ..online
+        }
+        .allows_connect());
+        assert!(!ConnectGate {
+            has_client: false,
+            ..online
+        }
+        .allows_connect());
+        assert!(!ConnectGate {
+            pipe_sleeping: true,
+            ..online
+        }
+        .allows_connect());
+        assert!(!ConnectGate {
+            pipe_waking: true,
+            ..online
+        }
+        .allows_connect());
     }
 
     #[test]
@@ -1166,14 +1311,36 @@ mod tests {
         let failed = next_failure_count(0, SessionOutcome::Failed);
         assert_eq!(failed, 1);
         assert_eq!(next_failure_count(failed, SessionOutcome::Failed), 2);
-        assert_eq!(next_failure_count(5, SessionOutcome::Ended { received_events: true }), 0);
-        assert_eq!(next_failure_count(2, SessionOutcome::Ended { received_events: false }), 3);
+        assert_eq!(
+            next_failure_count(
+                5,
+                SessionOutcome::Ended {
+                    received_events: true
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            next_failure_count(
+                2,
+                SessionOutcome::Ended {
+                    received_events: false
+                }
+            ),
+            3
+        );
         assert_eq!(
             next_failure_count(1, SessionOutcome::Unsupported),
             UNSUPPORTED_FAILURE_WEIGHT
         );
-        assert_eq!(RECONNECT_BACKOFF.delay_for_attempt(1), Duration::from_secs(1));
-        assert_eq!(RECONNECT_BACKOFF.delay_for_attempt(3), Duration::from_secs(4));
+        assert_eq!(
+            RECONNECT_BACKOFF.delay_for_attempt(1),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            RECONNECT_BACKOFF.delay_for_attempt(3),
+            Duration::from_secs(4)
+        );
         assert_eq!(
             RECONNECT_BACKOFF.delay_for_attempt(UNSUPPORTED_FAILURE_WEIGHT),
             Duration::from_secs(30)

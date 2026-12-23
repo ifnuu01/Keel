@@ -67,6 +67,8 @@ test.describe('TKT-KEEL-57: StatusBar Notification Popover & Dev Radar Conflict 
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								theme: 'light',

@@ -1,4 +1,6 @@
 use crate::contracts::{KeelError, KeelResult, WslConfigUpdate};
+use crate::docker::mtls_relay::build_single_line_wsl_sh_wrapper;
+use crate::docker::wsl_bridge::build_start_dockerd_script;
 use crate::state::KEEL_WSL_DISTRO;
 use crate::wsl::alpine_bootstrap;
 use crate::wsl::cli_shim;
@@ -600,11 +602,20 @@ where
 
 /// Start `keel-wsl` and ensure `dockerd` is running cleanly inside it.
 pub fn start_keel_engine(runner: &dyn CommandRunner) -> KeelResult<()> {
-    let bootstrap_cmd =
-        "if command -v dockerd >/dev/null 2>&1; then pgrep -x dockerd >/dev/null 2>&1 || nohup dockerd >/var/log/dockerd.log 2>&1 & fi";
+    // Same supervised start as the running app, so a crash or restart later is recovered too.
+    let bootstrap_cmd = build_single_line_wsl_sh_wrapper(build_start_dockerd_script());
     let out = runner.run(
         "wsl.exe",
-        &["-d", KEEL_WSL_DISTRO, "--", "sh", "-c", bootstrap_cmd],
+        &[
+            "-d",
+            KEEL_WSL_DISTRO,
+            "-u",
+            "root",
+            "--exec",
+            "sh",
+            "-c",
+            &bootstrap_cmd,
+        ],
     )?;
     if !out.success {
         return Err(KeelError::with_detail(

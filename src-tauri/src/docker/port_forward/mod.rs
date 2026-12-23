@@ -4,6 +4,7 @@ mod tests;
 mod watcher;
 
 use crate::contracts::{DockerDeltaEvent, PortBinding};
+use crate::docker::events::is_resync_event;
 use crate::docker::mtls_relay::PersistentMtlsRelayHandle;
 pub use relay::{
     build_wsl_port_relay_exec_args, SystemPortReachabilityProbe, WslPortRelayFactory,
@@ -157,6 +158,9 @@ pub fn extract_forwardable_tcp_ports(
 
 /// Maps normalized Docker lifecycle events into port forwarder reconciliation actions.
 pub fn classify_docker_event(event: &DockerDeltaEvent) -> PortForwardAction {
+    if is_resync_event(event) {
+        return PortForwardAction::ReconcileAll;
+    }
     if event.entity_type != "container" {
         return PortForwardAction::Ignore;
     }

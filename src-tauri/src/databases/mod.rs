@@ -956,7 +956,12 @@ fn load_manual_profiles_from_disk(data_dir: &str) -> Vec<DbConnectionProfile> {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<DbConnectionProfile>>(&raw).unwrap_or_default()
+    serde_json::from_str::<Vec<DbConnectionProfile>>(&raw).unwrap_or_else(|err| {
+        warn!(error = %err, "Saved DB connections file is damaged; recovering");
+        crate::config::quarantine_and_read_backup(&path)
+            .and_then(|backup| serde_json::from_str(&backup).ok())
+            .unwrap_or_default()
+    })
 }
 
 fn persist_manual_profiles_to_disk(
@@ -971,6 +976,7 @@ fn persist_manual_profiles_to_disk(
             err.to_string(),
         )
     })?;
+    crate::config::backup_before_overwrite(&path);
     crate::config::write_string_atomic(&path, &json, "DB_PROFILES", "manual DB connections file")
 }
 

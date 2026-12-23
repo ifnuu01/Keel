@@ -32,11 +32,11 @@ pub use client::{
     DOCKER_DESKTOP_LINUX_PIPE, DOCKER_ENGINE_ALIAS_PIPE, KEEL_PIPE_ENV_VAR,
 };
 pub use containers::{
-    build_recreate_spec, compose_down, compose_group_action, compose_up, create_container,
-    edit_recreate, group_compose_stacks, inspect_container, is_secret_env_key,
-    is_windows_ntfs_bind_path, list_compose_stacks, list_containers, parse_env_entries,
-    parse_mount_entry, parse_rename_conflict, pause_container, remove_container, rename_container,
-    restart_container, separate_named_volumes, start_container, stop_container, unpause_container,
+    compose_down, compose_group_action, compose_up, create_container, edit_recreate,
+    group_compose_stacks, inspect_container, is_secret_env_key, is_windows_ntfs_bind_path,
+    list_compose_stacks, list_containers, parse_env_entries, parse_mount_entry,
+    parse_rename_conflict, pause_container, remove_container, rename_container, restart_container,
+    separate_named_volumes, start_container, stop_container, unpause_container,
     ComposeActionFailure, ComposeActionResult, ComposeGroupAction, ComposeUpSpec,
     ContainerEditSpec, CreateContainerSpec, RecreateResult,
 };
@@ -74,10 +74,11 @@ pub use mtls_relay::{
 };
 pub use named_pipe_bridge::{
     abort_named_pipe_wake, active_named_pipe_connections, ensure_named_pipe_bridge,
-    ensure_named_pipe_bridge_with_wake, format_http_503_json, is_named_pipe_bridge_running,
-    is_named_pipe_sleeping, is_named_pipe_waking, set_named_pipe_sleeping, stop_named_pipe_bridge,
-    NamedPipeBridgeConfig, NamedPipeBridgeHandle, PipeWakeCallback, WakeCoordinator,
-    KEEL_NAMED_PIPE_WIN, MAX_CONCURRENT_PIPE_CONNECTIONS,
+    ensure_named_pipe_bridge_with_wake, external_named_pipe_connections, format_http_503_json,
+    is_named_pipe_bridge_running, is_named_pipe_sleeping, is_named_pipe_waking,
+    set_named_pipe_sleeping, stop_named_pipe_bridge, NamedPipeBridgeConfig, NamedPipeBridgeHandle,
+    PipeWakeCallback, WakeCoordinator, KEEL_NAMED_PIPE_WIN, MAX_CONCURRENT_PIPE_CONNECTIONS,
+    WAKE_ENGINE_TIMEOUT,
 };
 pub use port_forward::{extract_forwardable_tcp_ports, ContainerPortForwarder, PublishedTcpPort};
 pub use registry_auth::{
