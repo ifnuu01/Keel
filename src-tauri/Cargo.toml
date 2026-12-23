@@ -1,6 +1,6 @@
 [package]
 name = "keel"
-version = "0.1.4"
+version = "0.1.5"
 default-run = "keel"
 description = "Keel - Lightweight Windows Docker Engine, Dev Radar, and Database Studio"
 authors = ["Keel Contributors"]

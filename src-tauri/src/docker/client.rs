@@ -564,9 +564,23 @@ fn connect_endpoint(endpoint: &str, timeout_secs: u64) -> KeelResult<Docker> {
         Docker::connect_with_http(trimmed, timeout_secs, API_DEFAULT_VERSION)
             .map_err(|err| map_bollard_error("connect_http", err))
     } else {
-        Docker::connect_with_named_pipe(trimmed, timeout_secs, API_DEFAULT_VERSION)
-            .map_err(|err| map_bollard_error("connect_named_pipe", err))
+        connect_named_pipe(trimmed, timeout_secs)
     }
+}
+
+#[cfg(windows)]
+fn connect_named_pipe(pipe: &str, timeout_secs: u64) -> KeelResult<Docker> {
+    Docker::connect_with_named_pipe(pipe, timeout_secs, API_DEFAULT_VERSION)
+        .map_err(|err| map_bollard_error("connect_named_pipe", err))
+}
+
+/// Keel ships for Windows only; this keeps the crate buildable for the database tests on Linux CI.
+#[cfg(not(windows))]
+fn connect_named_pipe(pipe: &str, _timeout_secs: u64) -> KeelResult<Docker> {
+    Err(KeelError::new(
+        "INVALID_PIPE_CONFIG",
+        format!("Named Pipe '{pipe}' is only available on Windows"),
+    ))
 }
 
 /// Returns true if a `bollard` error represents an offline engine, missing Named Pipe,
