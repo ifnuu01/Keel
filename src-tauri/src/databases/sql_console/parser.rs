@@ -1,4 +1,5 @@
 use super::{DestructiveSqlKind, DestructiveSqlWarning, MAX_PREVIEW_CHARS};
+use crate::databases::schema_crud::match_dollar_tag;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaCommand {
@@ -8,7 +9,7 @@ pub enum MetaCommand {
 
 /// Splits a SQL buffer into individual statements while respecting single quotes,
 /// double quotes, backticks, line comments (`--`), block comments (`/* ... */`),
-/// and PostgreSQL dollar-quoted strings (`$$...$$`).
+/// and PostgreSQL dollar-quoted strings (`$$...$$` and `$tag$...$tag$`).
 ///
 /// Unterminated strings or comments terminate cleanly at EOF without panicking.
 pub fn split_sql_statements(input: &str) -> Vec<String> {
@@ -102,19 +103,9 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
             continue;
         }
 
-        // Dollar-quoted string ($$...$$)
-        if b == b'$' && i + 1 < len && bytes[i + 1] == b'$' {
-            i += 2;
-            while i + 1 < len {
-                if bytes[i] == b'$' && bytes[i + 1] == b'$' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            if i + 1 == len {
-                i = len;
-            }
+        // Dollar-quoted string ($$...$$ or $tag$...$tag$)
+        if let Some(end) = skip_dollar_quoted(input, i) {
+            i = end;
             continue;
         }
 
@@ -144,6 +135,33 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     statements
 }
 
+/// Returns the byte offset just past the dollar-quoted string that opens at `at`, or `None` when
+/// no such string starts there (`$1` parameters and identifiers such as `a$b$c` do not count).
+fn skip_dollar_quoted(sql: &str, at: usize) -> Option<usize> {
+    let tag = dollar_tag_at(sql, at)?;
+    let body = at + tag.len();
+    let rest = sql.get(body..)?;
+    Some(
+        rest.find(tag)
+            .map_or(sql.len(), |close| body + close + tag.len()),
+    )
+}
+
+/// The opening dollar tag (`$$` or `$tag$`) that starts at byte `at`, if any.
+pub(crate) fn dollar_tag_at(sql: &str, at: usize) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    if bytes.get(at) != Some(&b'$') {
+        return None;
+    }
+    let tag = match_dollar_tag(sql.get(at..)?)?;
+    let inside_identifier = tag.len() > 2
+        && at > 0
+        && bytes
+            .get(at - 1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$');
+    (!inside_identifier).then_some(tag)
+}
+
 pub(super) fn has_executable_tokens(stmt: &str) -> bool {
     !strip_leading_comments(stmt).trim().is_empty()
 }
@@ -159,6 +177,10 @@ pub(super) fn strip_leading_comments(mut s: &str) -> &str {
                 None => return "",
             }
             continue;
+        }
+        // MySQL executes the body of `/*!40014 ... */`, so it is a statement and not a comment.
+        if s.starts_with("/*!") {
+            return s;
         }
         if let Some(rest) = s.strip_prefix("/*") {
             match rest.find("*/") {
@@ -239,7 +261,7 @@ pub(super) fn unquote_identifier(raw: &str) -> String {
 
 /// Tokenizes a SQL statement into uppercase word tokens while ignoring comments
 /// and string literals, tracking parenthesis depth for each token.
-pub(super) fn extract_sql_words_with_depth(stmt: &str) -> Vec<(String, usize)> {
+pub(crate) fn extract_sql_words_with_depth(stmt: &str) -> Vec<(String, usize)> {
     let bytes = stmt.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -253,6 +275,15 @@ pub(super) fn extract_sql_words_with_depth(stmt: &str) -> Vec<(String, usize)> {
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i += 2;
             while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // `/*!40014 ... */` runs on MySQL: read its body as SQL
+        if stmt.get(i..).is_some_and(|rest| rest.starts_with("/*!")) {
+            i += 3;
+            while i < len && bytes[i].is_ascii_digit() {
                 i += 1;
             }
             continue;
@@ -313,6 +344,12 @@ pub(super) fn extract_sql_words_with_depth(stmt: &str) -> Vec<(String, usize)> {
             continue;
         }
 
+        // Skip dollar-quoted string
+        if let Some(end) = skip_dollar_quoted(stmt, i) {
+            i = end;
+            continue;
+        }
+
         if b == b'(' {
             depth = depth.saturating_add(1);
             i += 1;
@@ -352,82 +389,131 @@ pub(super) fn format_preview(stmt: &str) -> String {
     }
 }
 
+const DATA_VERBS: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE"];
+
+/// What `ALTER TABLE ... DROP` may be followed by without losing stored rows or values.
+const HARMLESS_ALTER_DROPS: [&str; 10] = [
+    "CONSTRAINT",
+    "INDEX",
+    "KEY",
+    "PRIMARY",
+    "FOREIGN",
+    "CHECK",
+    "DEFAULT",
+    "NOT",
+    "IDENTITY",
+    "EXPRESSION",
+];
+
 /// Inspects a SQL payload for destructive statements:
 /// - `DROP ...`
 /// - `TRUNCATE ...`
-/// - `DELETE ...` without a top-level `WHERE` clause
-/// - `UPDATE ...` without a top-level `WHERE` clause
+/// - `ALTER TABLE ... DROP [COLUMN] ...` (and `DROP PARTITION`)
+/// - `DELETE ...` without a `WHERE` clause, also inside a CTE
+/// - `UPDATE ...` without a `WHERE` clause, also inside a CTE
 ///
 /// Comments and string literals are ignored so `SELECT 'DROP TABLE foo'` is safe.
 pub fn detect_destructive_sql(sql: &str) -> Option<DestructiveSqlWarning> {
-    for stmt in split_sql_statements(sql) {
-        let tokens = extract_sql_words_with_depth(&stmt);
-        let top_level: Vec<&str> = tokens
+    split_sql_statements(sql).iter().find_map(|stmt| {
+        let (kind, reason) = classify_destructive_statement(stmt)?;
+        Some(DestructiveSqlWarning {
+            kind,
+            reason: reason.to_string(),
+            statement_preview: format_preview(stmt),
+        })
+    })
+}
+
+fn classify_destructive_statement(stmt: &str) -> Option<(DestructiveSqlKind, &'static str)> {
+    let tokens = extract_sql_words_with_depth(stmt);
+    let top_level: Vec<&str> = tokens
+        .iter()
+        .filter(|(_, depth)| *depth == 0)
+        .map(|(word, _)| word.as_str())
+        .collect();
+    let first = top_level.first().copied()?;
+
+    // `EXPLAIN ANALYZE` executes the statement it explains; plain `EXPLAIN` does not.
+    let executes_inner =
+        first == "WITH" || (first == "EXPLAIN" && tokens.iter().any(|(word, _)| word == "ANALYZE"));
+    let primary_verb = if executes_inner {
+        top_level
             .iter()
-            .filter(|(_, depth)| *depth == 0)
-            .map(|(word, _)| word.as_str())
-            .collect();
+            .copied()
+            .find(|word| DATA_VERBS.contains(word))
+            .unwrap_or(first)
+    } else {
+        first
+    };
 
-        let Some(first) = top_level.first().copied() else {
-            continue;
-        };
-
-        // Determine the primary verb (skip leading WITH CTEs to find the outer verb)
-        let primary_verb = if first == "WITH" {
-            top_level
-                .iter()
-                .copied()
-                .find(|w| {
-                    matches!(
-                        *w,
-                        "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "DROP" | "TRUNCATE"
-                    )
-                })
-                .unwrap_or("WITH")
-        } else {
-            first
-        };
-
-        match primary_verb {
-            "DROP" => {
-                return Some(DestructiveSqlWarning {
-                    kind: DestructiveSqlKind::Drop,
-                    reason: "This statement executes a DROP operation that permanently removes database objects.".to_string(),
-                    statement_preview: format_preview(&stmt),
-                });
-            }
-            "TRUNCATE" => {
-                return Some(DestructiveSqlWarning {
-                    kind: DestructiveSqlKind::Truncate,
-                    reason: "This statement executes TRUNCATE and removes all rows from the target table.".to_string(),
-                    statement_preview: format_preview(&stmt),
-                });
-            }
-            "DELETE" => {
-                let has_where = top_level.contains(&"WHERE");
-                if !has_where {
-                    return Some(DestructiveSqlWarning {
-                        kind: DestructiveSqlKind::UnfilteredDelete,
-                        reason: "This DELETE statement has no WHERE clause and will delete every row in the table.".to_string(),
-                        statement_preview: format_preview(&stmt),
-                    });
-                }
-            }
-            "UPDATE" => {
-                let has_where = top_level.contains(&"WHERE");
-                if !has_where {
-                    return Some(DestructiveSqlWarning {
-                        kind: DestructiveSqlKind::UnfilteredUpdate,
-                        reason: "This UPDATE statement has no WHERE clause and will modify every row in the table.".to_string(),
-                        statement_preview: format_preview(&stmt),
-                    });
-                }
-            }
-            _ => {}
+    if first == "ALTER" && top_level.get(1) == Some(&"TABLE") && alter_drops_data(&top_level) {
+        return Some((
+            DestructiveSqlKind::Drop,
+            "This ALTER TABLE statement drops a column or partition together with its data.",
+        ));
+    }
+    if executes_inner {
+        if let Some(verb) = unfiltered_cte_verb(&tokens) {
+            return Some(unfiltered_warning(verb));
         }
     }
 
-    None
+    match primary_verb {
+        "DROP" => Some((
+            DestructiveSqlKind::Drop,
+            "This statement executes a DROP operation that permanently removes database objects.",
+        )),
+        "TRUNCATE" => Some((
+            DestructiveSqlKind::Truncate,
+            "This statement executes TRUNCATE and removes all rows from the target table.",
+        )),
+        "DELETE" | "UPDATE" if !top_level.contains(&"WHERE") => {
+            Some(unfiltered_warning(primary_verb))
+        }
+        _ => None,
+    }
+}
+
+fn unfiltered_warning(verb: &str) -> (DestructiveSqlKind, &'static str) {
+    if verb == "DELETE" {
+        (
+            DestructiveSqlKind::UnfilteredDelete,
+            "This DELETE statement has no WHERE clause and will delete every row in the table.",
+        )
+    } else {
+        (
+            DestructiveSqlKind::UnfilteredUpdate,
+            "This UPDATE statement has no WHERE clause and will modify every row in the table.",
+        )
+    }
+}
+
+/// Finds a parenthesised `(DELETE ...)` or `(UPDATE ...)` CTE body that has no `WHERE` of its own.
+fn unfiltered_cte_verb(tokens: &[(String, usize)]) -> Option<&str> {
+    tokens.iter().enumerate().find_map(|(idx, (word, depth))| {
+        let opens_group = idx
+            .checked_sub(1)
+            .and_then(|prev| tokens.get(prev))
+            .is_some_and(|(_, prev_depth)| prev_depth < depth);
+        if !opens_group || !matches!(word.as_str(), "DELETE" | "UPDATE") {
+            return None;
+        }
+        let filtered = tokens
+            .iter()
+            .skip(idx)
+            .take_while(|(_, inner)| inner >= depth)
+            .any(|(inner_word, inner)| inner == depth && inner_word == "WHERE");
+        (!filtered).then_some(word.as_str())
+    })
+}
+
+fn alter_drops_data(top_level: &[&str]) -> bool {
+    top_level.iter().enumerate().any(|(idx, word)| {
+        *word == "DROP"
+            && !top_level
+                .get(idx + 1)
+                .is_some_and(|next| HARMLESS_ALTER_DROPS.contains(next))
+    })
 }
 
 // ============================================================================

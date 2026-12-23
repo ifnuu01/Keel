@@ -11,6 +11,7 @@
 	import { buildsNetworksStore } from '$lib/stores/buildsNetworks.svelte';
 	import { engineStore } from '$lib/stores/engine.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
+	import { restartWsl2WithConsent } from '$lib/utils/wsl';
 	import BuildImageModal from './BuildImageModal.svelte';
 
 	function isTauriRuntime(): boolean {
@@ -309,7 +310,15 @@
 				autoProxy: wslStatus.autoProxy,
 				guiApplications: wslStatus.guiApplications
 			});
-			await keelClient.restartWsl2();
+			if (!(await restartWsl2WithConsent())) {
+				wslStatus = await keelClient.getWslStatus();
+				navStore.pushToast({
+					tone: 'info',
+					title: 'RAM limit saved, WSL2 not restarted',
+					detail: `${targetGb} GB applies after the next WSL2 restart.`
+				});
+				return;
+			}
 			wslStatus = await keelClient.getWslStatus();
 			engineStore.setWslMemoryLimitGb(targetGb);
 			await engineStore.refresh();

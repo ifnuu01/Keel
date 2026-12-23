@@ -3,6 +3,7 @@ use crate::docker::mtls_relay::build_single_line_wsl_sh_wrapper;
 use crate::wsl::CommandRunner;
 use base64::Engine as _;
 use futures_util::{Stream, StreamExt as _};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -13,15 +14,22 @@ use tokio::io::AsyncWriteExt as _;
 use tracing::{debug, info, warn};
 
 /// Pinned official Alpine Linux `x86_64` minirootfs version.
-pub const ALPINE_MINIROOTFS_VERSION: &str = "3.21.3";
+pub const ALPINE_MINIROOTFS_VERSION: &str = "3.22.8";
+
+/// Alpine release branch that provides Keel's engine packages (supported until 2027-05-01).
+pub const ALPINE_BRANCH: &str = "3.22";
 
 /// Pinned official Alpine Linux `x86_64` minirootfs download URL (~3.6 MiB).
 pub const ALPINE_MINIROOTFS_URL: &str =
-    "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-3.21.3-x86_64.tar.gz";
+    "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.8-x86_64.tar.gz";
 
-/// Verified SHA-256 digest of `alpine-minirootfs-3.21.3-x86_64.tar.gz`.
+/// Verified SHA-256 digest of `alpine-minirootfs-3.22.8-x86_64.tar.gz`.
 pub const ALPINE_MINIROOTFS_SHA256: &str =
-    "1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239";
+    "2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5";
+
+/// Digests of images older Keel releases cached; they must not be reused for a new install.
+const SUPERSEDED_MINIROOTFS_SHA256: &[&str] =
+    &["1a694899e406ce55d32334c47ac0b2efb6c06d7e878102d1840892ad44cd5239"];
 
 /// Hard upper bound for Alpine minirootfs downloads (32 MiB) to prevent disk/memory exhaustion.
 pub const MAX_ROOTFS_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
@@ -302,6 +310,19 @@ pub async fn download_alpine_minirootfs(
     }
 }
 
+/// Returns `true` when `path` is an outdated image an older Keel release downloaded.
+async fn is_superseded_rootfs(path: &Path) -> bool {
+    let small_enough = tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|m| m.len() <= MAX_ROOTFS_DOWNLOAD_BYTES);
+    if !small_enough {
+        return false;
+    }
+    tokio::fs::read(path)
+        .await
+        .is_ok_and(|bytes| SUPERSEDED_MINIROOTFS_SHA256.contains(&sha256_hex(&bytes).as_str()))
+}
+
 /// Resolves an explicit tarball override or cached local rootfs; if none exists,
 /// downloads the pinned Alpine `x86_64` minirootfs into `{data_dir}/rootfs/keel-wsl-rootfs.tar.gz`.
 pub async fn ensure_alpine_rootfs_tarball(
@@ -340,6 +361,7 @@ pub async fn ensure_alpine_rootfs_tarball(
             if tokio::fs::metadata(&candidate)
                 .await
                 .is_ok_and(|m| m.is_file())
+                && !is_superseded_rootfs(&candidate).await
             {
                 debug!(path = %candidate.display(), "Using existing local keel-wsl rootfs tarball");
                 return Ok(candidate);
@@ -367,6 +389,119 @@ pub fn build_apk_install_args(distro: &str) -> Vec<&str> {
     let mut args = vec!["-d", distro, "-u", "root", "--", "apk", "add", "--no-cache"];
     args.extend_from_slice(ALPINE_DOCKER_PACKAGES);
     args
+}
+
+/// Versions of the engine components installed inside `keel-wsl`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnginePackageVersions {
+    pub alpine: String,
+    pub docker: String,
+    pub containerd: String,
+    pub runc: String,
+    /// `true` when `keel-wsl` runs an older Alpine branch than this Keel release ships.
+    pub update_available: bool,
+}
+
+const ENGINE_VERSIONS_SCRIPT: &str = concat!(
+    "printf 'alpine=%s\\n' \"$(cat /etc/alpine-release 2>/dev/null)\"; ",
+    "for p in docker-engine containerd runc; do ",
+    "  printf '%s=%s\\n' \"$p\" \"$(apk list -I \"$p\" 2>/dev/null | head -n 1 | cut -d' ' -f1 | sed \"s/^$p-//\")\"; ",
+    "done"
+);
+
+/// Compares `major.minor` of an Alpine release with the branch this Keel release ships.
+fn is_older_alpine_branch(installed: &str) -> bool {
+    let parse = |raw: &str| -> Option<(u32, u32)> {
+        let mut parts = raw.trim().split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    };
+    match (parse(installed), parse(ALPINE_BRANCH)) {
+        (Some(current), Some(shipped)) => current < shipped,
+        _ => false,
+    }
+}
+
+/// Parses `key=value` lines printed by [`ENGINE_VERSIONS_SCRIPT`].
+pub fn parse_engine_package_versions(stdout: &str) -> EnginePackageVersions {
+    let mut versions = EnginePackageVersions::default();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        match key {
+            "alpine" => versions.alpine = value.to_string(),
+            "docker-engine" => versions.docker = value.to_string(),
+            "containerd" => versions.containerd = value.to_string(),
+            "runc" => versions.runc = value.to_string(),
+            _ => {}
+        }
+    }
+    versions.update_available = is_older_alpine_branch(&versions.alpine);
+    versions
+}
+
+/// Reads the engine component versions installed in `distro`.
+pub fn read_engine_package_versions(
+    runner: &dyn CommandRunner,
+    distro: &str,
+) -> KeelResult<EnginePackageVersions> {
+    let wrapper = build_single_line_wsl_sh_wrapper(ENGINE_VERSIONS_SCRIPT);
+    let out = runner.run(
+        "wsl.exe",
+        &["-d", distro, "-u", "root", "--exec", "sh", "-c", &wrapper],
+    )?;
+    if !out.success {
+        return Err(KeelError::with_detail(
+            "ENGINE_VERSIONS_FAILED",
+            format!("Failed to read engine package versions from '{distro}'"),
+            out.stderr.trim().to_string(),
+        ));
+    }
+    Ok(parse_engine_package_versions(&out.stdout))
+}
+
+/// Builds the script that moves an existing distro to [`ALPINE_BRANCH`] and upgrades its packages.
+///
+/// The repository list is only switched when the new index can be fetched, and is restored when
+/// anything before the actual upgrade fails, so an offline machine is left exactly as it was.
+pub fn build_engine_upgrade_script() -> String {
+    format!(
+        concat!(
+            "set -u; R=/etc/apk/repositories; B=$R.keel-backup; ",
+            "cp $R $B || exit 1; ",
+            "sed -i -E 's#/v[0-9]+\\.[0-9]+/#/v{branch}/#' $R; ",
+            "if ! apk update || ! apk add --no-interactive --upgrade apk-tools || ",
+            "! apk upgrade --no-interactive --available --simulate; then ",
+            "  mv -f $B $R; echo 'nothing was upgraded' >&2; exit 1; ",
+            "fi; ",
+            "apk upgrade --no-interactive --available || exit 1; ",
+            "rm -f $B; command -v dockerd >/dev/null && command -v socat >/dev/null"
+        ),
+        branch = ALPINE_BRANCH
+    )
+}
+
+/// Upgrades Alpine and the engine packages inside `distro`. `dockerd` must be restarted afterwards.
+pub fn upgrade_engine_packages(runner: &dyn CommandRunner, distro: &str) -> KeelResult<()> {
+    let wrapper = build_single_line_wsl_sh_wrapper(&build_engine_upgrade_script());
+    let out = runner.run(
+        "wsl.exe",
+        &["-d", distro, "-u", "root", "--exec", "sh", "-c", &wrapper],
+    )?;
+    if out.success {
+        return Ok(());
+    }
+    let detail = if out.stderr.trim().is_empty() {
+        out.stdout.trim()
+    } else {
+        out.stderr.trim()
+    };
+    Err(KeelError::with_detail(
+        "ENGINE_UPGRADE_FAILED",
+        "Failed to update the engine packages inside keel-wsl",
+        detail.to_string(),
+    ))
 }
 
 /// Bootstraps Docker Engine, `socat`, `iptables`, and `/etc/docker/daemon.json` inside an imported Alpine distro.
@@ -576,6 +711,29 @@ mod tests {
                 "iptables",
             ]
         );
+    }
+
+    #[test]
+    fn engine_versions_parse_and_flag_outdated_alpine_branch() {
+        let old = parse_engine_package_versions(
+            "alpine=3.21.3\ndocker-engine=27.3.1-r5\ncontainerd=2.0.0-r5\nrunc=1.2.2-r5\n",
+        );
+        assert_eq!(old.docker, "27.3.1-r5");
+        assert_eq!(old.runc, "1.2.2-r5");
+        assert!(old.update_available);
+        assert!(!parse_engine_package_versions("alpine=3.22.8").update_available);
+        assert!(!parse_engine_package_versions("alpine=3.100.0").update_available);
+        assert!(!parse_engine_package_versions("").update_available);
+    }
+
+    #[tokio::test]
+    async fn outdated_cached_rootfs_is_not_reused() {
+        let dir = temp_dir("superseded");
+        let path = dir.join(CACHED_ROOTFS_FILENAME);
+        std::fs::write(&path, b"custom image").expect("write");
+        assert!(!is_superseded_rootfs(&path).await);
+        assert!(!is_superseded_rootfs(&dir.join("missing")).await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

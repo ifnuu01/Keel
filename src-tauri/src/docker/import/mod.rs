@@ -195,8 +195,8 @@ async fn collect_source_images(
         let architecture = inspect.as_ref().and_then(|i| i.architecture.clone());
         let os = inspect.as_ref().and_then(|i| i.os.clone());
         let platform_warning = platform_warning_for_arch(os.as_deref(), architecture.as_deref());
-        let exists_in_keel = keel_refs.contains(&img.id)
-            || repo_tags.iter().any(|tag| keel_refs.contains(tag));
+        let exists_in_keel =
+            keel_refs.contains(&img.id) || repo_tags.iter().any(|tag| keel_refs.contains(tag));
 
         items.push(DockerDesktopImageItem {
             id: img.id,
@@ -311,17 +311,13 @@ pub async fn start_docker_desktop_import(
         ..request
     };
 
+    let _task = state.begin_engine_task();
     let token = state.import_cancellations.register(&import_id);
-    let result = execute_docker_desktop_import(
-        &state.data_dir,
-        &keel,
-        &normalized_req,
-        token,
-        |progress| {
+    let result =
+        execute_docker_desktop_import(&state.data_dir, &keel, &normalized_req, token, |progress| {
             let _ = app.emit(DOCKER_IMPORT_PROGRESS_EVENT, progress);
-        },
-    )
-    .await;
+        })
+        .await;
     state.import_cancellations.remove(&import_id);
     result
 }
@@ -407,30 +403,26 @@ where
         let arch_warning = inventory
             .images
             .iter()
-            .find(|i| i.primary_ref == *image_ref || i.id == *image_ref || i.repo_tags.contains(image_ref))
+            .find(|i| {
+                i.primary_ref == *image_ref || i.id == *image_ref || i.repo_tags.contains(image_ref)
+            })
             .and_then(|i| i.platform_warning.clone());
 
-        match stream_single_image(
-            &source,
-            keel,
-            image_ref,
-            &cancel,
-            |bytes| {
-                emit_progress(
-                    &mut on_progress,
-                    &request.import_id,
-                    "image",
-                    Some("image"),
-                    Some(image_ref),
-                    item_index,
-                    total_items,
-                    bytes,
-                    &format!("Streaming image {image_ref} ({item_index}/{total_items})..."),
-                    false,
-                    false,
-                );
-            },
-        )
+        match stream_single_image(&source, keel, image_ref, &cancel, |bytes| {
+            emit_progress(
+                &mut on_progress,
+                &request.import_id,
+                "image",
+                Some("image"),
+                Some(image_ref),
+                item_index,
+                total_items,
+                bytes,
+                &format!("Streaming image {image_ref} ({item_index}/{total_items})..."),
+                false,
+                false,
+            );
+        })
         .await
         {
             Ok(bytes) => {
@@ -593,7 +585,11 @@ where
     emit_progress(
         &mut on_progress,
         &request.import_id,
-        if summary.cancelled { "cancelled" } else { "complete" },
+        if summary.cancelled {
+            "cancelled"
+        } else {
+            "complete"
+        },
         None,
         None,
         total_items,
@@ -649,7 +645,10 @@ where
     let mut last_tick = Instant::now();
     while let Some(step) = import_stream.next().await {
         if cancel.is_cancelled() {
-            return Err(KeelError::new("IMPORT_CANCELLED", "Import cancelled by user"));
+            return Err(KeelError::new(
+                "IMPORT_CANCELLED",
+                "Import cancelled by user",
+            ));
         }
         if let Err(err) = step {
             return Err(map_bollard_error(
@@ -872,10 +871,11 @@ async fn ensure_helper_image(client: &DockerClient) -> KeelResult<String> {
         .await
     {
         for candidate in ["alpine:latest", "alpine", "busybox:latest", "busybox"] {
-            if images
-                .iter()
-                .any(|img| img.repo_tags.iter().any(|t| t == candidate || t.starts_with(candidate)))
-            {
+            if images.iter().any(|img| {
+                img.repo_tags
+                    .iter()
+                    .any(|t| t == candidate || t.starts_with(candidate))
+            }) {
                 return Ok(candidate.to_string());
             }
         }
@@ -900,7 +900,9 @@ async fn ensure_helper_image(client: &DockerClient) -> KeelResult<String> {
         None,
     );
     while let Some(step) = pull.next().await {
-        step.map_err(|err| map_bollard_error("pull helper image alpine:latest for volume import", err))?;
+        step.map_err(|err| {
+            map_bollard_error("pull helper image alpine:latest for volume import", err)
+        })?;
     }
     Ok(String::from("alpine:latest"))
 }
@@ -962,11 +964,9 @@ fn estimate_selected_bytes(
 ) -> u64 {
     let mut total = 0u64;
     for img_ref in selected_images {
-        if let Some(found) = inventory
-            .images
-            .iter()
-            .find(|i| i.primary_ref == *img_ref || i.id == *img_ref || i.repo_tags.contains(img_ref))
-        {
+        if let Some(found) = inventory.images.iter().find(|i| {
+            i.primary_ref == *img_ref || i.id == *img_ref || i.repo_tags.contains(img_ref)
+        }) {
             total = total.saturating_add(found.size_bytes);
         }
     }

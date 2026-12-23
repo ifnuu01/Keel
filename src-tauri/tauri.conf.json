@@ -60,7 +60,9 @@
         "upgradeCode": "aa1c6a67-747d-56fd-8686-9e4d4a5b4182",
         "language": "en-US",
         "bannerPath": "icons/wix-banner.bmp",
-        "dialogImagePath": "icons/wix-dialog.bmp"
+        "dialogImagePath": "icons/wix-dialog.bmp",
+        "fragmentPaths": ["windows/cli-shim-cleanup.wxs"],
+        "componentGroupRefs": ["KeelCliShimCleanup"]
       }
     }
   },

@@ -442,7 +442,10 @@ pub(super) fn decode_buildkit_entry(record_key: &str, raw: &[u8]) -> Option<Deco
         Some(end) if end >= started_at => u64::try_from(end - started_at).unwrap_or(0) * 1000,
         _ => 0,
     };
-    let status = if error_message.as_deref().is_some_and(is_cancelled_build_error) {
+    let status = if error_message
+        .as_deref()
+        .is_some_and(is_cancelled_build_error)
+    {
         BuildStatus::Cancelled
     } else if error_message.is_some() {
         BuildStatus::Failed
@@ -518,7 +521,15 @@ pub(super) fn parse_buildkit_history_entries(buf: &[u8]) -> Vec<DecodedHistoryEn
 
     let mut raw_entries = Vec::new();
     let mut visited = HashSet::new();
-    walk_bbolt_page(buf, root_pgid, page_size, false, 0, &mut visited, &mut raw_entries);
+    walk_bbolt_page(
+        buf,
+        root_pgid,
+        page_size,
+        false,
+        0,
+        &mut visited,
+        &mut raw_entries,
+    );
 
     let mut entries: Vec<DecodedHistoryEntry> = raw_entries
         .iter()
@@ -561,7 +572,8 @@ pub(super) async fn read_wsl_file_bytes(path: &str, max_bytes: usize) -> Option<
 
 /// Reads `BuildKit`'s decoded `history.db` entries (including status digest) from `keel-wsl`.
 pub(super) async fn fetch_buildkit_cli_entries() -> Vec<DecodedHistoryEntry> {
-    let Some(raw) = read_wsl_file_bytes(BUILDKIT_HISTORY_DB_PATH, MAX_HISTORY_DB_BYTES).await else {
+    let Some(raw) = read_wsl_file_bytes(BUILDKIT_HISTORY_DB_PATH, MAX_HISTORY_DB_BYTES).await
+    else {
         return Vec::new();
     };
     tokio::task::spawn_blocking(move || parse_buildkit_history_entries(&raw))
@@ -789,8 +801,7 @@ mod tests {
             let pos = payload_cursor - e;
             db[e..e + 4].copy_from_slice(&0u32.to_le_bytes());
             db[e + 4..e + 8].copy_from_slice(&u32::try_from(pos).expect("pos").to_le_bytes());
-            db[e + 8..e + 12]
-                .copy_from_slice(&u32::try_from(k.len()).expect("klen").to_le_bytes());
+            db[e + 8..e + 12].copy_from_slice(&u32::try_from(k.len()).expect("klen").to_le_bytes());
             db[e + 12..e + 16]
                 .copy_from_slice(&u32::try_from(v.len()).expect("vlen").to_le_bytes());
             db[payload_cursor..payload_cursor + k.len()].copy_from_slice(k.as_bytes());
@@ -817,7 +828,9 @@ mod tests {
             "us-west1-docker.pkg.dev/app/web:staging",
             1_796_617_476,
             1_796_617_702,
-            Some(r#"process "/bin/sh -c npm run build" did not complete successfully: exit code: 134"#),
+            Some(
+                r#"process "/bin/sh -c npm run build" did not complete successfully: exit code: 134"#,
+            ),
             None,
             19,
         );

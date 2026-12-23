@@ -23,6 +23,7 @@ pub use ddl::{
     format_ddl_column_default, format_ddl_column_type, is_system_database, ValidatedIdent,
 };
 pub use inspector::inspect_table_structure;
+pub(crate) use metadata::match_dollar_tag;
 pub use metadata::{
     get_table_structure, list_tables, quote_ident_mysql, quote_ident_pg, quote_ident_sqlite,
     validate_where_clause,

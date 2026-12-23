@@ -219,8 +219,11 @@ impl StatusAccumulator {
     }
 
     fn ordered_vertices(&self) -> Vec<&RawVertex> {
-        let mut ordered: Vec<&RawVertex> =
-            self.vertices.values().filter(|v| !v.name.is_empty()).collect();
+        let mut ordered: Vec<&RawVertex> = self
+            .vertices
+            .values()
+            .filter(|v| !v.name.is_empty())
+            .collect();
         ordered.sort_by_key(|v| {
             (
                 v.started_ms.unwrap_or(i64::MAX),
@@ -277,7 +280,9 @@ impl StatusAccumulator {
     /// Returns the lines accepted after `emitted_total`, bounded by what the ring still holds.
     pub(super) fn lines_since(&self, emitted_total: u64) -> Vec<String> {
         let fresh = self.total_lines.saturating_sub(emitted_total);
-        let take = usize::try_from(fresh).unwrap_or(usize::MAX).min(self.logs.len());
+        let take = usize::try_from(fresh)
+            .unwrap_or(usize::MAX)
+            .min(self.logs.len());
         self.logs
             .iter()
             .skip(self.logs.len() - take)
@@ -489,7 +494,10 @@ mod tests {
         );
         assert!(validate_sha256_digest("../etc/passwd").is_none());
         assert!(validate_sha256_digest("sha256:short").is_none());
-        assert!(validate_sha256_digest("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none());
+        assert!(validate_sha256_digest(
+            "sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        )
+        .is_none());
     }
 
     #[test]
@@ -623,7 +631,10 @@ mod tests {
         assert_eq!(acc.total_lines(), 1);
         acc.apply_status_response(&status_log_frame(b"vtx-big", b"tail-without-newline"));
         let (details, _) = acc.into_details();
-        assert_eq!(details.logs.last().map(String::as_str), Some("tail-without-newline"));
+        assert_eq!(
+            details.logs.last().map(String::as_str),
+            Some("tail-without-newline")
+        );
     }
 
     #[test]

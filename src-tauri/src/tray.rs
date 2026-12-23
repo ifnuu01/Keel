@@ -1,8 +1,7 @@
 use crate::contracts::TrayCloseBehavior;
-use crate::docker::EngineLifecycleState;
-use crate::state::{AppState, KEEL_APP_NAME, KEEL_WSL_DISTRO};
+use crate::docker::{EngineLifecycleState, EngineStatus};
+use crate::state::{AppState, KEEL_APP_NAME};
 use crate::telemetry::{self, TELEMETRY_EVENT_NAME};
-use crate::wsl::build_hidden_command;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -113,36 +112,25 @@ pub fn handle_main_window_close_requested(window: &Window, api: &CloseRequestApi
     }
 }
 
-/// Restarts the Docker Engine inside `keel-wsl` (with `CREATE_NO_WINDOW`) and reconnects bollard.
+/// Restarts `dockerd` in the active distro, reconnects, and reports the real outcome to the UI.
 fn spawn_restart_engine_from_tray(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         info!("Restart Engine requested from system tray");
-        let _ = tokio::task::spawn_blocking(|| {
-            let mut cmd = build_hidden_command("wsl.exe");
-            cmd.args([
-                "-d",
-                KEEL_WSL_DISTRO,
-                "-u",
-                "root",
-                "--",
-                "sh",
-                "-c",
-                "service docker restart || rc-service docker restart || true",
-            ]);
-            let _ = cmd.output();
-        })
-        .await;
-
         let state = app.state::<AppState>();
-        let reconnect_res = state.reconnect_docker_client().await;
-        if let Err(err) = &reconnect_res {
-            warn!(error = %err, "Docker Engine reconnect after tray restart reported offline");
-        }
+        let status = match state.restart_engine().await {
+            Ok(status) => {
+                state.start_docker_event_bridge(app.clone());
+                status
+            }
+            Err(err) => {
+                error!(error = %err, "Docker Engine restart from tray failed");
+                update_tray_engine_state(&app, EngineLifecycleState::Stopped);
+                EngineStatus::offline(None, Some(err.to_string()))
+            }
+        };
+        let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
 
         if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
-            if reconnect_res.is_ok() {
-                state.start_docker_event_bridge(app.clone());
-            }
             let configured_gb = state.config.read().await.wsl_memory_gb;
             let active_alerts = state.telemetry.read().await.active_alerts;
             let client = state.docker_client.read().await.clone();

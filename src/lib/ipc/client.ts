@@ -75,6 +75,7 @@ import type {
 	SslMode,
 	TelemetrySnapshot,
 	TruncateTableRequest,
+	EnginePackageVersions,
 	VhdxCompactResult,
 	VolumeSummary,
 	WslConfigUpdate,
@@ -721,6 +722,12 @@ export const keelClient = {
 	compactKeelVhdx(forceShutdownOtherDistros = false): Promise<VhdxCompactResult> {
 		return invokeCommand<VhdxCompactResult>('compact_keel_vhdx', { forceShutdownOtherDistros });
 	},
+	getEnginePackageVersions(): Promise<EnginePackageVersions> {
+		return invokeCommand<EnginePackageVersions>('get_engine_package_versions');
+	},
+	upgradeEnginePackages(): Promise<EnginePackageVersions> {
+		return invokeCommand<EnginePackageVersions>('upgrade_engine_packages');
+	},
 	getCliShimStatus(): Promise<CliShimStatus> {
 		return invokeCommand<CliShimStatus>('get_cli_shim_status');
 	},
@@ -740,11 +747,11 @@ export const keelClient = {
 		}
 		return invokeCommand<DockerContextSetupResult>('setup_docker_context_keel', { activate });
 	},
-	async restartWsl2(): Promise<EngineStatus> {
+	async restartWsl2(forceShutdownOtherDistros = false): Promise<EngineStatus> {
 		if (!isTauriRuntime()) {
 			return mockConnectedEngineStatus('WSL2 restarted (mock mode)');
 		}
-		return invokeCommand<EngineStatus>('restart_wsl2');
+		return invokeCommand<EngineStatus>('restart_wsl2', { forceShutdownOtherDistros });
 	},
 	scanDevRadar(): Promise<DevRadarReport> {
 		return invokeCommand<DevRadarReport>('scan_dev_radar');

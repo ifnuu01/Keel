@@ -445,22 +445,18 @@ pub(super) fn validate_ports(ports: &[PortBinding]) -> KeelResult<()> {
     Ok(())
 }
 
-pub(super) fn build_bollard_config(spec: &CreateContainerSpec) -> KeelResult<Config<String>> {
-    validate_ports(&spec.ports)?;
+#[allow(
+    clippy::zero_sized_map_values,
+    reason = "bollard Config::exposed_ports API requires HashMap<String, HashMap<(), ()>>"
+)]
+type ExposedPorts = HashMap<String, HashMap<(), ()>>;
+type PortBindings = HashMap<String, Option<Vec<BollardPortBinding>>>;
 
-    let restart_policy = match spec.restart_policy.as_deref() {
-        Some(raw) => Some(parse_restart_policy(raw)?),
-        None => None,
-    };
+fn build_port_maps(ports: &[PortBinding]) -> (ExposedPorts, PortBindings) {
+    let mut exposed_ports = ExposedPorts::new();
+    let mut port_bindings = PortBindings::new();
 
-    #[allow(
-        clippy::zero_sized_map_values,
-        reason = "bollard Config::exposed_ports API requires HashMap<String, HashMap<(), ()>>"
-    )]
-    let mut exposed_ports: HashMap<String, HashMap<(), ()>> = HashMap::new();
-    let mut port_bindings: HashMap<String, Option<Vec<BollardPortBinding>>> = HashMap::new();
-
-    for port in &spec.ports {
+    for port in ports {
         let proto = if port.protocol.trim().is_empty() {
             "tcp".to_string()
         } else {
@@ -484,6 +480,19 @@ pub(super) fn build_bollard_config(spec: &CreateContainerSpec) -> KeelResult<Con
             .get_or_insert_with(Vec::new)
             .push(binding);
     }
+
+    (exposed_ports, port_bindings)
+}
+
+pub(super) fn build_bollard_config(spec: &CreateContainerSpec) -> KeelResult<Config<String>> {
+    validate_ports(&spec.ports)?;
+
+    let restart_policy = match spec.restart_policy.as_deref() {
+        Some(raw) => Some(parse_restart_policy(raw)?),
+        None => None,
+    };
+
+    let (exposed_ports, port_bindings) = build_port_maps(&spec.ports);
 
     let mounts: Vec<Mount> = spec
         .mounts
@@ -554,66 +563,215 @@ pub(super) fn build_bollard_config(spec: &CreateContainerSpec) -> KeelResult<Con
     })
 }
 
-/// Builds a replacement [`CreateContainerSpec`] from an inspected container and edit patch,
-/// guaranteeing that all Named Volumes, bind/tmpfs mounts, labels, and networks are preserved.
-pub fn build_recreate_spec(
-    detail: &ContainerDetail,
-    entrypoint: Option<Vec<String>>,
-    working_dir: Option<String>,
+/// Everything needed to create the replacement of an existing container.
+pub(super) struct RecreatePlan {
+    pub(super) name: String,
+    pub(super) config: Config<String>,
+    /// Networks joined after creation; the primary one travels in `config`.
+    pub(super) secondary_networks: Vec<(String, EndpointSettings)>,
+    pub(super) preserved_volumes: Vec<String>,
+    pub(super) networks: Vec<String>,
+}
+
+/// Builds the replacement from the container's own raw configuration and changes only what the
+/// patch names, so limits, healthcheck, devices, capabilities, user, network aliases, anonymous
+/// volumes and any option Keel has no field for survive an edit.
+pub(super) fn build_recreate_plan(
+    raw: &ContainerInspectResponse,
     patch: &ContainerEditSpec,
-) -> KeelResult<CreateContainerSpec> {
-    if let Some(ports) = &patch.ports {
-        validate_ports(ports)?;
+) -> KeelResult<RecreatePlan> {
+    let detail = normalize_container_detail(raw);
+    let short_id: String = detail.summary.id.chars().take(12).collect();
+    let mut host_config = raw.host_config.clone().unwrap_or_default();
+    if host_config.auto_remove == Some(true) {
+        return Err(KeelError::new(
+            "RECREATE_AUTO_REMOVE",
+            "This container was started with --rm: Docker deletes it as soon as it stops, so there would be no backup to roll back to. Create a new container instead.",
+        ));
+    }
+    let mut config = raw.config.clone().map_or_default(Config::from);
+
+    let named = |value: &Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+    let name = named(&patch.name).unwrap_or_else(|| detail.summary.name.clone());
+    config.image = Some(named(&patch.image).unwrap_or_else(|| detail.summary.image.clone()));
+    if let Some(cmd) = &patch.cmd {
+        config.cmd = Some(cmd.clone());
+    }
+    if let Some(env) = &patch.env {
+        config.env = Some(
+            env.iter()
+                .map(|entry| format!("{}={}", entry.key, entry.value))
+                .collect(),
+        );
     }
     if let Some(policy) = &patch.restart_policy {
-        let _ = parse_restart_policy(policy)?;
+        host_config.restart_policy = Some(parse_restart_policy(policy)?);
+    }
+    if let Some(ports) = &patch.ports {
+        validate_ports(ports)?;
+        if !same_ports(ports, &detail.summary.ports) {
+            replace_published_ports(&mut config, &mut host_config, ports);
+        }
     }
 
-    let name = patch
-        .name
-        .clone()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| detail.summary.name.clone());
+    // Docker fills the hostname with the container's own id; a copy would name a dead container.
+    if config.hostname.as_deref() == Some(short_id.as_str()) {
+        config.hostname = None;
+    }
+    keep_unlisted_volumes(raw, &mut host_config);
 
-    let image = patch
-        .image
-        .clone()
-        .filter(|i| !i.trim().is_empty())
-        .unwrap_or_else(|| detail.summary.image.clone());
+    let mode = host_config.network_mode.clone().unwrap_or_default();
+    let shares_other_namespace = mode.starts_with("container:");
+    if shares_other_namespace {
+        config.hostname = None;
+        config.domainname = None;
+        config.exposed_ports = None;
+        host_config.port_bindings = None;
+    }
+    let mut secondary_networks = Vec::new();
+    if mode != "host" && mode != "none" && !shares_other_namespace {
+        let primary = match mode.as_str() {
+            "" | "default" => "bridge",
+            other => other,
+        };
+        let mut attached: Vec<(String, EndpointSettings)> = raw
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.networks.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(network, endpoint)| {
+                let reusable = reusable_endpoint(&network, endpoint, &short_id);
+                (network, reusable)
+            })
+            .collect();
+        attached.sort_by(|a, b| a.0.cmp(&b.0));
+        // `NetworkMode` may hold the network's id instead of its name.
+        let primary_idx = attached
+            .iter()
+            .position(|(network, _)| network == primary)
+            .or_else(|| {
+                let networks = raw.network_settings.as_ref()?.networks.as_ref()?;
+                attached.iter().position(|(network, _)| {
+                    networks
+                        .get(network)
+                        .and_then(|endpoint| endpoint.network_id.as_deref())
+                        == Some(primary)
+                })
+            });
+        if let Some(idx) = primary_idx {
+            let (network, endpoint) = attached.remove(idx);
+            host_config.network_mode = Some(network.clone());
+            config.networking_config = Some(NetworkingConfig {
+                endpoints_config: HashMap::from([(network, endpoint)]),
+            });
+        }
+        secondary_networks = attached;
+    }
+    config.host_config = Some(host_config);
 
-    let cmd = match &patch.cmd {
-        Some(c) => Some(c.clone()),
-        None if !detail.command.is_empty() => Some(detail.command.clone()),
-        None => None,
-    };
-
-    let env = patch.env.clone().unwrap_or_else(|| detail.env.clone());
-    let ports = patch
-        .ports
-        .clone()
-        .unwrap_or_else(|| detail.summary.ports.clone());
-    let restart_policy = patch
-        .restart_policy
-        .clone()
-        .or_else(|| Some(detail.restart_policy.clone()));
-
-    let (named_volumes, other_mounts) = separate_named_volumes(&detail.mounts);
-    let mut preserved_mounts = named_volumes;
-    preserved_mounts.extend(other_mounts);
-
-    Ok(CreateContainerSpec {
-        name: Some(name),
-        image,
-        cmd,
-        entrypoint,
-        working_dir,
-        env,
-        ports,
-        mounts: preserved_mounts,
-        restart_policy,
-        labels: detail.labels.clone(),
-        networks: detail.summary.networks.clone(),
+    let (volumes, _) = separate_named_volumes(&detail.mounts);
+    Ok(RecreatePlan {
+        name,
+        config,
+        secondary_networks,
+        preserved_volumes: volumes.into_iter().map(|volume| volume.source).collect(),
+        networks: detail.summary.networks,
     })
+}
+
+fn same_ports(a: &[PortBinding], b: &[PortBinding]) -> bool {
+    a.len() == b.len() && a.iter().all(|port| b.contains(port))
+}
+
+fn replace_published_ports(
+    config: &mut Config<String>,
+    host_config: &mut HostConfig,
+    ports: &[PortBinding],
+) {
+    let (exposed, bindings) = build_port_maps(ports);
+    let still_exposed = config.exposed_ports.get_or_insert_default();
+    // A port that was only exposed because it was published goes away with its binding.
+    if let Some(previous) = &host_config.port_bindings {
+        still_exposed.retain(|port, _| !previous.contains_key(port));
+    }
+    still_exposed.extend(exposed);
+    host_config.port_bindings = Some(bindings);
+}
+
+/// Re-attaches volumes that only exist at runtime, such as the anonymous volume behind an image's
+/// `VOLUME` instruction. Without this the replacement would start with a new, empty one.
+fn keep_unlisted_volumes(raw: &ContainerInspectResponse, host_config: &mut HostConfig) {
+    let bind_targets: Vec<String> = host_config
+        .binds
+        .iter()
+        .flatten()
+        .filter_map(|bind| bind_destination(bind))
+        .collect();
+    for point in raw.mounts.iter().flatten() {
+        let (Some(MountPointTypeEnum::VOLUME), Some(volume), Some(target)) =
+            (point.typ, &point.name, &point.destination)
+        else {
+            continue;
+        };
+        let listed = bind_targets.iter().any(|bound| bound == target);
+        let declared = host_config
+            .mounts
+            .iter_mut()
+            .flatten()
+            .find(|mount| mount.target.as_deref() == Some(target.as_str()));
+        if let Some(mount) = declared {
+            // `--mount type=volume,target=/x` without a source is anonymous as well.
+            if mount.source.as_deref().is_none_or(str::is_empty) {
+                mount.source = Some(volume.clone());
+            }
+            continue;
+        }
+        if listed {
+            continue;
+        }
+        host_config.mounts.get_or_insert_default().push(Mount {
+            target: Some(target.clone()),
+            source: Some(volume.clone()),
+            typ: Some(MountTypeEnum::VOLUME),
+            read_only: Some(point.rw == Some(false)),
+            ..Default::default()
+        });
+    }
+}
+
+/// Container path of a `source:/target[:options]` bind; the source may be a `C:\...` path.
+fn bind_destination(bind: &str) -> Option<String> {
+    let start = bind.find(":/")? + 1;
+    let target = bind.get(start..)?;
+    Some(target.split(':').next().unwrap_or(target).to_string())
+}
+
+/// Keeps what the user configured on a network attachment and drops what Docker assigned.
+fn reusable_endpoint(
+    network: &str,
+    endpoint: EndpointSettings,
+    short_id: &str,
+) -> EndpointSettings {
+    // The default bridge rejects aliases and static addresses.
+    let is_default_bridge = network == "bridge";
+    let aliases = endpoint
+        .aliases
+        .filter(|_| !is_default_bridge)
+        .map(|aliases| {
+            aliases
+                .into_iter()
+                .filter(|alias| alias != short_id)
+                .collect::<Vec<String>>()
+        })
+        .filter(|aliases| !aliases.is_empty());
+    EndpointSettings {
+        aliases,
+        ipam_config: endpoint.ipam_config.filter(|_| !is_default_bridge),
+        links: endpoint.links,
+        driver_opts: endpoint.driver_opts,
+        ..Default::default()
+    }
 }
 
 // ============================================================================
@@ -688,6 +846,31 @@ pub async fn create_container(
     }
 
     info!(container_id = %response.id, image = %spec.image, "Created container");
+    Ok(response.id)
+}
+
+async fn create_from_plan(client: &DockerClient, plan: &RecreatePlan) -> KeelResult<String> {
+    let options = CreateContainerOptions {
+        name: plan.name.as_str(),
+        platform: None,
+    };
+    let response = client
+        .docker()
+        .create_container(Some(options), plan.config.clone())
+        .await
+        .map_err(|err| map_bollard_error("create_container", err))?;
+
+    for (network, endpoint) in &plan.secondary_networks {
+        let connect_opts = ConnectNetworkOptions {
+            container: response.id.clone(),
+            endpoint_config: endpoint.clone(),
+        };
+        if let Err(err) = client.docker().connect_network(network, connect_opts).await {
+            let _ = remove_container(client, &response.id, true, false).await;
+            return Err(map_bollard_error("connect_network", err));
+        }
+    }
+    info!(container_id = %response.id, "Created replacement container");
     Ok(response.id)
 }
 
@@ -788,7 +971,7 @@ trait RecreateOps {
     fn unpause<'a>(&'a self, id: &'a str) -> BoxFuture<'a, KeelResult<()>>;
     fn stop<'a>(&'a self, id: &'a str, timeout_secs: Option<i64>) -> BoxFuture<'a, KeelResult<()>>;
     fn rename<'a>(&'a self, id: &'a str, new_name: &'a str) -> BoxFuture<'a, KeelResult<()>>;
-    fn create<'a>(&'a self, spec: &'a CreateContainerSpec) -> BoxFuture<'a, KeelResult<String>>;
+    fn create<'a>(&'a self, plan: &'a RecreatePlan) -> BoxFuture<'a, KeelResult<String>>;
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, KeelResult<()>>;
     fn remove<'a>(
         &'a self,
@@ -828,8 +1011,8 @@ impl RecreateOps for DockerRecreateOps<'_> {
         Box::pin(rename_container(self.client, id, new_name))
     }
 
-    fn create<'a>(&'a self, spec: &'a CreateContainerSpec) -> BoxFuture<'a, KeelResult<String>> {
-        Box::pin(create_container(self.client, spec))
+    fn create<'a>(&'a self, plan: &'a RecreatePlan) -> BoxFuture<'a, KeelResult<String>> {
+        Box::pin(create_from_plan(self.client, plan))
     }
 
     fn start<'a>(&'a self, id: &'a str) -> BoxFuture<'a, KeelResult<()>> {
@@ -902,22 +1085,17 @@ async fn edit_recreate_with_ops<O: RecreateOps>(
     // 1. Inspect existing container before any destructive step.
     let raw = ops.inspect_raw(id).await?;
 
-    let entrypoint = raw.config.as_ref().and_then(|c| c.entrypoint.clone());
-    let working_dir = raw.config.as_ref().and_then(|c| c.working_dir.clone());
     let detail = normalize_container_detail(&raw);
     let old_id = detail.summary.id.clone();
     let old_name = detail.summary.name.clone();
     let was_running = matches!(
         detail.summary.state,
-        ContainerState::Running | ContainerState::Restarting
+        ContainerState::Running | ContainerState::Paused | ContainerState::Restarting
     );
 
-    // 2. Build and validate replacement spec BEFORE stopping/renaming the existing container.
-    let new_spec = build_recreate_spec(&detail, entrypoint, working_dir, patch)?;
-    let _ = build_bollard_config(&new_spec)?;
-
-    let (named_volumes, _) = separate_named_volumes(&new_spec.mounts);
-    let preserved_volumes: Vec<String> = named_volumes.iter().map(|v| v.source.clone()).collect();
+    // 2. Build and validate the replacement BEFORE stopping/renaming the existing container.
+    let plan = build_recreate_plan(&raw, patch)?;
+    let preserved_volumes = plan.preserved_volumes.clone();
     let volume_summary = if preserved_volumes.is_empty() {
         "none".to_string()
     } else {
@@ -928,10 +1106,7 @@ async fn edit_recreate_with_ops<O: RecreateOps>(
     if detail.summary.state == ContainerState::Paused {
         ops.unpause(&old_id).await?;
     }
-    if matches!(
-        detail.summary.state,
-        ContainerState::Running | ContainerState::Paused | ContainerState::Restarting
-    ) {
+    if was_running {
         ops.stop(&old_id, Some(10)).await?;
     }
 
@@ -969,8 +1144,8 @@ async fn edit_recreate_with_ops<O: RecreateOps>(
     }
 
     // 5. Create replacement container with preserved Named Volumes & Networks.
-    let new_name = new_spec.name.clone().unwrap_or_else(|| old_name.clone());
-    let new_id = match ops.create(&new_spec).await {
+    let new_name = plan.name.clone();
+    let new_id = match ops.create(&plan).await {
         Ok(created_id) => created_id,
         Err(err) => {
             let rollback_note = rollback_backup(ops, &old_id, &old_name, was_running).await;
@@ -1026,7 +1201,7 @@ async fn edit_recreate_with_ops<O: RecreateOps>(
         new_container_id: new_id,
         name: new_name,
         preserved_volumes,
-        reattached_networks: new_spec.networks,
+        reattached_networks: plan.networks,
     })
 }
 
@@ -1044,7 +1219,7 @@ mod tests {
         Unpause(String),
         Stop(String),
         Rename(String, String),
-        Create(Option<String>),
+        Create(String),
         Start(String),
         Remove(String, bool, bool),
     }
@@ -1137,15 +1312,12 @@ mod tests {
             })
         }
 
-        fn create<'a>(
-            &'a self,
-            spec: &'a CreateContainerSpec,
-        ) -> BoxFuture<'a, KeelResult<String>> {
+        fn create<'a>(&'a self, plan: &'a RecreatePlan) -> BoxFuture<'a, KeelResult<String>> {
             Box::pin(async move {
                 self.calls
                     .lock()
                     .expect("calls lock")
-                    .push(OpCall::Create(spec.name.clone()));
+                    .push(OpCall::Create(plan.name.clone()));
                 if self.fail_create {
                     return Err(KeelError::new("CREATE_FAILED", "mock create failure"));
                 }
@@ -1209,7 +1381,7 @@ mod tests {
             }
             other => panic!("expected backup rename, got {other:?}"),
         }
-        assert_eq!(calls[3], OpCall::Create(Some("web-app".to_string())));
+        assert_eq!(calls[3], OpCall::Create("web-app".to_string()));
         assert_eq!(calls[4], OpCall::Start("new-container-id".to_string()));
         assert_eq!(
             calls[5],
@@ -1323,6 +1495,24 @@ mod tests {
         assert_eq!(
             calls.last(),
             Some(&OpCall::Start("old-container-id".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn recreate_refuses_auto_remove_container_before_touching_it() {
+        let mut ops = MockRecreateOps::new("one-off", ContainerStateStatusEnum::RUNNING);
+        ops.raw.host_config = Some(HostConfig {
+            auto_remove: Some(true),
+            ..Default::default()
+        });
+
+        let err = edit_recreate_with_ops(&ops, "old-container-id", &ContainerEditSpec::default())
+            .await
+            .expect_err("--rm containers cannot be rolled back");
+        assert_eq!(err.code, "RECREATE_AUTO_REMOVE");
+        assert_eq!(
+            ops.recorded_calls(),
+            vec![OpCall::Inspect("old-container-id".to_string())]
         );
     }
 }

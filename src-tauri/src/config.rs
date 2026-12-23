@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tauri_plugin_autostart::ManagerExt;
 use tracing::warn;
@@ -190,9 +192,13 @@ pub fn load_persisted_config(data_dir: &str) -> KeelResult<PersistedConfig> {
     })
 }
 
-/// Loads `AppConfig` at startup, falling back to defaults if missing or unreadable.
+/// Loads `AppConfig` at startup, falling back to the last good backup and then to defaults.
 pub fn load_app_config_or_default(data_dir: &str) -> AppConfig {
-    match load_persisted_config(data_dir) {
+    let persisted = {
+        let _guard = lock_config_file();
+        load_or_recover_config(data_dir)
+    };
+    match persisted {
         Ok(persisted) => {
             let cfg = persisted.to_app_config();
             if validate_app_config(&cfg).is_ok() {
@@ -207,6 +213,74 @@ pub fn load_app_config_or_default(data_dir: &str) -> AppConfig {
             AppConfig::default()
         }
     }
+}
+
+/// Serializes every read-modify-write of `config.json` within this process.
+static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_config_file() -> MutexGuard<'static, ()> {
+    CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Keeps a copy of the current (known good) file next to it as `<name>.bak`.
+pub(crate) fn backup_before_overwrite(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    if let Err(err) = fs::copy(path, sibling_with_suffix(path, ".bak")) {
+        warn!(path = %path.display(), error = %err, "Could not refresh backup copy");
+    }
+}
+
+/// Moves an unreadable file aside so nothing overwrites it, then returns its last good backup.
+pub(crate) fn quarantine_and_read_backup(path: &Path) -> Option<String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let quarantined = sibling_with_suffix(path, &format!(".corrupt-{stamp}"));
+    match fs::rename(path, &quarantined) {
+        Ok(()) => {
+            warn!(path = %path.display(), kept_as = %quarantined.display(), "Damaged file kept aside");
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "Could not move damaged file aside");
+        }
+    }
+    fs::read_to_string(sibling_with_suffix(path, ".bak")).ok()
+}
+
+/// Loads `config.json`; a damaged file is kept aside and the last good backup is used instead.
+/// Fails only when the file exists but cannot be read at all.
+fn load_or_recover_config(data_dir: &str) -> KeelResult<PersistedConfig> {
+    match load_persisted_config(data_dir) {
+        Err(err) if err.code == "CONFIG_PARSE_FAILED" => {
+            warn!(error = %err, "config.json is damaged; recovering");
+            Ok(quarantine_and_read_backup(&config_file_path(data_dir))
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default())
+        }
+        other => other,
+    }
+}
+
+/// Applies `change` to the persisted config as one locked, atomic read-modify-write.
+pub fn update_persisted_config(
+    data_dir: &str,
+    change: impl FnOnce(&mut PersistedConfig),
+) -> KeelResult<()> {
+    let _guard = lock_config_file();
+    let mut persisted = load_or_recover_config(data_dir)?;
+    change(&mut persisted);
+    backup_before_overwrite(&config_file_path(data_dir));
+    save_persisted_config_atomic(data_dir, &persisted)
 }
 
 /// Atomically writes UTF-8 text to `target_path` using a sibling `.tmp` file, `sync_all`, and `rename`.
@@ -293,9 +367,7 @@ pub fn save_persisted_config_atomic(data_dir: &str, config: &PersistedConfig) ->
 
 /// Updates `AppConfig` fields inside `config.json` atomically while preserving `manual_db_connections`.
 pub fn persist_app_config_atomic(data_dir: &str, cfg: &AppConfig) -> KeelResult<()> {
-    let mut persisted = load_persisted_config(data_dir).unwrap_or_default();
-    persisted.apply_app_config(cfg);
-    save_persisted_config_atomic(data_dir, &persisted)
+    update_persisted_config(data_dir, |persisted| persisted.apply_app_config(cfg))
 }
 
 /// Updates manual DB connection metadata inside `config.json` atomically while preserving app settings.
@@ -303,9 +375,9 @@ pub fn save_manual_db_metadata(
     data_dir: &str,
     connections: Vec<ManualDbConnectionMeta>,
 ) -> KeelResult<()> {
-    let mut persisted = load_persisted_config(data_dir).unwrap_or_default();
-    persisted.manual_db_connections = connections;
-    save_persisted_config_atomic(data_dir, &persisted)
+    update_persisted_config(data_dir, |persisted| {
+        persisted.manual_db_connections = connections;
+    })
 }
 
 /// Abstraction over OS autostart registration for deterministic testing of permission failures.
@@ -364,10 +436,9 @@ pub fn apply_config_update(
         autostart.set_enabled(next.launch_at_login)?;
     }
 
-    let mut persisted = load_persisted_config(data_dir).unwrap_or_default();
-    persisted.apply_app_config(next);
-
-    if let Err(save_err) = save_persisted_config_atomic(data_dir, &persisted) {
+    if let Err(save_err) =
+        update_persisted_config(data_dir, |persisted| persisted.apply_app_config(next))
+    {
         // Roll back OS autostart toggle if atomic persistence failed.
         if next.launch_at_login != previous.launch_at_login {
             let _ = autostart.set_enabled(previous.launch_at_login);
@@ -394,6 +465,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn damaged_config_is_kept_aside_and_backup_restores_manual_connections() {
+        let dir = make_temp_dir("damaged");
+        let dir_str = dir.to_string_lossy().to_string();
+        let mut cfg = AppConfig {
+            wsl_memory_gb: 7,
+            ..AppConfig::default()
+        };
+        persist_app_config_atomic(&dir_str, &cfg).expect("first save");
+        cfg.minimize_to_tray = false;
+        persist_app_config_atomic(&dir_str, &cfg).expect("second save writes a backup");
+
+        let path = config_file_path(&dir_str);
+        fs::write(&path, "{ \"wslMemoryGb\": 7, trunc").expect("damage config");
+
+        cfg.launch_at_login = true;
+        persist_app_config_atomic(&dir_str, &cfg).expect("save after damage");
+
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "damaged file must be preserved");
+
+        fs::write(&path, "not json").expect("damage again");
+        assert_eq!(load_app_config_or_default(&dir_str).wsl_memory_gb, 7);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     struct StubAutostart {

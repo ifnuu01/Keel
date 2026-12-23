@@ -27,6 +27,8 @@ test.describe('TKT-KEEL-61: Empty MongoDB Skeleton Fix & Redis DB Dropdown UX', 
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								wslMemoryGb: 4,
@@ -140,6 +142,8 @@ test.describe('TKT-KEEL-61: Empty MongoDB Skeleton Fix & Redis DB Dropdown UX', 
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								wslMemoryGb: 4,

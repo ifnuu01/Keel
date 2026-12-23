@@ -55,7 +55,7 @@ try {
     }
 
     Write-Host "Removing $($ids.Count) keel-test container(s)..."
-    & docker rm -f @ids | Out-Null
+    & docker rm -f -v @ids | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Failed to remove one or more keel-test containers."
         exit 1

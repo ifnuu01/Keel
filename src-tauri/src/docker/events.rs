@@ -7,6 +7,7 @@ use futures_util::StreamExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
@@ -16,6 +17,34 @@ pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 256;
 
 /// Default number of consecutive `/events` stream failures before notifying `AppState` offline.
 pub const DEFAULT_OFFLINE_FAILURE_THRESHOLD: u32 = 3;
+
+/// `entity_type` of the synthetic event published after `/events` (re)connects.
+pub const RESYNC_ENTITY_TYPE: &str = "daemon";
+
+/// `action` of the synthetic event published after `/events` (re)connects.
+///
+/// Events that happened while the stream was down are lost, so every consumer holding derived
+/// state (port forwards, container lists) must reconcile from scratch when it sees this.
+pub const RESYNC_ACTION: &str = "keel_resync";
+
+/// How long the stream must stay open before it counts as (re)connected.
+const RESYNC_SETTLE_DELAY: Duration = Duration::from_secs(1);
+
+/// Returns `true` for the synthetic "stream (re)connected, reconcile everything" event.
+pub fn is_resync_event(event: &DockerDeltaEvent) -> bool {
+    event.entity_type == RESYNC_ENTITY_TYPE && event.action == RESYNC_ACTION
+}
+
+fn resync_event() -> DockerDeltaEvent {
+    DockerDeltaEvent {
+        entity_type: RESYNC_ENTITY_TYPE.to_string(),
+        action: RESYNC_ACTION.to_string(),
+        entity_id: String::new(),
+        timestamp: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+    }
+}
 
 /// Callback invoked when the Docker `/events` watcher observes repeated failures
 /// while the engine is neither sleeping nor waking.
@@ -81,6 +110,11 @@ impl EventWatcherHandle {
     /// Signals the background watcher to stop without blocking.
     pub fn signal_stop(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Returns `true` while the watcher task is still running.
+    pub fn is_alive(&self) -> bool {
+        !*self.shutdown_tx.borrow() && !self.task.inner().is_finished()
     }
 
     /// Signals shutdown and awaits task completion cleanly.
@@ -186,12 +220,23 @@ pub fn spawn_event_watcher_with_offline_hook(
                 .events(Some(EventsOptions::<String>::default()));
 
             let mut stream_had_event = false;
+            let mut resync_pending = true;
+            let settle = tokio::time::sleep(RESYNC_SETTLE_DELAY);
+            tokio::pin!(settle);
 
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             return;
+                        }
+                    }
+                    () = &mut settle, if resync_pending => {
+                        resync_pending = false;
+                        if client.ping_once().await.is_ok() {
+                            consecutive_failures = 0;
+                            offline_notified = false;
+                            let _ = bus.publish(resync_event());
                         }
                     }
                     maybe_item = stream.next() => {

@@ -770,7 +770,7 @@ async fn execute_ddl_statement(pool: &ActiveDbPool, sql: &str, op_label: &str) -
             .await
             .map_err(|_| KeelError::new("DB_DDL_TIMEOUT", format!("{op_label} timed out.")))?
             .map(|_| ()),
-        ActiveDbPool::Mysql(my) => tokio::time::timeout(timeout, sqlx::query(sql).execute(my))
+        ActiveDbPool::Mysql(my) => tokio::time::timeout(timeout, sqlx::Executor::execute(my, sql))
             .await
             .map_err(|_| KeelError::new("DB_DDL_TIMEOUT", format!("{op_label} timed out.")))?
             .map(|_| ()),

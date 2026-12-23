@@ -1,7 +1,7 @@
 use crate::config;
 use crate::contracts::{
-    AppConfig, BuildRecord, BuildStatus, BuildStep, ContainerState, EngineMode, KeelError,
-    KeelResult, TelemetrySnapshot, TrayCloseBehavior,
+    AppConfig, BuildRecord, BuildStatus, BuildStep, EngineMode, KeelError, KeelResult,
+    TelemetrySnapshot, TrayCloseBehavior,
 };
 use crate::databases::DatabaseManager;
 use crate::docker::builds_networks::{
@@ -9,8 +9,9 @@ use crate::docker::builds_networks::{
     CliBuildProgressEvent, MAX_BUILD_LOG_LINES,
 };
 use crate::docker::wsl_bridge::{
-    discover_docker_wsl_distro_outcome_for_mode, ensure_wsl_dockerd_ready, terminate_wsl_distro,
-    touch_dockerd_stop_sentinel, DistroDiscoveryOutcome, RelayBackend,
+    discover_docker_wsl_distro_outcome_for_mode, ensure_wsl_dockerd_ready, restart_dockerd,
+    stop_dockerd_gracefully, terminate_wsl_distro, touch_dockerd_stop_sentinel,
+    DistroDiscoveryOutcome, DockerdStopIntent, RelayBackend,
 };
 use crate::docker::{
     abort_named_pipe_wake, active_wsl_bridge_distro, docker_desktop_exe_exists,
@@ -20,7 +21,7 @@ use crate::docker::{
     DockerClient, DockerClientConfig, DockerEventBus, EngineLifecycleState, EngineStatus,
     EventWatcherHandle, ImportCancellationRegistry, LogsExecManager, OfflineCallback,
     PipeWakeCallback, PushCancellationRegistry, DEFAULT_KEEL_PIPE,
-    DEFAULT_OFFLINE_FAILURE_THRESHOLD,
+    DEFAULT_OFFLINE_FAILURE_THRESHOLD, WAKE_ENGINE_TIMEOUT,
 };
 use crate::telemetry::TelemetryController;
 use crate::wsl::idle_sleep::IdleSleepMonitor;
@@ -168,15 +169,30 @@ where
     }
 }
 
-/// RAII guard incrementing `AppState::active_builds` on creation and decrementing on drop.
-pub struct ActiveBuildGuard {
+/// RAII guard incrementing an `AppState` activity counter on creation and decrementing on drop.
+pub struct ActivityGuard {
     counter: Arc<AtomicUsize>,
 }
 
-impl Drop for ActiveBuildGuard {
+impl ActivityGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for ActivityGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// The engine-owned `/events` watcher together with the endpoint it is attached to.
+struct EngineEventWatcher {
+    endpoint: String,
+    handle: EventWatcherHandle,
 }
 
 /// Shared runtime state managed by Tauri across IPC commands.
@@ -200,6 +216,7 @@ pub struct AppState {
     pub live_cli_builds: Mutex<HashMap<String, LiveCliBuildState>>,
     pub recent_cli_builds: Mutex<VecDeque<CompletedCliBuild>>,
     pub active_builds: Arc<AtomicUsize>,
+    active_engine_tasks: Arc<AtomicUsize>,
     pub data_dir: String,
     minimize_to_tray: AtomicBool,
     tray_close_behavior: Mutex<TrayCloseBehavior>,
@@ -209,7 +226,7 @@ pub struct AppState {
     stop_generation: AtomicU64,
     app_handle: Mutex<Option<AppHandle>>,
     sleep_distro: Mutex<Option<String>>,
-    event_watcher: Mutex<Option<EventWatcherHandle>>,
+    event_watcher: Mutex<Option<EngineEventWatcher>>,
     event_bridge_token: Mutex<Option<CancellationToken>>,
     buildkit_watcher_token: Mutex<Option<CancellationToken>>,
     buildkit_watcher_generation: AtomicU64,
@@ -253,6 +270,7 @@ impl AppState {
             live_cli_builds: Mutex::new(HashMap::new()),
             recent_cli_builds: Mutex::new(VecDeque::new()),
             active_builds: Arc::new(AtomicUsize::new(0)),
+            active_engine_tasks: Arc::new(AtomicUsize::new(0)),
             data_dir,
             minimize_to_tray: AtomicBool::new(minimize_to_tray),
             tray_close_behavior: Mutex::new(tray_close_behavior),
@@ -359,6 +377,11 @@ impl AppState {
         self.quitting.store(true, Ordering::Release);
     }
 
+    /// Reverts [`Self::mark_quitting`] when an update install fails and Keel keeps running.
+    pub fn cancel_quitting(&self) {
+        self.quitting.store(false, Ordering::Release);
+    }
+
     /// Atomically marks the app as quitting. Returns `true` only for the first caller.
     pub fn begin_quitting(&self) -> bool {
         !self.quitting.swap(true, Ordering::AcqRel)
@@ -381,11 +404,19 @@ impl AppState {
     }
 
     /// Marks an image build as in flight and returns an RAII guard that decrements on drop.
-    pub fn begin_build(&self) -> ActiveBuildGuard {
-        self.active_builds.fetch_add(1, Ordering::AcqRel);
-        ActiveBuildGuard {
-            counter: Arc::clone(&self.active_builds),
-        }
+    pub fn begin_build(&self) -> ActivityGuard {
+        ActivityGuard::new(&self.active_builds)
+    }
+
+    /// Marks long-running engine work (pull, push, import, prune, compose) as in flight so
+    /// auto-idle sleep never stops the engine underneath it.
+    pub fn begin_engine_task(&self) -> ActivityGuard {
+        ActivityGuard::new(&self.active_engine_tasks)
+    }
+
+    /// Returns the number of in-flight engine tasks started by Keel itself.
+    pub fn active_engine_tasks_count(&self) -> usize {
+        self.active_engine_tasks.load(Ordering::Acquire)
     }
 
     /// Returns the number of currently active in-flight image builds.
@@ -836,6 +867,11 @@ impl AppState {
                     detail,
                 ))
             }
+            DistroDiscoveryOutcome::ListFailed(reason) => Err(KeelError::with_detail(
+                "WSL_LIST_FAILED",
+                "Could not list WSL2 distros, so Keel cannot tell whether keel-wsl is installed. Your engine data is untouched; try again in a moment.",
+                reason,
+            )),
             DistroDiscoveryOutcome::NotProvisioned => match engine_mode {
                 EngineMode::KeelIsolated => Err(KeelError::new(
                     "KEEL_WSL_NOT_PROVISIONED",
@@ -940,7 +976,21 @@ impl AppState {
                     return Err(err.message);
                 }
 
-                if let Err(err) = ensure_wsl_dockerd_ready(&distro, engine_mode).await {
+                let ready = tokio::time::timeout(
+                    WAKE_ENGINE_TIMEOUT,
+                    ensure_wsl_dockerd_ready(&distro, engine_mode),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(KeelError::new(
+                        "WSL_WAKE_TIMEOUT",
+                        format!(
+                            "Docker Engine did not become ready within {}s",
+                            WAKE_ENGINE_TIMEOUT.as_secs()
+                        ),
+                    ))
+                });
+                if let Err(err) = ready {
                     state.wsl_supervisor.stop();
                     let sleeping_back = EngineStatus::sleeping(Some(distro.clone()));
                     crate::tray::update_tray_engine_state(&app, EngineLifecycleState::Sleeping);
@@ -970,9 +1020,7 @@ impl AppState {
                         post_state.mark_disk_usage_dirty();
                         post_state
                             .ensure_port_forwarder_running(client.clone(), distro_post.clone());
-                        if app_post.get_webview_window("main").is_some() {
-                            post_state.start_docker_event_bridge(app_post.clone());
-                        }
+                        post_state.start_docker_event_bridge(app_post.clone());
                         let mut status = client.to_engine_status(
                             true,
                             Some(distro_post),
@@ -1132,12 +1180,16 @@ impl AppState {
     pub async fn sleep_engine(&self) -> EngineStatus {
         self.stop_docker_event_bridge();
         self.port_forwarder.stop_all().await;
+        let active_distro = self.wsl_supervisor.active_distro();
+        // Containers must exit cleanly before the VM disappears underneath them.
+        let _ = self
+            .shut_down_engine_workloads(active_distro.as_deref())
+            .await;
         stop_wsl_docker_bridge();
         {
             let mut guard = self.docker_client.write().await;
             *guard = None;
         }
-        let active_distro = self.wsl_supervisor.active_distro();
         let distro = active_distro
             .clone()
             .or_else(|| self.sleep_distro.lock().ok().and_then(|g| g.clone()));
@@ -1168,7 +1220,41 @@ impl AppState {
         }
     }
 
-    /// Attempts a bounded parallel graceful stop of all currently `Running` containers so
+    /// Shuts the engine's containers down cleanly before its distro is terminated.
+    ///
+    /// Prefers letting `dockerd` stop everything itself: each container gets its own stop signal
+    /// and grace period, and restart policies still apply on the next start. Falls back to
+    /// stopping containers over the API when `dockerd` could not be asked directly.
+    async fn shut_down_engine_workloads(&self, distro: Option<&str>) -> bool {
+        if is_named_pipe_sleeping() || is_named_pipe_waking() {
+            return true;
+        }
+        if let Some(distro) = distro {
+            if stop_dockerd_gracefully(distro, DockerdStopIntent::Terminate).await {
+                return true;
+            }
+        }
+        let summary = self.gracefully_stop_running_containers().await;
+        !summary.timed_out && summary.failed == 0
+    }
+
+    /// Restarts `dockerd` in the active distro, reconnects and resumes the containers that were
+    /// running, reporting any failure.
+    pub async fn restart_engine(&self) -> KeelResult<EngineStatus> {
+        let distro = self.wsl_supervisor.active_distro();
+        let Some(distro) = distro.filter(|_| !is_named_pipe_sleeping()) else {
+            return self.start_and_connect().await;
+        };
+        self.stop_docker_event_bridge();
+        self.port_forwarder.stop_all().await;
+        let running_before = crate::wsl::running_container_ids(self).await;
+        restart_dockerd(&distro).await?;
+        let status = self.start_and_connect_with_distro(&distro).await?;
+        crate::wsl::start_containers_again(self, &running_before).await;
+        Ok(status)
+    }
+
+    /// Attempts a bounded parallel graceful stop of every container with a live process so
     /// database WAL/transactions can flush cleanly before `keel-wsl` is terminated.
     pub async fn gracefully_stop_running_containers(&self) -> GracefulStopSummary {
         if is_named_pipe_sleeping() || is_named_pipe_waking() {
@@ -1189,11 +1275,7 @@ impl AppState {
         )
         .await;
         let running_ids: Vec<String> = match list_res {
-            Ok(Ok(containers)) => containers
-                .into_iter()
-                .filter(|c| c.state == ContainerState::Running)
-                .map(|c| c.id)
-                .collect(),
+            Ok(Ok(containers)) => containers.into_iter().map(|c| c.id).collect(),
             Ok(Err(err)) => {
                 debug!(error = %err, "Skipping graceful container stop: list_containers failed");
                 return GracefulStopSummary::default();
@@ -1243,7 +1325,9 @@ impl AppState {
         self.stop_docker_event_bridge();
         self.port_forwarder.stop_all().await;
         abort_named_pipe_wake();
-        let _ = self.gracefully_stop_running_containers().await;
+        let _ = self
+            .shut_down_engine_workloads(self.wsl_supervisor.active_distro().as_deref())
+            .await;
         stop_named_pipe_bridge();
         stop_wsl_docker_bridge();
         {
@@ -1278,19 +1362,29 @@ impl AppState {
         self.port_forwarder.start(client, distro, rx);
     }
 
-    /// Starts the Docker `/events` watcher and forwards normalized `DockerDeltaEvent`s to `"main"`.
+    /// Keeps the engine-owned `/events` watcher and port forwarder alive and, when the `"main"`
+    /// window exists, forwards normalized `DockerDeltaEvent`s to it.
     pub fn start_docker_event_bridge(&self, app: AppHandle) {
-        self.stop_docker_event_bridge();
-
-        let client = match self.docker_client.try_read() {
-            Ok(guard) => guard.clone(),
-            Err(_) => None,
+        let Ok(client) = self.docker_client.try_read().map(|guard| guard.clone()) else {
+            // Someone is swapping the client right now: wait for it instead of silently skipping.
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                let client = state.docker_client.read().await.clone();
+                state.attach_docker_event_bridge(&app, client);
+            });
+            return;
         };
+        self.attach_docker_event_bridge(&app, client);
+    }
 
+    fn attach_docker_event_bridge(&self, app: &AppHandle, client: Option<DockerClient>) {
         let Some(client) = client else {
             debug!("Docker client unavailable; skipping Docker event watcher startup");
             return;
         };
+        if self.is_quitting() || is_named_pipe_sleeping() {
+            return;
+        }
 
         if let Some(distro) = active_wsl_bridge_distro()
             .or_else(|| self.wsl_supervisor.active_distro())
@@ -1299,8 +1393,30 @@ impl AppState {
             self.ensure_port_forwarder_running(client.clone(), distro);
         }
 
-        let watcher_pipe = client.active_pipe().to_string();
-        let watcher_app = app.clone();
+        self.ensure_engine_event_watcher(app, &client);
+
+        if app.get_webview_window("main").is_some() {
+            self.start_ui_event_bridge(app.clone(), client.active_pipe().to_string());
+        }
+    }
+
+    /// Starts the `/events` watcher + offline recovery unless one is already alive for the same
+    /// endpoint. Owned by the engine: it keeps running while Keel sits in the tray.
+    fn ensure_engine_event_watcher(&self, app: &AppHandle, client: &DockerClient) {
+        let Ok(mut guard) = self.event_watcher.lock() else {
+            return;
+        };
+        let endpoint = client.active_pipe();
+        if guard
+            .as_ref()
+            .is_some_and(|w| w.endpoint == endpoint && w.handle.is_alive())
+        {
+            return;
+        }
+        if let Some(prev) = guard.take() {
+            prev.handle.signal_stop();
+        }
+
         let offline_app = app.clone();
         let offline_hook: OfflineCallback = Arc::new(move |failures, reason| {
             let app = offline_app.clone();
@@ -1352,24 +1468,30 @@ impl AppState {
                 state.recovery_in_progress.store(false, Ordering::Release);
                 if let Some(status) = recovered {
                     let _ = app.emit(crate::commands::ENGINE_STATUS_EVENT, &status);
-                    if status.connected && app.get_webview_window("main").is_some() {
+                    if status.connected {
                         state.start_docker_event_bridge(app.clone());
                     }
                 }
             })
         });
-        let watcher = spawn_event_watcher_with_offline_hook(
-            client,
+        let handle = spawn_event_watcher_with_offline_hook(
+            client.clone(),
             self.docker_events.clone(),
             BackoffPolicy::new(5, 500, 5_000),
             DEFAULT_OFFLINE_FAILURE_THRESHOLD,
             Some(offline_hook),
         );
-        if let Ok(mut guard) = self.event_watcher.lock() {
-            if let Some(prev) = guard.replace(watcher) {
-                prev.signal_stop();
-            }
-        }
+        *guard = Some(EngineEventWatcher {
+            endpoint: endpoint.to_string(),
+            handle,
+        });
+    }
+
+    /// Forwards delta events and live CLI builds to the `"main"` window until it closes.
+    fn start_ui_event_bridge(&self, app: AppHandle, watcher_pipe: String) {
+        // Disk usage may have changed while no window was listening.
+        self.mark_disk_usage_dirty();
+        let watcher_app = app.clone();
 
         let token = CancellationToken::new();
         let child_token = token.clone();
@@ -1435,7 +1557,8 @@ impl AppState {
         }
     }
 
-    fn stop_docker_event_bridge(&self) {
+    /// Stops only the window-bound event forwarding; the engine watcher keeps running.
+    fn stop_ui_event_bridge(&self) {
         if let Ok(mut guard) = self.buildkit_watcher_token.lock() {
             if let Some(prev) = guard.take() {
                 prev.cancel();
@@ -1446,9 +1569,14 @@ impl AppState {
                 prev.cancel();
             }
         }
+    }
+
+    /// Stops the UI forwarding and the engine-owned `/events` watcher (sleep, stop, restart, quit).
+    pub fn stop_docker_event_bridge(&self) {
+        self.stop_ui_event_bridge();
         if let Ok(mut guard) = self.event_watcher.lock() {
             if let Some(prev) = guard.take() {
-                prev.signal_stop();
+                prev.handle.signal_stop();
             }
         }
     }
@@ -1456,7 +1584,7 @@ impl AppState {
     /// Suspends all window-bound background polling and UI event channels (used on Destroy-on-Close).
     pub fn stop_background_ui_tasks(&self) {
         self.telemetry_controller.stop();
-        self.stop_docker_event_bridge();
+        self.stop_ui_event_bridge();
         self.logs_exec.stop_all();
         self.push_cancellations.cancel_all();
     }
@@ -1464,6 +1592,7 @@ impl AppState {
     /// Cleanly cancels all background tasks, tunnels, bridges, and WSL keepalive on application exit.
     pub fn shutdown_all_background_services(&self) {
         self.stop_background_ui_tasks();
+        self.stop_docker_event_bridge();
         if let Ok(guard) = self.live_ui_builds.lock() {
             for entry in guard.values() {
                 entry.cancel.cancel();
@@ -1485,6 +1614,7 @@ impl AppState {
     pub async fn shutdown_all_background_services_graceful(&self) {
         self.stop_generation.fetch_add(1, Ordering::AcqRel);
         self.stop_background_ui_tasks();
+        self.stop_docker_event_bridge();
         self.port_forwarder.stop_all().await;
         self.idle_sleep_monitor.stop();
         abort_named_pipe_wake();
@@ -1499,7 +1629,11 @@ impl AppState {
             || active_wsl_bridge_distro().is_some()
             || engine_mode == EngineMode::KeelIsolated
         {
-            let _ = self.gracefully_stop_running_containers().await;
+            // Only `keel-wsl` is terminated on quit; in other distros `dockerd` itself stays up.
+            let owned_distro = active_distro
+                .as_deref()
+                .filter(|d| d.eq_ignore_ascii_case(KEEL_WSL_DISTRO));
+            let _ = self.shut_down_engine_workloads(owned_distro).await;
         }
 
         {

@@ -1,5 +1,6 @@
 import type { CliShimStatus, LogLine, WslPrerequisiteReport } from './client';
 import type {
+	EnginePackageVersions,
 	AppConfig,
 	AppInfo,
 	BuildKitCacheEntry,
@@ -49,6 +50,7 @@ export interface MockState {
 	wslStatus: WslStatus;
 	wslPrereqs: WslPrerequisiteReport;
 	cliShim: CliShimStatus;
+	enginePackages: EnginePackageVersions;
 	containers: ContainerDetail[];
 	images: ImageSummary[];
 	volumes: VolumeSummary[];
@@ -866,6 +868,13 @@ export function createPopulatedMockState(): MockState {
 			distroExists: true,
 			distroRunning: true,
 			issues: []
+		},
+		enginePackages: {
+			alpine: '3.21.3',
+			docker: '27.3.1-r5',
+			containerd: '2.0.5-r3',
+			runc: '1.2.8-r0',
+			updateAvailable: true
 		},
 		cliShim: {
 			installed: true,

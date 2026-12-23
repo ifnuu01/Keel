@@ -9,27 +9,33 @@ pub const WIN32_ERROR_CANCELLED: i32 = 1223;
 /// Windows `ERROR_SUCCESS_REBOOT_REQUIRED` exit code returned by Windows feature/WSL installers.
 pub const WIN32_ERROR_SUCCESS_REBOOT_REQUIRED: i32 = 3010;
 
-/// Hardcoded PowerShell UAC launcher invoking `wsl.exe --install --no-distribution`
-/// with zero dynamic interpolation or external inputs (zero shell-injection surface).
-const ELEVATED_WSL_INSTALL_PS: &str = "\
-try { \
-  $p = Start-Process -FilePath 'wsl.exe' -ArgumentList @('--install','--no-distribution') -Verb RunAs -Wait -PassThru -ErrorAction Stop; \
-  if ($null -eq $p) { exit 1 } \
+/// Builds a PowerShell launcher that runs `program` elevated (UAC) and forwards its exit code,
+/// or exits with [`WIN32_ERROR_CANCELLED`] when the user declines.
+///
+/// `argument_list` is a PowerShell list literal and must only contain trusted, quoted values.
+pub(crate) fn build_elevated_launcher_ps(program: &str, argument_list: &str) -> String {
+    format!(
+        "\
+try {{ \
+  $p = Start-Process -FilePath '{program}' -ArgumentList @({argument_list}) -Verb RunAs -Wait -PassThru -ErrorAction Stop; \
+  if ($null -eq $p) {{ exit 1 }} \
   exit $p.ExitCode \
-} catch { \
+}} catch {{ \
   $ex = $_.Exception; \
   $isCancel = $false; \
-  while ($null -ne $ex) { \
-    if (($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) -or ($ex.HResult -eq -2147023673)) { \
+  while ($null -ne $ex) {{ \
+    if (($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) -or ($ex.HResult -eq -2147023673)) {{ \
       $isCancel = $true; \
       break \
-    } \
+    }} \
     $ex = $ex.InnerException \
-  } \
-  if ($isCancel) { exit 1223 } \
+  }} \
+  if ($isCancel) {{ exit 1223 }} \
   [Console]::Error.WriteLine($_.Exception.Message); \
   exit 1 \
-}";
+}}"
+    )
+}
 
 /// Domain outcome of attempting one-click UAC WSL2 enablement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +118,7 @@ pub fn enable_wsl2_elevated(
         return Ok((WslEnableOutcome::AlreadyEnabled, before));
     }
 
+    let launcher = build_elevated_launcher_ps("wsl.exe", "'--install','--no-distribution'");
     let output = runner.run(
         "powershell.exe",
         &[
@@ -120,7 +127,7 @@ pub fn enable_wsl2_elevated(
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            ELEVATED_WSL_INSTALL_PS,
+            &launcher,
         ],
     )?;
 

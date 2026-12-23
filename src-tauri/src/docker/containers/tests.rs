@@ -1,9 +1,9 @@
 use super::*;
-use crate::contracts::{
-    ContainerDetail, ContainerState, ContainerSummary, EnvEntry, MountEntry, MountKind, PortBinding,
-};
+use crate::contracts::{ContainerState, ContainerSummary, MountKind, PortBinding};
 use bollard::errors::Error as BollardError;
-use bollard::models::{MountPoint, MountPointTypeEnum};
+use bollard::models::{
+    ContainerInspectResponse, MountPoint, MountPointTypeEnum, RestartPolicyNameEnum,
+};
 use std::collections::HashMap;
 
 #[test]
@@ -172,45 +172,54 @@ fn rename_conflict_409_returns_user_readable_validation_error() {
     assert!(err.message.contains("pg-dev"));
 }
 
-#[test]
-fn build_recreate_spec_preserves_named_volumes_and_networks() {
-    let detail = ContainerDetail {
-        summary: ContainerSummary {
-            id: "old-1".to_string(),
-            name: "pg-dev".to_string(),
-            image: "postgres:16".to_string(),
-            state: ContainerState::Running,
-            status: "running".to_string(),
-            compose_project: None,
-            compose_service: None,
-            ports: vec![PortBinding {
-                host_ip: "127.0.0.1".to_string(),
-                host_port: Some(5432),
-                container_port: 5432,
-                protocol: "tcp".to_string(),
-            }],
-            created_at: 0,
-            cpu_pct: None,
-            memory_mb: None,
-            networks: vec!["backend".to_string(), "bridge".to_string()],
+fn inspect_fixture() -> ContainerInspectResponse {
+    serde_json::from_value(serde_json::json!({
+        "Id": "0123456789abcdef",
+        "Name": "/pg-dev",
+        "State": { "Status": "running" },
+        "Config": {
+            "Hostname": "0123456789ab",
+            "User": "postgres",
+            "Tty": true,
+            "Image": "postgres:16",
+            "Cmd": ["postgres"],
+            "Env": ["POSTGRES_DB=app"],
+            "ExposedPorts": { "5432/tcp": {}, "9000/tcp": {} },
+            "Healthcheck": { "Test": ["CMD", "pg_isready"], "Interval": 5_000_000_000_i64 },
+            "StopSignal": "SIGINT",
+            "Labels": { "team": "core" }
         },
-        command: vec!["postgres".to_string()],
-        restart_policy: "unless-stopped".to_string(),
-        env: vec![EnvEntry {
-            key: "POSTGRES_DB".to_string(),
-            value: "app".to_string(),
-            is_secret: false,
-        }],
-        mounts: vec![MountEntry {
-            mount_type: MountKind::Volume,
-            source: "pg_data".to_string(),
-            destination: "/var/lib/postgresql/data".to_string(),
-            read_only: false,
-            is_windows_ntfs_path: false,
-        }],
-        labels: HashMap::new(),
-    };
+        "HostConfig": {
+            "NetworkMode": "backend",
+            "Memory": 268_435_456,
+            "NanoCpus": 1_500_000_000,
+            "CapAdd": ["SYS_NICE"],
+            "Privileged": false,
+            "ExtraHosts": ["host.docker.internal:host-gateway"],
+            "Binds": ["pg_data:/var/lib/postgresql/data", "C:\\seed:/seed:ro"],
+            "PortBindings": { "5432/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "5432" }] },
+            "RestartPolicy": { "Name": "unless-stopped" }
+        },
+        "Mounts": [
+            { "Type": "volume", "Name": "pg_data", "Source": "/x", "Destination": "/var/lib/postgresql/data", "RW": true },
+            { "Type": "volume", "Name": "anon123", "Source": "/y", "Destination": "/cache", "RW": true },
+            { "Type": "bind", "Source": "C:\\seed", "Destination": "/seed", "RW": false }
+        ],
+        "NetworkSettings": { "Networks": {
+            "backend": {
+                "Aliases": ["0123456789ab", "db"],
+                "IPAMConfig": { "IPv4Address": "172.30.0.9" },
+                "NetworkID": "net-1", "EndpointID": "ep-1", "Gateway": "172.30.0.1",
+                "IPAddress": "172.30.0.9", "MacAddress": "02:42:ac:1e:00:09"
+            },
+            "bridge": { "Aliases": null, "NetworkID": "net-0", "IPAddress": "172.17.0.2" }
+        } }
+    }))
+    .expect("inspect fixture")
+}
 
+#[test]
+fn recreate_plan_changes_only_the_patched_fields() {
     let patch = ContainerEditSpec {
         ports: Some(vec![PortBinding {
             host_ip: "127.0.0.1".to_string(),
@@ -221,15 +230,81 @@ fn build_recreate_spec_preserves_named_volumes_and_networks() {
         restart_policy: Some("always".to_string()),
         ..Default::default()
     };
+    let raw = inspect_fixture();
+    let plan = build_recreate_plan(&raw, &patch).expect("plan");
+    let config = plan.config;
+    let host = config.host_config.expect("host config");
 
-    let rebuilt = build_recreate_spec(&detail, None, None, &patch);
-    assert!(rebuilt.is_ok());
-    if let Ok(spec) = rebuilt {
-        assert_eq!(spec.mounts.len(), 1);
-        assert_eq!(spec.mounts[0].mount_type, MountKind::Volume);
-        assert_eq!(spec.mounts[0].source, "pg_data");
-        assert_eq!(spec.networks, vec!["backend", "bridge"]);
-        assert_eq!(spec.ports[0].host_port, Some(5433));
-        assert_eq!(spec.restart_policy.as_deref(), Some("always"));
+    // Patched
+    let bindings = host.port_bindings.expect("bindings");
+    let pg = bindings["5432/tcp"].as_ref().expect("pg binding");
+    assert_eq!(pg[0].host_port.as_deref(), Some("5433"));
+    assert_eq!(
+        host.restart_policy.and_then(|p| p.name),
+        Some(RestartPolicyNameEnum::ALWAYS)
+    );
+
+    // Untouched
+    let old = raw.host_config.expect("old host config");
+    assert_eq!(host.memory, old.memory);
+    assert_eq!(host.nano_cpus, old.nano_cpus);
+    assert_eq!(host.cap_add, old.cap_add);
+    assert_eq!(host.extra_hosts, old.extra_hosts);
+    assert_eq!(host.binds, old.binds);
+    assert_eq!(config.user.as_deref(), Some("postgres"));
+    assert_eq!(config.tty, Some(true));
+    assert_eq!(config.stop_signal.as_deref(), Some("SIGINT"));
+    assert!(config.healthcheck.is_some());
+    assert_eq!(config.env, Some(vec!["POSTGRES_DB=app".to_string()]));
+    let exposed = config.exposed_ports.expect("exposed");
+    assert!(exposed.contains_key("9000/tcp") && exposed.contains_key("5432/tcp"));
+    assert_eq!(
+        config.hostname, None,
+        "generated hostname must not be copied"
+    );
+}
+
+#[test]
+fn recreate_plan_keeps_anonymous_volumes_and_network_identity() {
+    let plan =
+        build_recreate_plan(&inspect_fixture(), &ContainerEditSpec::default()).expect("plan");
+    let host = plan.config.host_config.expect("host config");
+
+    let mounts = host.mounts.expect("anonymous volume mount");
+    assert_eq!(mounts.len(), 1, "listed binds must not be mounted twice");
+    assert_eq!(mounts[0].source.as_deref(), Some("anon123"));
+    assert_eq!(mounts[0].target.as_deref(), Some("/cache"));
+
+    let endpoints = plan
+        .config
+        .networking_config
+        .expect("primary network")
+        .endpoints_config;
+    let backend = &endpoints["backend"];
+    assert_eq!(backend.aliases, Some(vec!["db".to_string()]));
+    assert_eq!(
+        backend
+            .ipam_config
+            .as_ref()
+            .and_then(|ipam| ipam.ipv4_address.as_deref()),
+        Some("172.30.0.9")
+    );
+    assert_eq!(backend.endpoint_id, None);
+    assert_eq!(backend.mac_address, None);
+    assert_eq!(plan.secondary_networks.len(), 1);
+    assert_eq!(plan.secondary_networks[0].0, "bridge");
+    assert_eq!(plan.networks, vec!["backend", "bridge"]);
+}
+
+#[test]
+fn recreate_plan_leaves_shared_network_namespaces_alone() {
+    for mode in ["host", "none", "container:abc"] {
+        let mut raw = inspect_fixture();
+        if let Some(host) = raw.host_config.as_mut() {
+            host.network_mode = Some(mode.to_string());
+        }
+        let plan = build_recreate_plan(&raw, &ContainerEditSpec::default()).expect("plan");
+        assert!(plan.config.networking_config.is_none(), "{mode}");
+        assert!(plan.secondary_networks.is_empty(), "{mode}");
     }
 }

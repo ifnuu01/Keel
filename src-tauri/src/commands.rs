@@ -120,7 +120,7 @@ pub async fn get_engine_status(state: State<'_, AppState>) -> KeelResult<EngineS
 pub async fn start_engine(app: AppHandle, state: State<'_, AppState>) -> KeelResult<EngineStatus> {
     let result = state.start_and_connect().await;
 
-    if result.is_ok() && app.get_webview_window("main").is_some() {
+    if result.is_ok() {
         state.start_docker_event_bridge(app.clone());
     }
 
@@ -200,7 +200,7 @@ pub async fn reconnect_engine(
         },
     };
 
-    if status.connected && app.get_webview_window("main").is_some() {
+    if status.connected {
         state.start_docker_event_bridge(app.clone());
     }
     let _ = app.emit(ENGINE_STATUS_EVENT, &status);
@@ -345,6 +345,7 @@ pub async fn edit_recreate_container(
         let _ = validate_non_empty("Image", image)?;
     }
     let client = state.get_docker_client().await?;
+    let _task = state.begin_engine_task();
     docker::edit_recreate(&client, valid_id, &patch).await
 }
 
@@ -364,6 +365,7 @@ pub async fn compose_up(
 ) -> KeelResult<ComposeActionResult> {
     let _ = validate_non_empty("Compose project", &spec.project)?;
     let client = state.get_docker_client().await?;
+    let _task = state.begin_engine_task();
     docker::compose_up(&client, &spec).await
 }
 
@@ -415,6 +417,7 @@ pub async fn pull_image(
     }
 
     let client = state.get_docker_client().await?;
+    let _task = state.begin_engine_task();
     docker::pull_image(&client, valid_image, tag.as_deref(), auth.as_ref(), |ev| {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.emit(DOCKER_PULL_PROGRESS_EVENT, &ev);
@@ -485,6 +488,7 @@ pub async fn prune_reclaimable(
     options: Option<PruneOptions>,
 ) -> KeelResult<PruneSummary> {
     let client = state.get_docker_client().await?;
+    let _task = state.begin_engine_task();
     docker::prune_reclaimable(&client, options.unwrap_or_default()).await
 }
 
@@ -529,6 +533,7 @@ pub async fn push_image(
     })??;
 
     let client = state.get_docker_client().await?;
+    let _task = state.begin_engine_task();
     let cancel_token = state.push_cancellations.register(&push_id);
     let result = docker::push_image(&client, &request, auth.as_ref(), cancel_token, |ev| {
         if let Some(window) = app.get_webview_window("main") {
@@ -557,6 +562,7 @@ pub async fn get_docker_daemon_config() -> KeelResult<DockerDaemonConfig> {
 
 #[tauri::command]
 pub async fn update_docker_daemon_config(
+    app: AppHandle,
     state: State<'_, AppState>,
     update: DockerDaemonConfigUpdate,
 ) -> KeelResult<DockerDaemonConfig> {
@@ -565,17 +571,25 @@ pub async fn update_docker_daemon_config(
         enabled: update.buildkit_gc_enabled,
         keep_storage_gb: update.buildkit_gc_keep_storage_gb,
     };
-    let cfg = daemon_config::update_daemon_config(
+    let mut running_before = Vec::new();
+    if apply_mode == DaemonApplyMode::SaveAndRestart {
+        running_before = crate::wsl::running_container_ids(&state).await;
+        // An intentional restart must not look like an engine crash to the offline watcher.
+        state.stop_docker_event_bridge();
+    }
+    let result = daemon_config::update_daemon_config(
         &update.insecure_registries,
         &update.registry_mirrors,
         gc_update,
         apply_mode,
     )
-    .await?;
+    .await;
     if apply_mode == DaemonApplyMode::SaveAndRestart {
         let _ = state.reconnect_docker_client().await;
+        crate::wsl::start_containers_again(&state, &running_before).await;
+        state.start_docker_event_bridge(app);
     }
-    Ok(cfg)
+    result
 }
 
 #[tauri::command]

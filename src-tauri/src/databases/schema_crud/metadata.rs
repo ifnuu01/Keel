@@ -117,7 +117,7 @@ fn normalize_where_prefix(raw: Option<&str>) -> Option<&str> {
     }
 }
 
-fn match_dollar_tag(rest: &str) -> Option<&str> {
+pub(crate) fn match_dollar_tag(rest: &str) -> Option<&str> {
     let after_first = rest.strip_prefix('$')?;
     let end_dollar = after_first.find('$')?;
     let tag = after_first.get(..end_dollar)?;

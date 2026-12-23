@@ -51,9 +51,8 @@ Get the latest installers for **Windows 10 / 11 (x64)** from **[GitHub Latest Re
 
 | Package | Size | Description |
 |---|---|---|
-| `Keel_0.1.1_x64-setup.exe` | **4.97 MB** | **Recommended.** Lightweight NSIS Windows installer with automatic WSL2 onboarding check. |
-| `Keel_0.1.1_x64_en-US.msi` | **7.18 MB** | Standard Microsoft Installer (`.msi`) package for managed Windows deployments. |
-| `keel.exe` | **13.4 MB** | **Portable.** Standalone Windows executable with zero installation required. |
+| `Keel_<version>_x64-setup.exe` | **~6 MB** | **Recommended.** Lightweight NSIS Windows installer with automatic WSL2 onboarding check. |
+| `Keel_<version>_x64_en-US.msi` | **~9 MB** | Standard Microsoft Installer (`.msi`) package for managed Windows deployments. |
 
 <details>
 <summary><b>Building From Source</b></summary>

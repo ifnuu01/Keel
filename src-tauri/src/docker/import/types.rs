@@ -308,20 +308,26 @@ pub fn parse_import_cli_args(args: &[String]) -> Option<Result<ImportCliOptions,
             "--json" => opts.json = true,
             "--images" => {
                 let Some(val) = args.get(idx + 1) else {
-                    return Some(Err(String::from("--images expects a comma-separated value")));
+                    return Some(Err(String::from(
+                        "--images expects a comma-separated value",
+                    )));
                 };
                 opts.images.extend(split_csv_args(val));
                 idx += 1;
             }
             "--volumes" => {
                 let Some(val) = args.get(idx + 1) else {
-                    return Some(Err(String::from("--volumes expects a comma-separated value")));
+                    return Some(Err(String::from(
+                        "--volumes expects a comma-separated value",
+                    )));
                 };
                 opts.volumes.extend(split_csv_args(val));
                 idx += 1;
             }
             other => {
-                return Some(Err(format!("Unknown argument '{other}' for import docker-desktop")));
+                return Some(Err(format!(
+                    "Unknown argument '{other}' for import docker-desktop"
+                )));
             }
         }
         idx += 1;
@@ -344,10 +350,16 @@ mod tests {
 
     #[test]
     fn platform_warning_flags_arm64_and_windows_images() {
-        assert_eq!(platform_warning_for_arch(Some("linux"), Some("amd64")), None);
-        assert_eq!(platform_warning_for_arch(Some("linux"), Some("x86_64")), None);
-        let arm = platform_warning_for_arch(Some("linux"), Some("arm64"))
-            .expect("arm64 should warn");
+        assert_eq!(
+            platform_warning_for_arch(Some("linux"), Some("amd64")),
+            None
+        );
+        assert_eq!(
+            platform_warning_for_arch(Some("linux"), Some("x86_64")),
+            None
+        );
+        let arm =
+            platform_warning_for_arch(Some("linux"), Some("arm64")).expect("arm64 should warn");
         assert!(arm.contains("arm64"));
         let win = platform_warning_for_arch(Some("windows"), Some("amd64"))
             .expect("windows image should warn");
@@ -356,8 +368,9 @@ mod tests {
 
     #[test]
     fn disk_space_guard_blocks_when_free_plus_headroom_insufficient() {
-        let err = check_disk_space_guard(5 * 1024 * 1024 * 1024, Some(5 * 1024 * 1024 * 1024), false)
-            .expect_err("should block without 1GB headroom");
+        let err =
+            check_disk_space_guard(5 * 1024 * 1024 * 1024, Some(5 * 1024 * 1024 * 1024), false)
+                .expect_err("should block without 1GB headroom");
         assert_eq!(err.code, "IMPORT_INSUFFICIENT_DISK");
 
         check_disk_space_guard(5 * 1024 * 1024 * 1024, Some(5 * 1024 * 1024 * 1024), true)
@@ -368,12 +381,9 @@ mod tests {
 
     #[test]
     fn validate_source_vs_keel_blocks_self_import() {
-        assert!(validate_source_vs_keel_endpoint(
-            "//./pipe/keel_docker_engine",
-            None,
-            None
-        )
-        .is_err());
+        assert!(
+            validate_source_vs_keel_endpoint("//./pipe/keel_docker_engine", None, None).is_err()
+        );
         assert!(validate_source_vs_keel_endpoint(
             "//./pipe/docker_engine",
             Some("//./pipe/docker_engine"),

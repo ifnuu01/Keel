@@ -45,6 +45,9 @@ pub const WSL_DOCKERD_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for `wsl.exe --terminate <distro>` recovery/stop calls.
 pub const WSL_TERMINATE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Upper bound for a clean `dockerd` shutdown (the in-distro script itself waits up to 20 s).
+pub const WSL_DOCKERD_STOP_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Maximum concurrent client connections allowed on the loopback HTTP fallback bridge.
 pub const MAX_CONCURRENT_BRIDGE_CONNECTIONS: usize = 64;
 
@@ -102,6 +105,8 @@ pub enum DistroDiscoveryOutcome {
         caps: DistroCapabilities,
     },
     NotProvisioned,
+    /// `wsl.exe -l -v` itself failed, so nothing is known about the installed distros.
+    ListFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,8 +472,8 @@ async fn discover_distro_outcome_with_runner(
     let decoded = match runner.list_distros().await {
         Ok(stdout) => stdout,
         Err(reason) => {
-            debug!(reason = %reason, "wsl.exe -l -v failed");
-            return DistroDiscoveryOutcome::NotProvisioned;
+            warn!(reason = %reason, "wsl.exe -l -v failed");
+            return DistroDiscoveryOutcome::ListFailed(reason);
         }
     };
 
@@ -687,6 +692,68 @@ pub async fn touch_dockerd_stop_sentinel(distro: &str) {
     }
 }
 
+/// What should happen after `dockerd` has shut down cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerdStopIntent {
+    /// The distro is about to be terminated: `dockerd` must stay down.
+    Terminate,
+    /// The supervisor loop (or systemd) must bring `dockerd` straight back up.
+    Restart,
+}
+
+/// Builds the script that asks `dockerd` itself to shut down (`SIGTERM`) and waits for it.
+///
+/// `dockerd` stops every container with its own stop signal and grace period first, and unlike
+/// `docker stop` it does not mark them as manually stopped, so restart policies still apply the
+/// next time the engine starts.
+pub fn build_graceful_dockerd_stop_script(intent: DockerdStopIntent) -> String {
+    let (prepare, systemctl_action) = match intent {
+        DockerdStopIntent::Terminate => (
+            format!("mkdir -p /run; touch {WSL_DOCKERD_STOP_SENTINEL}; "),
+            "stop docker.socket docker.service",
+        ),
+        DockerdStopIntent::Restart => (String::new(), "restart docker.service"),
+    };
+    format!(
+        concat!(
+            "{prepare}",
+            "if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null; then ",
+            "  systemctl {action}; exit $?; ",
+            "fi; ",
+            "PID=$(pgrep -x dockerd | head -n 1); ",
+            "if [ -z \"$PID\" ]; then exit 0; fi; ",
+            "kill -TERM \"$PID\" 2>/dev/null; ",
+            "i=0; ",
+            "while kill -0 \"$PID\" 2>/dev/null; do ",
+            "  if [ \"$i\" -ge 100 ]; then exit 1; fi; ",
+            "  i=$((i + 1)); sleep 0.2; ",
+            "done; ",
+            "exit 0"
+        ),
+        prepare = prepare,
+        action = systemctl_action
+    )
+}
+
+/// Asks `dockerd` inside `distro` to shut down cleanly. Returns `true` once it has exited.
+pub async fn stop_dockerd_gracefully(distro: &str, intent: DockerdStopIntent) -> bool {
+    let script = build_graceful_dockerd_stop_script(intent);
+    match run_wsl_root_sh_timeout(distro, &script, WSL_DOCKERD_STOP_TIMEOUT).await {
+        Ok(out) if out.status.success() => {
+            info!(distro = %distro, ?intent, "dockerd shut down cleanly");
+            true
+        }
+        Ok(out) => {
+            warn!(distro = %distro, status = ?out.status.code(), "dockerd did not exit within its grace period");
+            false
+        }
+        Err(err) => {
+            warn!(distro = %distro, error = %err, "Failed asking dockerd to shut down");
+            false
+        }
+    }
+}
+
 /// Terminates a WSL2 distro asynchronously with a strict timeout.
 pub async fn terminate_wsl_distro(distro: &str) -> KeelResult<()> {
     let distro = validate_distro_name(distro)?;
@@ -736,22 +803,38 @@ async fn is_loopback_bridge_reachable(port: u16, timeout: Duration) -> bool {
     )
 }
 
+/// Exit code of [`DOCKER_READY_SCRIPT`] while `dockerd` is up but still loading containers.
+const DOCKER_SOCK_NOT_ANSWERING: i32 = 3;
+
+/// `dockerd` creates its socket seconds before it answers on it, so the socket file alone does not
+/// mean ready. Distros without `socat` can only be judged by the socket.
+const DOCKER_READY_SCRIPT: &str = concat!(
+    "test -S /var/run/docker.sock && pgrep -x dockerd >/dev/null 2>&1 || exit 1; ",
+    "command -v socat >/dev/null 2>&1 || exit 0; ",
+    "printf 'GET /_ping HTTP/1.0\\r\\n\\r\\n' ",
+    "| timeout 2 socat -t 2 - UNIX-CONNECT:/var/run/docker.sock 2>/dev/null ",
+    "| head -n 1 | grep -q ' 200 ' || exit 3"
+);
+
 async fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()> {
     let deadline = tokio::time::Instant::now() + max_wait;
+    let mut socket_exists = false;
     loop {
-        if let Ok(out) = run_wsl_root_sh_timeout(
-            distro,
-            "test -S /var/run/docker.sock && pgrep -x dockerd >/dev/null 2>&1",
-            WSL_PROBE_TIMEOUT,
-        )
-        .await
+        if let Ok(out) =
+            run_wsl_root_sh_timeout(distro, DOCKER_READY_SCRIPT, WSL_PROBE_TIMEOUT).await
         {
             if out.status.success() {
                 return Ok(());
             }
+            socket_exists = out.status.code() == Some(DOCKER_SOCK_NOT_ANSWERING);
         }
 
         if tokio::time::Instant::now() >= deadline {
+            if socket_exists {
+                // Many containers can take longer than this to load; callers retry their own ping.
+                warn!(distro = %distro, "dockerd is up but does not answer yet");
+                return Ok(());
+            }
             let log_tail = run_wsl_root_sh_timeout(
                 distro,
                 "tail -n 12 /var/log/keel-dockerd.log 2>/dev/null || true",
@@ -786,10 +869,16 @@ async fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()
 ///   so an invalid daemon configuration never spins CPU 100%,
 /// - resets `retries` and `delay` after `>= 30s` of stable uptime so sporadic crashes hours apart
 ///   do not permanently exhaust `max_retries`,
+/// - first keeps Windows -> `127.0.0.1:<published port>` working in WSL2 mirrored mode, where
+///   those connections arrive on `loopback0`. Docker's NAT rule would send them straight to the
+///   container and the replies get lost; accepting them first leaves them to `docker-proxy`.
+///   The interface exists in mirrored mode only, so the rule does nothing elsewhere,
 /// - records its PID in `/run/keel-dockerd-supervisor.pid` to avoid duplicate loops.
 pub fn build_start_dockerd_script() -> &'static str {
     concat!(
         "rm -f /run/keel-dockerd.stop; ",
+        "LO='PREROUTING -i loopback0 -d 127.0.0.0/8 -j ACCEPT'; ",
+        "iptables -w 2 -t nat -C $LO 2>/dev/null || iptables -w 2 -t nat -I $LO 2>/dev/null || true; ",
         "if pgrep -x dockerd >/dev/null 2>&1 && test -S /var/run/docker.sock; then exit 0; fi; ",
         "if command -v service >/dev/null 2>&1; then ",
         "  service docker start </dev/null >/var/log/keel-dockerd.log 2>&1 || true; ",
@@ -836,6 +925,21 @@ async fn ensure_dockerd_async(distro: &str) -> KeelResult<()> {
     }
 
     wait_for_docker_sock(distro, WSL_DOCKERD_START_TIMEOUT).await
+}
+
+/// Restarts `dockerd` inside `distro` through Keel's own supervisor loop (or systemd) and waits
+/// until `/var/run/docker.sock` is ready again.
+///
+/// The Alpine `keel-wsl` image has no `service`/`rc-service`, so those can never restart it.
+pub async fn restart_dockerd(distro: &str) -> KeelResult<()> {
+    let distro = validate_distro_name(distro)?;
+    if !stop_dockerd_gracefully(distro, DockerdStopIntent::Restart).await {
+        return Err(KeelError::new(
+            "DAEMON_RESTART_FAILED",
+            format!("dockerd inside '{distro}' did not stop in time; the engine was not restarted"),
+        ));
+    }
+    ensure_dockerd_async(distro).await
 }
 
 async fn bind_loopback_listener() -> KeelResult<TcpListener> {
@@ -1312,6 +1416,30 @@ mod tests {
         assert!(script.contains("setsid sh -c"));
         assert!(script.contains("nohup sh -c"));
         assert!(script.contains("sleep 0.2"));
+    }
+
+    #[test]
+    fn docker_ready_script_asks_dockerd_instead_of_trusting_the_socket_file() {
+        assert!(DOCKER_READY_SCRIPT.contains(r"GET /_ping HTTP/1.0\r\n\r\n"));
+        assert!(DOCKER_READY_SCRIPT.contains("grep -q ' 200 '"));
+        assert!(DOCKER_READY_SCRIPT.ends_with(&format!("exit {DOCKER_SOCK_NOT_ANSWERING}")));
+    }
+
+    #[test]
+    fn start_dockerd_script_lets_windows_reach_published_ports_in_mirrored_mode() {
+        let script = build_start_dockerd_script();
+        let rule = script
+            .find("-i loopback0 -d 127.0.0.0/8 -j ACCEPT")
+            .unwrap();
+        let already_running = script.find("then exit 0; fi;").unwrap();
+        assert!(
+            rule < already_running,
+            "an engine that is already up needs the rule too"
+        );
+        assert!(
+            script.contains("-t nat -C $LO"),
+            "must not add the rule twice"
+        );
     }
 
     struct MockDiscoveryRunner {

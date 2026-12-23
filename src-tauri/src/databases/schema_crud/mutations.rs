@@ -9,42 +9,120 @@ use std::collections::HashMap;
 /// Maximum rows allowed in a single atomic bulk delete operation.
 pub const MAX_BULK_DELETE_ROWS: usize = 500;
 
+/// Binds every PostgreSQL value as text; [`pg_param`] casts it to the column's own type.
+///
+/// sqlx declares a concrete parameter type in the `Parse` message, so binding a string straight
+/// into a `uuid`, `jsonb`, `numeric`, enum or array column is rejected by the server.
 fn bind_pg<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
-    val: &'q DbCellValue,
+    val: &DbCellValue,
 ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    match val {
-        DbCellValue::Null => query.bind(Option::<String>::None),
-        DbCellValue::Bool(b) => query.bind(*b),
-        DbCellValue::Int(i) => query.bind(*i),
-        DbCellValue::Float(f) => query.bind(*f),
-        DbCellValue::String(s) => query.bind(s.as_str()),
+    query.bind(match val {
+        DbCellValue::Null => None,
+        DbCellValue::Bool(b) => Some(b.to_string()),
+        DbCellValue::Int(i) => Some(i.to_string()),
+        DbCellValue::Float(f) => Some(f.to_string()),
+        DbCellValue::String(s) => Some(s.clone()),
+    })
+}
+
+/// Reads the cast target of every column as `PostgreSQL` itself spells it (quoted and
+/// schema-qualified where needed), so the result is safe to embed in SQL.
+///
+/// Type modifiers are left out on purpose: `$1::varchar(3)` would silently truncate, whereas
+/// assigning an over-long value to the column is an error.
+async fn pg_column_types(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    table: &str,
+) -> KeelResult<HashMap<String, String>> {
+    let rows: Vec<(String, String)> = with_sqlx_timeout(
+        sqlx::query_as(
+            r"
+            SELECT a.attname::text, pg_catalog.format_type(a.atttypid, -1)
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+            ",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(pool),
+        "DB_QUERY_ERROR",
+        "Failed to read PostgreSQL column types.",
+        "Timed out reading PostgreSQL column types.",
+    )
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+fn pg_param(idx: usize, column: &str, types: &HashMap<String, String>) -> String {
+    types
+        .get(column)
+        .map_or_else(|| format!("${idx}"), |ty| format!("${idx}::text::{ty}"))
+}
+
+/// Integers outside JavaScript's exact range travel as strings; turn them back into numbers for
+/// integer columns so the database compares integers and not text or rounded doubles.
+fn exact_integer_cell(columns: &[DbColumnDef], name: &str, val: &DbCellValue) -> DbCellValue {
+    if let DbCellValue::String(raw) = val {
+        let is_integer = columns
+            .iter()
+            .any(|col| col.name == name && is_integer_type(&col.data_type));
+        if is_integer {
+            if let Ok(parsed) = raw.trim().parse::<i64>() {
+                return DbCellValue::Int(parsed);
+            }
+        }
     }
+    val.clone()
+}
+
+fn is_integer_type(data_type: &str) -> bool {
+    let lower = data_type.to_ascii_lowercase();
+    lower.contains("int") && !lower.contains("point") && !lower.contains("interval")
 }
 
 fn bind_mysql<'q>(
     query: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
-    val: &'q DbCellValue,
+    columns: &[DbColumnDef],
+    name: &str,
+    val: &DbCellValue,
 ) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
-    match val {
+    match exact_integer_cell(columns, name, val) {
         DbCellValue::Null => query.bind(Option::<String>::None),
-        DbCellValue::Bool(b) => query.bind(*b),
-        DbCellValue::Int(i) => query.bind(*i),
-        DbCellValue::Float(f) => query.bind(*f),
-        DbCellValue::String(s) => query.bind(s.as_str()),
+        DbCellValue::Bool(b) => query.bind(b),
+        DbCellValue::Int(i) => query.bind(i),
+        DbCellValue::Float(f) => query.bind(f),
+        DbCellValue::String(s) => {
+            // BIGINT UNSIGNED above i64::MAX: a string operand would be compared as a double and
+            // could match a neighbouring row.
+            let unsigned = columns
+                .iter()
+                .any(|col| col.name == name && is_integer_type(&col.data_type))
+                .then(|| s.trim().parse::<u64>().ok())
+                .flatten();
+            match unsigned {
+                Some(big) => query.bind(big),
+                None => query.bind(s),
+            }
+        }
     }
 }
 
 fn bind_sqlite<'q>(
     query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-    val: &'q DbCellValue,
+    columns: &[DbColumnDef],
+    name: &str,
+    val: &DbCellValue,
 ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-    match val {
+    match exact_integer_cell(columns, name, val) {
         DbCellValue::Null => query.bind(Option::<String>::None),
-        DbCellValue::Bool(b) => query.bind(*b),
-        DbCellValue::Int(i) => query.bind(*i),
-        DbCellValue::Float(f) => query.bind(*f),
-        DbCellValue::String(s) => query.bind(s.as_str()),
+        DbCellValue::Bool(b) => query.bind(b),
+        DbCellValue::Int(i) => query.bind(i),
+        DbCellValue::Float(f) => query.bind(f),
+        DbCellValue::String(s) => query.bind(s),
     }
 }
 
@@ -118,11 +196,12 @@ pub async fn insert_row(
     match pool {
         ActiveDbPool::Postgres(pg) => {
             let fq_table = format!("{}.{}", quote_ident_pg(schema)?, quote_ident_pg(table)?);
+            let types = pg_column_types(pg, schema, table).await?;
             let mut quoted_cols = Vec::with_capacity(ordered_keys.len());
             let mut placeholders = Vec::with_capacity(ordered_keys.len());
             for (idx, key) in ordered_keys.iter().enumerate() {
                 quoted_cols.push(quote_ident_pg(key)?);
-                placeholders.push(format!("${}", idx + 1));
+                placeholders.push(pg_param(idx + 1, key, &types));
             }
             let sql = format!(
                 "INSERT INTO {fq_table} ({}) VALUES ({})",
@@ -163,7 +242,7 @@ pub async fn insert_row(
             let mut q = sqlx::query(&sql);
             for key in &ordered_keys {
                 if let Some(val) = values.get(*key) {
-                    q = bind_mysql(q, val);
+                    q = bind_mysql(q, &columns, key, val);
                 }
             }
             let res = with_sqlx_timeout(
@@ -190,7 +269,7 @@ pub async fn insert_row(
             let mut q = sqlx::query(&sql);
             for key in &ordered_keys {
                 if let Some(val) = values.get(*key) {
-                    q = bind_sqlite(q, val);
+                    q = bind_sqlite(q, &columns, key, val);
                 }
             }
             let res = with_sqlx_timeout(
@@ -216,7 +295,11 @@ pub async fn insert_row(
             );
             let args: Vec<DbCellValue> = ordered_keys
                 .iter()
-                .filter_map(|key| values.get(*key).cloned())
+                .filter_map(|key| {
+                    values
+                        .get(*key)
+                        .map(|val| exact_integer_cell(&columns, key, val))
+                })
                 .collect();
             let res = client.execute(&sql, &args).await?;
             Ok(res.affected_row_count)
@@ -314,15 +397,24 @@ pub async fn update_row(
     match pool {
         ActiveDbPool::Postgres(pg) => {
             let fq_table = format!("{}.{}", quote_ident_pg(schema)?, quote_ident_pg(table)?);
+            let types = pg_column_types(pg, schema, table).await?;
             let mut set_parts = Vec::with_capacity(update_keys.len());
             let mut param_idx = 1usize;
             for key in &update_keys {
-                set_parts.push(format!("{} = ${param_idx}", quote_ident_pg(key)?));
+                set_parts.push(format!(
+                    "{} = {}",
+                    quote_ident_pg(key)?,
+                    pg_param(param_idx, key, &types)
+                ));
                 param_idx += 1;
             }
             let mut where_parts = Vec::with_capacity(pk_cols.len());
             for pk in &pk_cols {
-                where_parts.push(format!("{} = ${param_idx}", quote_ident_pg(&pk.name)?));
+                where_parts.push(format!(
+                    "{} = {}",
+                    quote_ident_pg(&pk.name)?,
+                    pg_param(param_idx, &pk.name, &types)
+                ));
                 param_idx += 1;
             }
             let sql = format!(
@@ -372,12 +464,12 @@ pub async fn update_row(
             let mut q = sqlx::query(&sql);
             for key in &update_keys {
                 if let Some(val) = updates.get(*key) {
-                    q = bind_mysql(q, val);
+                    q = bind_mysql(q, &columns, key, val);
                 }
             }
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
-                    q = bind_mysql(q, val);
+                    q = bind_mysql(q, &columns, &pk.name, val);
                 }
             }
             let res = with_sqlx_timeout(
@@ -407,12 +499,12 @@ pub async fn update_row(
             let mut q = sqlx::query(&sql);
             for key in &update_keys {
                 if let Some(val) = updates.get(*key) {
-                    q = bind_sqlite(q, val);
+                    q = bind_sqlite(q, &columns, key, val);
                 }
             }
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
-                    q = bind_sqlite(q, val);
+                    q = bind_sqlite(q, &columns, &pk.name, val);
                 }
             }
             let res = with_sqlx_timeout(
@@ -431,14 +523,14 @@ pub async fn update_row(
             for key in &update_keys {
                 if let Some(val) = updates.get(*key) {
                     set_parts.push(format!("{} = ?", quote_ident_sqlite(key)?));
-                    args.push(val.clone());
+                    args.push(exact_integer_cell(&columns, key, val));
                 }
             }
             let mut where_parts = Vec::with_capacity(pk_cols.len());
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
                     where_parts.push(format!("{} = ?", quote_ident_sqlite(&pk.name)?));
-                    args.push(val.clone());
+                    args.push(exact_integer_cell(&columns, &pk.name, val));
                 }
             }
             let sql = format!(
@@ -490,11 +582,20 @@ fn validate_row_pks(
     Ok(())
 }
 
-fn build_delete_sql_pg(schema: &str, table: &str, pk_cols: &[&DbColumnDef]) -> KeelResult<String> {
+fn build_delete_sql_pg(
+    schema: &str,
+    table: &str,
+    pk_cols: &[&DbColumnDef],
+    types: &HashMap<String, String>,
+) -> KeelResult<String> {
     let fq_table = format!("{}.{}", quote_ident_pg(schema)?, quote_ident_pg(table)?);
     let mut where_parts = Vec::with_capacity(pk_cols.len());
     for (idx, pk) in pk_cols.iter().enumerate() {
-        where_parts.push(format!("{} = ${}", quote_ident_pg(&pk.name)?, idx + 1));
+        where_parts.push(format!(
+            "{} = {}",
+            quote_ident_pg(&pk.name)?,
+            pg_param(idx + 1, &pk.name, types)
+        ));
     }
     Ok(format!(
         "DELETE FROM {fq_table} WHERE {}",
@@ -579,7 +680,8 @@ pub async fn delete_row(
 
     match pool {
         ActiveDbPool::Postgres(pg) => {
-            let sql = build_delete_sql_pg(schema, table, &pk_cols)?;
+            let types = pg_column_types(pg, schema, table).await?;
+            let sql = build_delete_sql_pg(schema, table, &pk_cols, &types)?;
             let mut q = sqlx::query(&sql);
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
@@ -600,7 +702,7 @@ pub async fn delete_row(
             let mut q = sqlx::query(&sql);
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
-                    q = bind_mysql(q, val);
+                    q = bind_mysql(q, &columns, &pk.name, val);
                 }
             }
             let res = with_sqlx_timeout(
@@ -617,7 +719,7 @@ pub async fn delete_row(
             let mut q = sqlx::query(&sql);
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
-                    q = bind_sqlite(q, val);
+                    q = bind_sqlite(q, &columns, &pk.name, val);
                 }
             }
             let res = with_sqlx_timeout(
@@ -634,7 +736,7 @@ pub async fn delete_row(
             let mut args = Vec::with_capacity(pk_cols.len());
             for pk in &pk_cols {
                 if let Some(val) = primary_keys.get(&pk.name) {
-                    args.push(val.clone());
+                    args.push(exact_integer_cell(&columns, &pk.name, val));
                 }
             }
             let res = client.execute(&sql, &args).await?;
@@ -707,7 +809,8 @@ pub async fn delete_rows_bulk(
 
     match pool {
         ActiveDbPool::Postgres(pg) => {
-            let sql = build_delete_sql_pg(schema, table, &pk_cols)?;
+            let types = pg_column_types(pg, schema, table).await?;
+            let sql = build_delete_sql_pg(schema, table, &pk_cols, &types)?;
             tokio::time::timeout(DB_QUERY_TIMEOUT, async {
                 let mut tx = pg.begin().await.map_err(|err| {
                     KeelError::with_detail(
@@ -765,7 +868,7 @@ pub async fn delete_rows_bulk(
                     let mut q = sqlx::query(&sql);
                     for pk in &pk_cols {
                         if let Some(val) = row_pks.get(&pk.name) {
-                            q = bind_mysql(q, val);
+                            q = bind_mysql(q, &columns, &pk.name, val);
                         }
                     }
                     let res = q.execute(&mut *tx).await.map_err(|err| {
@@ -809,7 +912,7 @@ pub async fn delete_rows_bulk(
                     let mut q = sqlx::query(&sql);
                     for pk in &pk_cols {
                         if let Some(val) = row_pks.get(&pk.name) {
-                            q = bind_sqlite(q, val);
+                            q = bind_sqlite(q, &columns, &pk.name, val);
                         }
                     }
                     let res = q.execute(&mut *tx).await.map_err(|err| {
@@ -845,7 +948,7 @@ pub async fn delete_rows_bulk(
                 let mut args = Vec::with_capacity(pk_cols.len());
                 for pk in &pk_cols {
                     if let Some(val) = row_pks.get(&pk.name) {
-                        args.push(val.clone());
+                        args.push(exact_integer_cell(&columns, &pk.name, val));
                     }
                 }
                 stmts.push((sql.clone(), args));

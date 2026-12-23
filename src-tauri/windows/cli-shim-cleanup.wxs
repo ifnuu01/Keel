@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Undoes the CLI shims and User PATH entry on a full MSI uninstall (never on an upgrade). -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <ComponentGroup Id="KeelCliShimCleanup" />
+    <CustomAction
+      Id="KeelRemoveCliShim"
+      Directory="INSTALLDIR"
+      ExeCommand="&quot;[INSTALLDIR]keel-cli.exe&quot; shim-uninstall"
+      Execute="deferred"
+      Impersonate="yes"
+      Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="KeelRemoveCliShim" Before="RemoveFiles">(REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

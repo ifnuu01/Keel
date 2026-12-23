@@ -2,14 +2,33 @@ use crate::contracts::{KeelError, KeelResult};
 use crate::state::KEEL_WSL_DISTRO;
 use crate::wsl::alpine_bootstrap::HOST_GATEWAY_EXTRA_HOST;
 use crate::wsl::vhdx_compact::escape_powershell_single_quoted;
-use crate::wsl::CommandRunner;
+use crate::wsl::{CommandRunner, SystemCommandRunner};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tracing::warn;
 
 /// Standard Windows Docker Engine named pipe alias for `DevContainers` & Testcontainers.
 pub const DOCKER_ENGINE_PIPE: &str = r"//./pipe/docker_engine";
+
+/// Companion console binary the shims call; must match `[[bin]] name` in `Cargo.toml`.
+pub const KEEL_CLI_EXE: &str = "keel-cli.exe";
+
+/// Files Keel owns inside the shim directory.
+const SHIM_FILES: [&str; 4] = [
+    "docker.cmd",
+    "docker-compose.cmd",
+    "keel-docker-pipe.cmd",
+    KEEL_CLI_EXE,
+];
+
+/// Marker proving a shim file was written by Keel.
+const SHIM_MARKER: &str = "Managed by Keel";
+
+/// How long a CLI call waits for a sleeping engine to wake up.
+const SHIM_WAKE_TIMEOUT: Duration = Duration::from_secs(70);
 
 /// Zero-collision Docker CLI context name registered by Keel.
 pub const KEEL_DOCKER_CONTEXT_NAME: &str = "keel";
@@ -258,7 +277,9 @@ pub fn build_wsl_shim_exec_args(
     let mut args = vec![
         String::from("-d"),
         distro.to_string(),
-        String::from("--"),
+        // `--exec` hands the arguments over untouched; `--` would let a Linux shell expand
+        // `$VAR`, `|` and `;` that belong to the user's docker command.
+        String::from("--exec"),
         String::from("docker"),
     ];
     match kind {
@@ -267,6 +288,84 @@ pub fn build_wsl_shim_exec_args(
     }
     args.extend(translated);
     args
+}
+
+/// Outcome of asking the running Keel app for an awake engine before a CLI call.
+enum EngineHold {
+    /// Engine is awake; keeping the pipe open marks the CLI call as activity for idle sleep.
+    Awake(#[allow(dead_code, reason = "held only to keep the pipe connection open")] fs::File),
+    /// Keel answered, but could not wake the engine.
+    WakeFailed(String),
+    /// Keel is not running, so nothing can start the engine.
+    KeelNotRunning,
+}
+
+/// Pings the engine through Keel's Named Pipe, which wakes it when it is sleeping.
+fn hold_engine_awake(pipe: &Path) -> EngineHold {
+    let pipe = pipe.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(ping_engine_pipe(&pipe));
+    });
+    rx.recv_timeout(SHIM_WAKE_TIMEOUT).unwrap_or_else(|_| {
+        EngineHold::WakeFailed("timed out waiting for the engine to wake".to_string())
+    })
+}
+
+fn open_engine_pipe(pipe: &Path) -> std::io::Result<fs::File> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts_left = 20;
+    loop {
+        match fs::OpenOptions::new().read(true).write(true).open(pipe) {
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts_left > 0 => {
+                attempts_left -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn ping_engine_pipe(pipe: &Path) -> EngineHold {
+    let mut file = match open_engine_pipe(pipe) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return EngineHold::KeelNotRunning
+        }
+        Err(err) => return EngineHold::WakeFailed(err.to_string()),
+    };
+    let mut buf = [0u8; 1024];
+    let read = file
+        .write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .and_then(|()| file.read(&mut buf));
+    match read {
+        Ok(n) if buf[..n].starts_with(b"HTTP/1.1 200") => EngineHold::Awake(file),
+        Ok(n) => EngineHold::WakeFailed(
+            String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .last()
+                .unwrap_or("no response")
+                .to_string(),
+        ),
+        Err(err) => EngineHold::WakeFailed(err.to_string()),
+    }
+}
+
+/// Dispatches `keel-cli shim-uninstall`, used by the installers to undo the CLI integration.
+/// Returns `None` when `args` does not start with `"shim-uninstall"`.
+pub fn maybe_handle_shim_uninstall_cli_args(args: &[String]) -> Option<i32> {
+    if args.first().map(String::as_str) != Some("shim-uninstall") {
+        return None;
+    }
+    let data_dir = crate::state::AppState::resolve_default_data_dir();
+    match uninstall_cli_shim(&SystemCommandRunner, Path::new(&data_dir)) {
+        Ok(_) => Some(0),
+        Err(uninstall_err) => {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "Failed to remove Keel CLI shims: {uninstall_err}");
+            Some(1)
+        }
+    }
 }
 
 /// Dispatches `keel-cli shim-exec <docker|docker-compose> [-- <args...>]`.
@@ -303,12 +402,27 @@ pub fn maybe_handle_shim_exec_cli_args(args: &[String]) -> Option<i32> {
         HostGatewayInjection::Enabled,
     );
 
+    let hold = hold_engine_awake(Path::new(crate::docker::KEEL_NAMED_PIPE_WIN));
+    if let EngineHold::WakeFailed(reason) = &hold {
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "Keel could not wake the engine: {reason}");
+    }
+
     match std::process::Command::new("wsl.exe")
         .args(&wsl_args)
         .env_remove("DOCKER_HOST")
         .status()
     {
-        Ok(status) => Some(status.code().unwrap_or(1)),
+        Ok(status) => {
+            if !status.success() && matches!(hold, EngineHold::KeelNotRunning) {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(
+                    err,
+                    "Note: Keel is not running, so the engine may be off. Start Keel and try again."
+                );
+            }
+            Some(status.code().unwrap_or(1))
+        }
         Err(spawn_err) => {
             let mut err = std::io::stderr().lock();
             let _ = writeln!(err, "Failed to invoke wsl.exe for Keel shim: {spawn_err}");
@@ -397,26 +511,49 @@ pub fn setup_docker_context_keel(
     })
 }
 
+/// Renders one CLI shim that forwards through `keel-cli.exe`, falling back to plain `wsl.exe`.
+///
+/// Plain `goto` lines instead of `if (...)` blocks: inside a block `%ERRORLEVEL%` is expanded
+/// before the command runs, so every failed `docker` call would report success to scripts.
+fn render_cmd_shim(shim_command: &str, linux_command: &str) -> String {
+    let lines = [
+        "@echo off".to_string(),
+        "setlocal".to_string(),
+        format!("rem Managed by Keel — translates Windows bind mounts and forwards {shim_command} CLI to {KEEL_WSL_DISTRO}"),
+        "set \"DOCKER_HOST=\"".to_string(),
+        format!("if exist \"%~dp0{KEEL_CLI_EXE}\" goto keel_local"),
+        format!("where {KEEL_CLI_EXE} >nul 2>&1"),
+        "if not errorlevel 1 goto keel_on_path".to_string(),
+        format!("wsl.exe -d {KEEL_WSL_DISTRO} --exec {linux_command} %*"),
+        "exit /b %ERRORLEVEL%".to_string(),
+        ":keel_local".to_string(),
+        format!("\"%~dp0{KEEL_CLI_EXE}\" shim-exec {shim_command} -- %*"),
+        "exit /b %ERRORLEVEL%".to_string(),
+        ":keel_on_path".to_string(),
+        format!("{KEEL_CLI_EXE} shim-exec {shim_command} -- %*"),
+        "exit /b %ERRORLEVEL%".to_string(),
+    ];
+    let mut script = lines.join("\r\n");
+    script.push_str("\r\n");
+    script
+}
+
 /// Generate the lightweight `docker.cmd` shim forwarding to `keel-wsl` via `keel-cli.exe`
 /// for Windows bind-mount translation and clean Linux env (no invalid `npipe://` `DOCKER_HOST`).
 pub fn render_docker_cmd_shim() -> String {
-    format!(
-        "@echo off\r\nsetlocal\r\nrem Managed by Keel — translates Windows bind mounts and forwards docker CLI to {KEEL_WSL_DISTRO}\r\nset \"DOCKER_HOST=\"\r\nif exist \"%~dp0keel-cli.exe\" (\r\n  \"%~dp0keel-cli.exe\" shim-exec docker -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere keel-cli.exe >nul 2>&1\r\nif %ERRORLEVEL%==0 (\r\n  keel-cli.exe shim-exec docker -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwsl.exe -d {KEEL_WSL_DISTRO} -- docker %*\r\nexit /b %ERRORLEVEL%\r\n"
-    )
+    render_cmd_shim("docker", "docker")
 }
 
 /// Generate the lightweight `docker-compose.cmd` shim forwarding to `keel-wsl` via `keel-cli.exe`
 /// for Windows bind-mount translation and clean Linux env (no invalid `npipe://` `DOCKER_HOST`).
 pub fn render_docker_compose_cmd_shim() -> String {
-    format!(
-        "@echo off\r\nsetlocal\r\nrem Managed by Keel — translates Windows bind mounts and forwards docker-compose CLI to {KEEL_WSL_DISTRO}\r\nset \"DOCKER_HOST=\"\r\nif exist \"%~dp0keel-cli.exe\" (\r\n  \"%~dp0keel-cli.exe\" shim-exec docker-compose -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwhere keel-cli.exe >nul 2>&1\r\nif %ERRORLEVEL%==0 (\r\n  keel-cli.exe shim-exec docker-compose -- %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\nwsl.exe -d {KEEL_WSL_DISTRO} -- docker compose %*\r\nexit /b %ERRORLEVEL%\r\n"
-    )
+    render_cmd_shim("docker-compose", "docker compose")
 }
 
 /// Generate the `keel-docker-pipe.cmd` helper exposing `//./pipe/docker_engine` compatibility.
 pub fn render_pipe_bridge_script() -> String {
     format!(
-        "@echo off\r\nsetlocal\r\nrem Managed by Keel — bridges {DOCKER_ENGINE_PIPE} to {KEEL_WSL_DISTRO} /var/run/docker.sock\r\nif exist \"%LOCALAPPDATA%\\Keel\\bin\\npiperelay.exe\" (\r\n  \"%LOCALAPPDATA%\\Keel\\bin\\npiperelay.exe\" -ei -s //./pipe/docker_engine\r\n) else (\r\n  wsl.exe -d {KEEL_WSL_DISTRO} -- socat STDIO UNIX-CONNECT:/var/run/docker.sock\r\n)\r\n"
+        "@echo off\r\nsetlocal\r\nrem Managed by Keel — bridges {DOCKER_ENGINE_PIPE} to {KEEL_WSL_DISTRO} /var/run/docker.sock\r\nif exist \"%LOCALAPPDATA%\\Keel\\bin\\npiperelay.exe\" (\r\n  \"%LOCALAPPDATA%\\Keel\\bin\\npiperelay.exe\" -ei -s //./pipe/docker_engine\r\n) else (\r\n  wsl.exe -d {KEEL_WSL_DISTRO} --exec socat STDIO UNIX-CONNECT:/var/run/docker.sock\r\n)\r\n"
     )
 }
 
@@ -442,11 +579,9 @@ pub fn inspect_cli_shim(runner: &dyn CommandRunner, data_dir: &Path) -> CliShimS
     }
 }
 
-/// Install Windows `docker` / `docker-compose` shims + `//./pipe/docker_engine` helper
-/// and register `%LOCALAPPDATA%\Keel\bin` in the User `PATH`.
-pub fn install_cli_shim(runner: &dyn CommandRunner, data_dir: &Path) -> KeelResult<CliShimStatus> {
-    let shim_dir = resolve_shim_dir(data_dir);
-    fs::create_dir_all(&shim_dir).map_err(|err| {
+/// Writes the shim scripts and copies the sibling `keel-cli.exe` next to them.
+fn write_shim_files(shim_dir: &Path) -> KeelResult<()> {
+    fs::create_dir_all(shim_dir).map_err(|err| {
         KeelError::with_detail(
             "CLI_SHIM_DIR_CREATE_FAILED",
             "Failed to create Keel CLI shim directory",
@@ -454,49 +589,56 @@ pub fn install_cli_shim(runner: &dyn CommandRunner, data_dir: &Path) -> KeelResu
         )
     })?;
 
-    fs::write(shim_dir.join("docker.cmd"), render_docker_cmd_shim()).map_err(|err| {
-        KeelError::with_detail(
-            "CLI_SHIM_WRITE_FAILED",
-            "Failed to write docker.cmd shim",
-            err.to_string(),
-        )
-    })?;
+    let scripts = [
+        ("docker.cmd", render_docker_cmd_shim()),
+        ("docker-compose.cmd", render_docker_compose_cmd_shim()),
+        ("keel-docker-pipe.cmd", render_pipe_bridge_script()),
+    ];
+    for (file, body) in scripts {
+        fs::write(shim_dir.join(file), body).map_err(|err| {
+            KeelError::with_detail(
+                "CLI_SHIM_WRITE_FAILED",
+                format!("Failed to write {file}"),
+                err.to_string(),
+            )
+        })?;
+    }
 
-    fs::write(
-        shim_dir.join("docker-compose.cmd"),
-        render_docker_compose_cmd_shim(),
-    )
-    .map_err(|err| {
-        KeelError::with_detail(
-            "CLI_SHIM_WRITE_FAILED",
-            "Failed to write docker-compose.cmd shim",
-            err.to_string(),
-        )
-    })?;
-
-    fs::write(
-        shim_dir.join("keel-docker-pipe.cmd"),
-        render_pipe_bridge_script(),
-    )
-    .map_err(|err| {
-        KeelError::with_detail(
-            "CLI_SHIM_WRITE_FAILED",
-            "Failed to write keel-docker-pipe.cmd helper",
-            err.to_string(),
-        )
-    })?;
-
-    // Best-effort copy sibling `keel-cli.exe` into the shim dir so `%~dp0keel-cli.exe` works
-    // immediately without requiring a separate PATH entry.
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let sibling_cli = exe_dir.join("keel-cli.exe");
-            let dest_cli = shim_dir.join("keel-cli.exe");
-            if sibling_cli.is_file() && sibling_cli != dest_cli {
-                let _ = fs::copy(&sibling_cli, &dest_cli);
-            }
+    let Some(sibling_cli) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(KEEL_CLI_EXE)))
+        .filter(|cli| cli.is_file())
+    else {
+        warn!("{KEEL_CLI_EXE} not found next to Keel; shims will call wsl.exe directly");
+        return Ok(());
+    };
+    let dest_cli = shim_dir.join(KEEL_CLI_EXE);
+    if sibling_cli != dest_cli {
+        if let Err(err) = fs::copy(&sibling_cli, &dest_cli) {
+            warn!(error = %err, "Could not copy {KEEL_CLI_EXE} into the shim directory");
         }
     }
+    Ok(())
+}
+
+/// Rewrites already installed shims after an app update. Does nothing when they are not installed.
+pub fn refresh_installed_cli_shim(data_dir: &Path) {
+    let shim_dir = resolve_shim_dir(data_dir);
+    let managed = fs::read_to_string(shim_dir.join("docker.cmd"))
+        .is_ok_and(|body| body.contains(SHIM_MARKER));
+    if !managed {
+        return;
+    }
+    if let Err(err) = write_shim_files(&shim_dir) {
+        warn!(error = %err, "Could not refresh installed CLI shims");
+    }
+}
+
+/// Install Windows `docker` / `docker-compose` shims + `//./pipe/docker_engine` helper
+/// and register `%LOCALAPPDATA%\Keel\bin` in the User `PATH`.
+pub fn install_cli_shim(runner: &dyn CommandRunner, data_dir: &Path) -> KeelResult<CliShimStatus> {
+    let shim_dir = resolve_shim_dir(data_dir);
+    write_shim_files(&shim_dir)?;
 
     let shim_dir_str = shim_dir.to_string_lossy().to_string();
     let current_path = read_user_path(runner)?;
@@ -522,7 +664,7 @@ pub fn uninstall_cli_shim(
     data_dir: &Path,
 ) -> KeelResult<CliShimStatus> {
     let shim_dir = resolve_shim_dir(data_dir);
-    for file in ["docker.cmd", "docker-compose.cmd", "keel-docker-pipe.cmd"] {
+    for file in SHIM_FILES {
         let target = shim_dir.join(file);
         if target.exists() {
             fs::remove_file(&target).map_err(|err| {
@@ -603,6 +745,10 @@ fn normalize_path_entry(segment: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Reads the raw User `PATH`, keeping `%VARIABLE%` entries unexpanded and non-ASCII folders intact.
+const READ_USER_PATH_PS: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+    (Get-Item 'HKCU:\\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')";
+
 fn read_user_path(runner: &dyn CommandRunner) -> KeelResult<String> {
     let out = runner.run(
         "powershell.exe",
@@ -612,7 +758,7 @@ fn read_user_path(runner: &dyn CommandRunner) -> KeelResult<String> {
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            "[Environment]::GetEnvironmentVariable('Path', 'User')",
+            READ_USER_PATH_PS,
         ],
     )?;
 
@@ -629,7 +775,12 @@ fn read_user_path(runner: &dyn CommandRunner) -> KeelResult<String> {
 
 fn write_user_path(runner: &dyn CommandRunner, new_path: &str) -> KeelResult<()> {
     let escaped = escape_powershell_single_quoted(new_path);
-    let ps_cmd = format!("[Environment]::SetEnvironmentVariable('Path', '{escaped}', 'User')");
+    // The last line only broadcasts the change to running programs; the variable never exists.
+    let ps_cmd = format!(
+        "$ErrorActionPreference='Stop'; \
+         Set-ItemProperty -Path 'HKCU:\\Environment' -Name 'Path' -Value '{escaped}' -Type ExpandString; \
+         [Environment]::SetEnvironmentVariable('KEEL_PATH_REFRESH', $null, 'User')"
+    );
     let out = runner.run(
         "powershell.exe",
         &[
@@ -681,7 +832,7 @@ mod tests {
     impl CommandRunner for PathMockRunner {
         fn run(&self, _program: &str, args: &[&str]) -> KeelResult<CommandOutput> {
             let cmd = args.last().copied().unwrap_or("");
-            if cmd.contains("GetEnvironmentVariable") {
+            if cmd.contains("GetValue('Path'") {
                 return Ok(CommandOutput {
                     status_code: Some(0),
                     success: true,
@@ -689,11 +840,11 @@ mod tests {
                     stderr: String::new(),
                 });
             }
-            if cmd.contains("SetEnvironmentVariable") {
-                // Extract single-quoted second argument: 'Path', '<val>', 'User'
-                if let Some(start) = cmd.find("'Path', '") {
-                    let rest = &cmd[start + 9..];
-                    if let Some(end) = rest.rfind("', 'User'") {
+            if cmd.contains("Set-ItemProperty") {
+                // Extract the single-quoted value: -Value '<val>' -Type
+                if let Some(start) = cmd.find("-Value '") {
+                    let rest = &cmd[start + 8..];
+                    if let Some(end) = rest.rfind("' -Type ExpandString") {
                         let new_val = rest[..end].replace("''", "'");
                         if let Ok(mut guard) = self.user_path.lock() {
                             *guard = new_val;
@@ -758,7 +909,11 @@ mod tests {
         assert!(!docker_cmd.contains("npipe://"));
         assert!(docker_cmd.contains("set \"DOCKER_HOST=\""));
         assert!(docker_cmd.contains("keel-cli.exe\" shim-exec docker -- %*"));
-        assert!(docker_cmd.contains("wsl.exe -d keel-wsl -- docker %*"));
+        assert!(docker_cmd.contains("wsl.exe -d keel-wsl --exec docker %*"));
+        assert!(
+            !docker_cmd.contains("(\r\n"),
+            "no blocks: %ERRORLEVEL% would be stale"
+        );
         assert!(runner.current_path().contains("user space"));
 
         let compose_cmd = fs::read_to_string(dir.join("bin").join("docker-compose.cmd"))
@@ -868,7 +1023,7 @@ mod tests {
             vec![
                 "-d",
                 "keel-wsl",
-                "--",
+                "--exec",
                 "docker",
                 "run",
                 "--add-host=host.docker.internal:host-gateway",
@@ -931,7 +1086,7 @@ mod tests {
             vec![
                 "-d",
                 "keel-wsl",
-                "--",
+                "--exec",
                 "docker",
                 "compose",
                 "-f",

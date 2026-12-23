@@ -389,8 +389,8 @@ impl BatchConn {
                 .execute(&mut **conn)
                 .await
                 .map(|r| r.rows_affected()),
-            Self::Mysql(conn) => sqlx::query(sql)
-                .execute(&mut **conn)
+            // Text protocol: BEGIN, LOCK TABLES, CREATE TRIGGER and others cannot be prepared.
+            Self::Mysql(conn) => sqlx::Executor::execute(&mut **conn, sql)
                 .await
                 .map(|r| r.rows_affected()),
             Self::Sqlite(conn) => sqlx::query(sql)

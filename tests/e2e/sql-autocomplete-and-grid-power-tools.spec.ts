@@ -68,6 +68,8 @@ test.describe('TKT-KEEL-48: SQL Autocomplete, Multi-Result Tabs & Data Grid Powe
 			(window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
 				invoke: async (cmd: string, args?: Record<string, unknown>) => {
 					switch (cmd) {
+						case 'list_active_builds':
+							return [];
 						case 'get_app_config':
 							return {
 								theme: 'light',

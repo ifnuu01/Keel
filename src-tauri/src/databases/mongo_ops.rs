@@ -1,6 +1,7 @@
 use crate::contracts::{
     DbCellValue, DbColumnDef, DbConnectionProfile, DbConnectionSource, DbEngine, DbIndexInfo,
     DbRowPage, DbSchemaTable, DbTableStructure, KeelError, KeelResult, SslMode,
+    MAX_SAFE_JS_INTEGER,
 };
 use crate::databases::schema_crud::{validate_and_load_ca_cert, DbRowQueryRequest, SortDirection};
 use crate::databases::secrets::redact_secret_text;
@@ -556,6 +557,44 @@ pub fn parse_mongo_id_bson(val: &DbCellValue) -> KeelResult<Bson> {
     }
 }
 
+/// `_id` values a grid cell may stand for. A 64-bit integer too large for JavaScript arrives as a
+/// string, so the stored `Int64` has to be tried next to the literal string.
+fn mongo_id_candidates(val: &DbCellValue) -> KeelResult<Vec<Bson>> {
+    let mut ids = vec![parse_mongo_id_bson(val)?];
+    if let DbCellValue::String(raw) = val {
+        if let Ok(n) = raw.parse::<i64>() {
+            if n.unsigned_abs() > MAX_SAFE_JS_INTEGER.unsigned_abs() {
+                ids.push(Bson::Int64(n));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Converts an edited cell while keeping the field's stored BSON type when the grid can only show
+/// that type as text. Anything that no longer parses as that type is stored as the user typed it.
+fn cell_value_to_bson_like(existing: Option<&Bson>, val: &DbCellValue) -> Bson {
+    if let DbCellValue::String(raw) = val {
+        let trimmed = raw.trim();
+        let same_type = match existing {
+            Some(Bson::Int64(_)) => trimmed.parse::<i64>().ok().map(Bson::Int64),
+            Some(Bson::Decimal128(_)) => trimmed
+                .parse::<bson::Decimal128>()
+                .ok()
+                .map(Bson::Decimal128),
+            Some(Bson::DateTime(_)) => bson::DateTime::parse_rfc3339_str(trimmed)
+                .ok()
+                .map(Bson::DateTime),
+            Some(Bson::ObjectId(_)) => ObjectId::parse_str(trimmed).ok().map(Bson::ObjectId),
+            _ => None,
+        };
+        if let Some(converted) = same_type {
+            return converted;
+        }
+    }
+    cell_value_to_bson(val)
+}
+
 /// Parses an optional JSON filter string into a `bson::Document`.
 pub fn parse_mongo_filter_json(raw: Option<&str>) -> KeelResult<Document> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -962,14 +1001,10 @@ pub async fn update_document(
             "Document update requires the '_id' field.",
         )
     })?;
-    let id_bson = parse_mongo_id_bson(pk_cell)?;
-    let mut set_doc = Document::new();
-    for (k, v) in updates {
-        if k != "_id" {
-            set_doc.insert(k, cell_value_to_bson(v));
-        }
-    }
-    if set_doc.is_empty() {
+    let id_filter = doc! { "_id": { "$in": mongo_id_candidates(pk_cell)? } };
+    let edited: Vec<(&String, &DbCellValue)> =
+        updates.iter().filter(|(k, _)| *k != "_id").collect();
+    if edited.is_empty() {
         return Ok(0);
     }
 
@@ -978,9 +1013,26 @@ pub async fn update_document(
         .client
         .database(target_db)
         .collection::<Document>(collection);
+    let stored = tokio::time::timeout(MONGO_OP_TIMEOUT, coll.find_one(id_filter.clone()))
+        .await
+        .map_err(|_| KeelError::new("DB_QUERY_TIMEOUT", "Timed out reading MongoDB document."))?
+        .map_err(|err| {
+            KeelError::with_detail(
+                "DB_UPDATE_FAILED",
+                "Failed to read the MongoDB document before updating it.",
+                redact_secret_text(&err.to_string(), None),
+            )
+        })?;
+    let Some(stored) = stored else {
+        return Ok(0);
+    };
+    let mut set_doc = Document::new();
+    for (k, v) in edited {
+        set_doc.insert(k, cell_value_to_bson_like(stored.get(k), v));
+    }
     let res = tokio::time::timeout(
         MONGO_OP_TIMEOUT,
-        coll.update_one(doc! { "_id": id_bson }, doc! { "$set": set_doc }),
+        coll.update_one(id_filter, doc! { "$set": set_doc }),
     )
     .await
     .map_err(|_| KeelError::new("DB_QUERY_TIMEOUT", "Timed out updating MongoDB document."))?
@@ -1007,13 +1059,13 @@ pub async fn delete_document(
             "Document delete requires the '_id' field.",
         )
     })?;
-    let id_bson = parse_mongo_id_bson(pk_cell)?;
+    let id_filter = doc! { "_id": { "$in": mongo_id_candidates(pk_cell)? } };
     let target_db = pool.effective_database(db_name);
     let coll = pool
         .client
         .database(target_db)
         .collection::<Document>(collection);
-    let res = tokio::time::timeout(MONGO_OP_TIMEOUT, coll.delete_one(doc! { "_id": id_bson }))
+    let res = tokio::time::timeout(MONGO_OP_TIMEOUT, coll.delete_one(id_filter))
         .await
         .map_err(|_| KeelError::new("DB_QUERY_TIMEOUT", "Timed out deleting MongoDB document."))?
         .map_err(|err| {
@@ -1041,7 +1093,7 @@ pub async fn delete_documents_bulk(
                 "Bulk delete requires '_id' for every selected document.",
             )
         })?;
-        ids.push(parse_mongo_id_bson(pk_cell)?);
+        ids.extend(mongo_id_candidates(pk_cell)?);
     }
     if ids.is_empty() {
         return Ok(0);
@@ -2260,6 +2312,38 @@ pub async fn execute_mongo_console(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_cells_keep_their_stored_bson_type() {
+        let text = |s: &str| DbCellValue::String(s.to_string());
+        assert_eq!(
+            cell_value_to_bson_like(Some(&Bson::Int64(1)), &text("9007199254740993")),
+            Bson::Int64(9_007_199_254_740_993)
+        );
+        assert!(matches!(
+            cell_value_to_bson_like(
+                Some(&Bson::Decimal128("1.10".parse().unwrap())),
+                &text("12.30")
+            ),
+            Bson::Decimal128(d) if d.to_string() == "12.30"
+        ));
+        assert_eq!(
+            cell_value_to_bson_like(
+                Some(&Bson::String("1".to_string())),
+                &text("9007199254740993")
+            ),
+            Bson::String("9007199254740993".to_string()),
+            "a digit-only string field stays a string"
+        );
+        assert_eq!(
+            mongo_id_candidates(&text("9007199254740993")).unwrap(),
+            vec![
+                Bson::String("9007199254740993".to_string()),
+                Bson::Int64(9_007_199_254_740_993)
+            ]
+        );
+        assert_eq!(mongo_id_candidates(&text("42")).unwrap().len(), 1);
+    }
 
     #[test]
     fn parses_object_id_hex_and_string_fallback() {

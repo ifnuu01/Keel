@@ -10,6 +10,7 @@ import {
 	type CreateContainerSpec,
 	type RecreateResult
 } from '$lib/ipc/client';
+import { isEngineResync } from '$lib/ipc/contracts';
 import type {
 	ContainerDetail,
 	ContainerState,
@@ -750,7 +751,7 @@ class ContainersStore {
 
 		void listen<DockerDeltaEvent>('docker:delta-event', (event) => {
 			if (!active) return;
-			if (event.payload.entityType !== 'container') return;
+			if (event.payload.entityType !== 'container' && !isEngineResync(event.payload)) return;
 			if (this.deltaDebounceTimer) {
 				clearTimeout(this.deltaDebounceTimer);
 			}

@@ -897,7 +897,8 @@ async fn execute_tx_control(conn: &mut TabConnection, sql: &str) -> Result<(), E
         }
         TabConnection::Mysql { conn, .. } => {
             tokio::time::timeout(timeout, async {
-                sqlx::query(sql).execute(&mut **conn).await.map(|_| ())
+                // BEGIN cannot be prepared on MySQL.
+                sqlx::Executor::execute(&mut **conn, sql).await.map(|_| ())
             })
             .await
         }
@@ -1021,8 +1022,8 @@ async fn execute_statement_on_conn(
                 drop(stream);
                 Ok(rows_outcome(columns, rows, truncated, row_limit))
             } else {
-                let done = sqlx::query(stmt)
-                    .execute(&mut **conn)
+                // Text protocol: BEGIN, LOCK TABLES, CREATE TRIGGER and others cannot be prepared.
+                let done = sqlx::Executor::execute(&mut **conn, stmt)
                     .await
                     .map_err(|err| ExecError {
                         fatal: is_connection_fatal_error(&err),
@@ -1169,6 +1170,9 @@ async fn acquire_fresh_tab_connection(
             .await
             .ok()
             .and_then(Result::ok);
+            // Whatever the tab leaves behind (open transaction, locks, SET values, temp tables)
+            // ends with the connection instead of leaking into the next pool user.
+            conn.close_on_drop();
 
             Ok(Some(PinnedTabConnection {
                 conn_id: conn_id.to_string(),
@@ -1199,6 +1203,7 @@ async fn acquire_fresh_tab_connection(
             .await
             .ok()
             .and_then(Result::ok);
+            conn.close_on_drop();
 
             Ok(Some(PinnedTabConnection {
                 conn_id: conn_id.to_string(),
@@ -1210,7 +1215,7 @@ async fn acquire_fresh_tab_connection(
             }))
         }
         ActiveDbPool::Sqlite(sq) => {
-            let conn = tokio::time::timeout(acquire_timeout, sq.acquire())
+            let mut conn = tokio::time::timeout(acquire_timeout, sq.acquire())
                 .await
                 .map_err(|_| {
                     KeelError::new(
@@ -1225,6 +1230,10 @@ async fn acquire_fresh_tab_connection(
                         err.to_string(),
                     )
                 })?;
+            // An in-memory database lives and dies with its connection.
+            if !is_in_memory_sqlite(sq) {
+                conn.close_on_drop();
+            }
             Ok(Some(PinnedTabConnection {
                 conn_id: conn_id.to_string(),
                 db_name,
@@ -1240,6 +1249,12 @@ async fn acquire_fresh_tab_connection(
         })),
         ActiveDbPool::Redis(_) | ActiveDbPool::Mongodb(_) => Ok(None),
     }
+}
+
+fn is_in_memory_sqlite(pool: &sqlx::SqlitePool) -> bool {
+    let options = pool.connect_options();
+    let name = options.get_filename().to_string_lossy();
+    name.is_empty() || name.contains(":memory:") || name.contains("sqlx-in-memory")
 }
 
 pub(super) fn build_cancel_target(
