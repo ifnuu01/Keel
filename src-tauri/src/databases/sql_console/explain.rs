@@ -220,6 +220,9 @@ pub async fn explain_sql_in_tab(
 
     let (target_statement, notice) = extract_target_statement(&request.sql)?;
     let explained_sql = build_explain_sql(profile.engine, request.mode, &target_statement)?;
+    manager
+        .ensure_console_input_allowed(&request.connection_id, &explained_sql)
+        .await?;
 
     if matches!(request.mode, ExplainMode::Analyze) && !request.confirmed_destructive {
         if let Some(warning) = requires_analyze_confirmation(&target_statement) {

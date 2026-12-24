@@ -26,7 +26,7 @@
 	const hasPrev = $derived(dbStore.offset > 0);
 	const hasNext = $derived(dbStore.offset + dbStore.pageSize < totalRows);
 
-	const showBulkSelect = $derived(Boolean(dbStore.rowPage?.hasPrimaryKey));
+	const showBulkSelect = $derived(dbStore.canMutateSelectedTable);
 	const pageRowCount = $derived(dbStore.rowPage?.rows.length ?? 0);
 	const selectedCount = $derived(dbStore.selectedRowIndices.length);
 	const allRowsSelected = $derived(pageRowCount > 0 && selectedCount === pageRowCount);
@@ -259,7 +259,7 @@
 					{/if}
 					<button
 						type="button"
-						disabled={!dbStore.rowPage}
+						disabled={!dbStore.rowPage || dbStore.isReadOnly}
 						onclick={() => dbStore.startNewRow()}
 						class="k-btn {dbStore.inspectorMode === 'new-row'
 							? 'btn-primary'

@@ -56,6 +56,32 @@ async fn resolve_healthy_pool(
     Ok(pool)
 }
 
+async fn resolve_writable_pool(
+    app: &AppHandle,
+    state: &AppState,
+    connection_id: &str,
+    action: &str,
+) -> KeelResult<Arc<ActiveDbPool>> {
+    state
+        .databases
+        .ensure_writable(connection_id, action)
+        .await?;
+    resolve_healthy_pool(app, state, connection_id).await
+}
+
+#[tauri::command]
+pub async fn db_set_read_only(
+    state: State<'_, AppState>,
+    connection_id: String,
+    read_only: bool,
+) -> KeelResult<DbConnectionProfile> {
+    let client = state.get_docker_client().await.ok();
+    state
+        .databases
+        .set_read_only(&connection_id, read_only, client.as_ref())
+        .await
+}
+
 #[tauri::command]
 pub async fn db_list_connections(
     state: State<'_, AppState>,
@@ -201,7 +227,7 @@ pub async fn db_insert_row(
     state: State<'_, AppState>,
     request: DbInsertRowRequest,
 ) -> KeelResult<u64> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool = resolve_writable_pool(&app, &state, &request.connection_id, "insert row").await?;
     insert_row(&pool, &request.schema, &request.table, &request.values).await
 }
 
@@ -211,7 +237,7 @@ pub async fn db_update_row(
     state: State<'_, AppState>,
     request: DbUpdateRowRequest,
 ) -> KeelResult<u64> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool = resolve_writable_pool(&app, &state, &request.connection_id, "update row").await?;
     update_row(
         &pool,
         &request.schema,
@@ -228,7 +254,7 @@ pub async fn db_delete_row(
     state: State<'_, AppState>,
     request: DbDeleteRowRequest,
 ) -> KeelResult<u64> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool = resolve_writable_pool(&app, &state, &request.connection_id, "delete row").await?;
     delete_row(
         &pool,
         &request.schema,
@@ -244,7 +270,7 @@ pub async fn db_delete_rows_bulk(
     state: State<'_, AppState>,
     request: DbBulkDeleteRowsRequest,
 ) -> KeelResult<u64> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool = resolve_writable_pool(&app, &state, &request.connection_id, "delete rows").await?;
     delete_rows_bulk(&pool, &request.schema, &request.table, &request.rows).await
 }
 
@@ -494,6 +520,10 @@ pub async fn db_import_csv(
     request: CsvImportRequest,
     on_progress: Channel<ImportProgress>,
 ) -> KeelResult<ImportResultSummary> {
+    state
+        .databases
+        .ensure_writable(&request.connection_id, "import CSV")
+        .await?;
     import_csv_file(&state.databases, request, on_progress).await
 }
 
@@ -503,6 +533,10 @@ pub async fn db_import_sql(
     request: SqlImportRequest,
     on_progress: Channel<ImportProgress>,
 ) -> KeelResult<ImportResultSummary> {
+    state
+        .databases
+        .ensure_writable(&request.connection_id, "import SQL")
+        .await?;
     import_sql_file(&state.databases, request, on_progress).await
 }
 
@@ -517,7 +551,7 @@ pub async fn db_create_table(
     state: State<'_, AppState>,
     request: CreateTableRequest,
 ) -> KeelResult<DdlExecutionResult> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool = resolve_writable_pool(&app, &state, &request.connection_id, "create table").await?;
     execute_create_table(&pool, &request).await
 }
 
@@ -527,7 +561,8 @@ pub async fn db_truncate_table(
     state: State<'_, AppState>,
     request: TruncateTableRequest,
 ) -> KeelResult<DdlExecutionResult> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool =
+        resolve_writable_pool(&app, &state, &request.connection_id, "truncate table").await?;
     execute_truncate_table(&pool, &request).await
 }
 
@@ -537,7 +572,7 @@ pub async fn db_drop_table(
     state: State<'_, AppState>,
     request: DropTableRequest,
 ) -> KeelResult<DdlExecutionResult> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool = resolve_writable_pool(&app, &state, &request.connection_id, "drop table").await?;
     execute_drop_table(&pool, &request).await
 }
 
@@ -547,7 +582,8 @@ pub async fn db_create_database(
     state: State<'_, AppState>,
     request: CreateDatabaseRequest,
 ) -> KeelResult<DdlExecutionResult> {
-    let pool = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let pool =
+        resolve_writable_pool(&app, &state, &request.connection_id, "create database").await?;
     execute_create_database(&pool, &request).await
 }
 
@@ -557,6 +593,6 @@ pub async fn db_drop_database(
     state: State<'_, AppState>,
     request: DropDatabaseRequest,
 ) -> KeelResult<DropDatabaseResult> {
-    let _ = resolve_healthy_pool(&app, &state, &request.connection_id).await?;
+    let _ = resolve_writable_pool(&app, &state, &request.connection_id, "drop database").await?;
     execute_drop_database(&state.databases, &request).await
 }

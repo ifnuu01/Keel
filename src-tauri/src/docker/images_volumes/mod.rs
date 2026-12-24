@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tracing::info;
 
+const VOLUME_SIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Registry credentials passed to `pull_image` and encoded for `X-Registry-Config` hooks.
 /// Custom `Debug` implementation redacts all credential secrets.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,12 +191,20 @@ pub fn normalize_image_summary(
 /// Normalizes a `bollard` volume into Keel's [`VolumeSummary`].
 pub fn normalize_volume_summary(
     raw: &BollardVolume,
-    in_use_volume_names: &HashSet<String>,
+    containers_by_volume: &HashMap<String, Vec<String>>,
+    measured_sizes: &HashMap<String, u64>,
 ) -> VolumeSummary {
     let usage = raw.usage_data.as_ref();
-    let size_bytes = usage.and_then(|u| u64::try_from(u.size).ok());
+    let size_bytes = measured_sizes
+        .get(&raw.name)
+        .copied()
+        .or_else(|| usage.and_then(|u| u64::try_from(u.size).ok()));
     let ref_in_use = usage.is_some_and(|u| u.ref_count > 0);
-    let in_use = ref_in_use || in_use_volume_names.contains(&raw.name);
+    let used_by = containers_by_volume
+        .get(&raw.name)
+        .cloned()
+        .unwrap_or_default();
+    let in_use = ref_in_use || !used_by.is_empty();
 
     VolumeSummary {
         name: raw.name.clone(),
@@ -203,6 +213,7 @@ pub fn normalize_volume_summary(
         size_bytes,
         in_use,
         created_at: raw.created_at.clone(),
+        used_by,
     }
 }
 
@@ -491,38 +502,70 @@ pub async fn remove_image_tags(
     Ok(entries)
 }
 
-pub async fn list_volumes(client: &DockerClient) -> KeelResult<Vec<VolumeSummary>> {
-    let containers = client
-        .docker()
-        .list_containers(Some(ListContainersOptions::<String> {
+/// Volume sizes, which Docker only reports together with its whole disk usage. That walks every
+/// volume, so it is best effort and only done on request.
+async fn measure_volume_sizes(client: &DockerClient) -> HashMap<String, u64> {
+    let usage = match tokio::time::timeout(VOLUME_SIZE_TIMEOUT, client.docker().df()).await {
+        Ok(Ok(usage)) => usage,
+        failed => {
+            tracing::warn!(
+                timed_out = failed.is_err(),
+                "Could not measure volume sizes"
+            );
+            return HashMap::new();
+        }
+    };
+    usage
+        .volumes
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| Some((v.name, u64::try_from(v.usage_data?.size).ok()?)))
+        .collect()
+}
+
+pub async fn list_volumes(
+    client: &DockerClient,
+    with_sizes: bool,
+) -> KeelResult<Vec<VolumeSummary>> {
+    let docker = client.docker();
+    let (containers, response, sizes) = tokio::join!(
+        docker.list_containers(Some(ListContainersOptions::<String> {
             all: true,
             ..Default::default()
-        }))
-        .await
-        .map_err(|err| map_bollard_error("list_volumes:containers", err))?;
+        })),
+        docker.list_volumes(Some(ListVolumesOptions::<String>::default())),
+        async {
+            if with_sizes {
+                measure_volume_sizes(client).await
+            } else {
+                HashMap::new()
+            }
+        },
+    );
 
-    let mut in_use_volumes = HashSet::new();
+    let containers = containers.map_err(|err| map_bollard_error("list_volumes:containers", err))?;
+    let mut containers_by_volume: HashMap<String, Vec<String>> = HashMap::new();
     for container in containers {
-        if let Some(mounts) = container.mounts {
-            for mount in mounts {
-                if let Some(name) = mount.name {
-                    in_use_volumes.insert(name);
-                }
+        let name = container
+            .names
+            .and_then(|names| names.first().map(|n| n.trim_start_matches('/').to_string()))
+            .or(container.id)
+            .unwrap_or_default();
+        let mounts = container.mounts.unwrap_or_default();
+        for volume in mounts.into_iter().filter_map(|mount| mount.name) {
+            let users = containers_by_volume.entry(volume).or_default();
+            if !users.contains(&name) {
+                users.push(name.clone());
             }
         }
     }
 
-    let response = client
-        .docker()
-        .list_volumes(Some(ListVolumesOptions::<String>::default()))
-        .await
-        .map_err(|err| map_bollard_error("list_volumes", err))?;
-
     let mut volumes: Vec<VolumeSummary> = response
+        .map_err(|err| map_bollard_error("list_volumes", err))?
         .volumes
         .unwrap_or_default()
         .iter()
-        .map(|v| normalize_volume_summary(v, &in_use_volumes))
+        .map(|v| normalize_volume_summary(v, &containers_by_volume, &sizes))
         .collect();
     volumes.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(volumes)

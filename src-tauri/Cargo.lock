@@ -2648,6 +2648,7 @@ dependencies = [
  "base64 0.22.1",
  "bollard",
  "bytes",
+ "flate2",
  "futures-util",
  "h2",
  "http",

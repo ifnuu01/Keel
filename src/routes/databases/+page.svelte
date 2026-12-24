@@ -4,6 +4,8 @@
 		AlertTriangle,
 		Database,
 		Loader2,
+		Lock,
+		LockOpen,
 		Pencil,
 		Play,
 		Plus,
@@ -147,12 +149,14 @@
 				]
 			: STUDIO_TABS
 	);
-	const dbDdlSupported = $derived(supportsDatabaseDdl(activeEngine));
+	const dbDdlSupported = $derived(supportsDatabaseDdl(activeEngine) && !dbStore.isReadOnly);
 	const selectedIsSystemDb = $derived(
 		Boolean(dbStore.selectedDatabase && isSystemDatabase(dbStore.selectedDatabase))
 	);
 	const unsupportedDbReason = $derived(
-		activeEngine === 'sqlite'
+		dbStore.isReadOnly
+			? 'This connection is read-only.'
+			: activeEngine === 'sqlite'
 			? 'SQLite uses a single local file; creating or dropping databases is not supported.'
 			: activeEngine === 'libsql'
 				? 'Turso / libSQL instances expose a single main database; create or drop databases via Turso CLI or a new container.'
@@ -330,6 +334,24 @@
 					<span class="text-[12px] text-[var(--k-muted)]">
 						{formatEngineDisplay(dbStore.activeConnection.engine)}
 					</span>
+				{/if}
+
+				{#if dbStore.activeConnection}
+					{@const current = dbStore.activeConnection}
+					<button
+						type="button"
+						aria-pressed={dbStore.isReadOnly}
+						title={dbStore.isReadOnly
+							? 'Keel blocks every change through this connection. Click to allow changes.'
+							: 'Block every change through this connection'}
+						onclick={() => void dbStore.setReadOnly(current, !dbStore.isReadOnly)}
+						class="inline-flex h-7 items-center gap-1.5 rounded-[6px] border border-[var(--k-border)] px-2 text-[11px] transition-colors cursor-pointer {dbStore.isReadOnly
+							? 'bg-[var(--k-paused-bg)] font-medium text-[var(--k-paused)]'
+							: 'bg-[var(--k-surface)] text-[var(--k-muted)] hover:text-[var(--k-text)] hover:bg-[var(--k-surface-hover)]'}"
+					>
+						{#if dbStore.isReadOnly}<Lock size={11} />{:else}<LockOpen size={11} />{/if}
+						Read-only
+					</button>
 				{/if}
 
 				{#if activeIsManual && dbStore.activeConnection}

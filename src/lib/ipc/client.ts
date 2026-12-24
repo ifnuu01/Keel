@@ -77,6 +77,8 @@ import type {
 	TruncateTableRequest,
 	EnginePackageVersions,
 	VhdxCompactResult,
+	VolumeBackup,
+	VolumeBackupList,
 	VolumeSummary,
 	WslConfigUpdate,
 	WslRecommendedProfile,
@@ -692,8 +694,45 @@ export const keelClient = {
 	deleteRegistryCaCert(host: string): Promise<DockerDaemonConfig> {
 		return invokeCommand<DockerDaemonConfig>('delete_registry_ca_cert', { host });
 	},
-	listVolumes(): Promise<VolumeSummary[]> {
-		return invokeCommand<VolumeSummary[]>('list_volumes');
+	/** Measuring sizes makes Docker walk every volume, so it is only done when asked for. */
+	listVolumes(withSizes = false): Promise<VolumeSummary[]> {
+		return invokeCommand<VolumeSummary[]>('list_volumes', { withSizes });
+	},
+	listVolumeBackups(): Promise<VolumeBackupList> {
+		return invokeCommand<VolumeBackupList>('list_volume_backups');
+	},
+	backupVolume(
+		volume: string,
+		transferId: string,
+		onBytes: (bytes: number) => void
+	): Promise<VolumeBackup> {
+		return invokeCommand<VolumeBackup>('backup_volume', {
+			volume,
+			transferId,
+			onBytes: new Channel<number>(onBytes)
+		});
+	},
+	restoreVolumeBackup(
+		fileName: string,
+		volume: string,
+		transferId: string,
+		onBytes: (bytes: number) => void
+	): Promise<void> {
+		return invokeCommand<void>('restore_volume_backup', {
+			fileName,
+			volume,
+			transferId,
+			onBytes: new Channel<number>(onBytes)
+		});
+	},
+	cancelVolumeTransfer(transferId: string): Promise<boolean> {
+		return invokeCommand<boolean>('cancel_volume_transfer', { transferId });
+	},
+	deleteVolumeBackup(fileName: string): Promise<void> {
+		return invokeCommand<void>('delete_volume_backup', { fileName });
+	},
+	openVolumeBackupFolder(): Promise<void> {
+		return invokeCommand<void>('open_volume_backup_folder');
 	},
 	removeVolume(name: string, force = false): Promise<void> {
 		return invokeCommand<void>('remove_volume', { name, force });
@@ -770,6 +809,9 @@ export const keelClient = {
 	},
 	dbListConnections(): Promise<DbConnectionProfile[]> {
 		return invokeCommand<DbConnectionProfile[]>('db_list_connections');
+	},
+	dbSetReadOnly(connectionId: string, readOnly: boolean): Promise<DbConnectionProfile> {
+		return invokeCommand<DbConnectionProfile>('db_set_read_only', { connectionId, readOnly });
 	},
 	dbSaveManualConnection(input: ManualConnectionInput): Promise<DbConnectionProfile> {
 		return invokeCommand<DbConnectionProfile>('db_save_manual_connection', { input });
@@ -1202,6 +1244,9 @@ export const keelClient = {
 			};
 		}
 		return invokeCommand<DiagnosticsReport>('run_diagnostics');
+	},
+	exportDiagnostics(): Promise<string> {
+		return invokeCommand<string>('export_diagnostics');
 	},
 	async inspectDockerDesktopImport(): Promise<DockerDesktopImportInventory> {
 		if (!isTauriRuntime()) {

@@ -18,6 +18,7 @@ function capBuildLogLines(lines: string[]): string[] {
 	return lines.length > MAX_BUILD_LOG_RING ? lines.slice(lines.length - MAX_BUILD_LOG_RING) : lines;
 }
 import { isEngineResync } from '$lib/ipc/contracts';
+import { debounceWithMaxWait } from '$lib/utils/debounce';
 import type {
 	BuildKitCacheEntry,
 	BuildRecord,
@@ -872,20 +873,21 @@ class BuildsNetworksStore {
 		if (!isTauriRuntime()) return () => {};
 		let unlisten: UnlistenFn | null = null;
 		let unlistenDelta: UnlistenFn | null = null;
-		let deltaTimer: ReturnType<typeof setTimeout> | null = null;
 		let disposed = false;
+		const reload = debounceWithMaxWait(
+			() => {
+				void this.loadBuildsAndCache();
+				void this.loadActiveBuilds();
+			},
+			450,
+			2000
+		);
 
 		void listen<DockerDeltaEvent>('docker:delta-event', (event) => {
 			if (disposed) return;
 			const t = event.payload.entityType;
 			if (t !== 'builder' && t !== 'image' && !isEngineResync(event.payload)) return;
-			if (deltaTimer) clearTimeout(deltaTimer);
-			deltaTimer = setTimeout(() => {
-				if (!disposed) {
-					void this.loadBuildsAndCache();
-					void this.loadActiveBuilds();
-				}
-			}, 450);
+			reload.call();
 		})
 			.then((fn) => {
 				if (disposed) {
@@ -947,7 +949,7 @@ class BuildsNetworksStore {
 
 		return () => {
 			disposed = true;
-			if (deltaTimer) clearTimeout(deltaTimer);
+			reload.cancel();
 			this.cancelScheduledLogFlush();
 			unlisten?.();
 			unlistenDelta?.();

@@ -1,4 +1,5 @@
-use crate::contracts::{ContainerState, DockerDeltaEvent, TelemetrySnapshot};
+use super::container_stats::ContainerStatsSampler;
+use crate::contracts::{ContainerState, ContainerUsage, DockerDeltaEvent, TelemetrySnapshot};
 use crate::docker::{self, DockerClient};
 use crate::state::{AppState, KEEL_WSL_DISTRO};
 use crate::wsl::decode_windows_output;
@@ -317,7 +318,17 @@ fn build_hidden_async_command(program: &str) -> tokio::process::Command {
     cmd
 }
 
-/// Resolves the active running WSL2 distro via `wsl.exe -l -v` and reads `/proc/meminfo` from it
+async fn find_running_wsl_distro() -> Option<String> {
+    let mut list_cmd = build_hidden_async_command("wsl.exe");
+    list_cmd.args(["-l", "-v"]);
+    let output = list_cmd.output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_running_wsl_distro_bytes(&output.stdout)
+}
+
+/// Resolves the active running WSL2 distro and reads `/proc/meminfo` from it
 /// using `tokio::process::Command` with `CREATE_NO_WINDOW` (`0x08000000`) and `kill_on_drop(true)`.
 /// Never spawns `wsl.exe` while sleeping or waking and never blocks longer than `WSL_PROBE_TIMEOUT_MS`.
 async fn probe_wsl_meminfo() -> Option<(String, f64, f64)> {
@@ -326,13 +337,11 @@ async fn probe_wsl_meminfo() -> Option<(String, f64, f64)> {
     }
 
     let fut = async {
-        let mut list_cmd = build_hidden_async_command("wsl.exe");
-        list_cmd.args(["-l", "-v"]);
-        let list_output = list_cmd.output().await.ok()?;
-        if !list_output.status.success() {
-            return None;
-        }
-        let distro = parse_running_wsl_distro_bytes(&list_output.stdout)?;
+        // Listing distros costs another `wsl.exe`; skip it when Keel already runs the engine.
+        let distro = match docker::active_wsl_bridge_distro() {
+            Some(distro) => distro,
+            None => find_running_wsl_distro().await?,
+        };
 
         if is_engine_sleeping_or_waking() {
             return None;
@@ -362,7 +371,7 @@ struct DockerTelemetryProbe {
     reclaimable_mb: f64,
     running_containers: u32,
     total_containers: u32,
-    containers_ram_mb: f64,
+    container_usage: Vec<ContainerUsage>,
     active_endpoint: Option<String>,
 }
 
@@ -383,42 +392,49 @@ async fn probe_docker_telemetry(
         return DockerTelemetryProbe::default();
     };
 
-    let ping_res = tokio::time::timeout(
+    // An answered container list already proves the engine is up, so `_ping` is only needed when
+    // the list fails. Each call opens its own pipe connection and TLS session.
+    let containers = match tokio::time::timeout(
         Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
-        active_client.ping_once(),
+        docker::list_containers(active_client, true),
     )
-    .await;
-
-    let engine_online = matches!(ping_res, Ok(Ok(_)));
-    if !engine_online {
-        disk_cache.reset();
-        return DockerTelemetryProbe::default();
-    }
+    .await
+    {
+        Ok(Ok(list)) => list,
+        failed => {
+            let ping = tokio::time::timeout(
+                Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
+                active_client.ping_once(),
+            )
+            .await;
+            if !matches!(ping, Ok(Ok(_))) {
+                disk_cache.reset();
+                return DockerTelemetryProbe::default();
+            }
+            debug!(
+                timed_out = failed.is_err(),
+                "Docker list_containers failed while engine is online"
+            );
+            Vec::new()
+        }
+    };
 
     let now = Instant::now();
     let dirty = disk_dirty.is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
     let should_probe_df = disk_cache.should_probe(now, dirty);
     let active_endpoint = Some(active_client.active_endpoint());
 
-    let (df_res, containers_res) = tokio::join!(
-        async {
-            if should_probe_df {
-                Some(
-                    tokio::time::timeout(
-                        Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
-                        active_client.docker().df(),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            }
-        },
-        tokio::time::timeout(
-            Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
-            docker::list_containers(active_client, true),
+    let df_res = if should_probe_df {
+        Some(
+            tokio::time::timeout(
+                Duration::from_millis(DOCKER_PROBE_TIMEOUT_MS),
+                active_client.docker().df(),
+            )
+            .await,
         )
-    );
+    } else {
+        None
+    };
 
     match df_res {
         Some(Ok(Ok(df))) => {
@@ -441,40 +457,23 @@ async fn probe_docker_telemetry(
 
     let (disk_used_gb, reclaimable_mb) = disk_cache.cached_or_zero();
 
-    let (running_containers, total_containers, containers_ram_mb) = match containers_res {
-        Ok(Ok(list)) => {
-            let total = u32::try_from(list.len()).unwrap_or(u32::MAX);
-            let running = u32::try_from(
-                list.iter()
-                    .filter(|c| c.state == ContainerState::Running)
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            let ram_mb = round_one_decimal(
-                list.iter()
-                    .filter(|c| c.state == ContainerState::Running)
-                    .filter_map(|c| c.memory_mb)
-                    .sum::<f64>(),
-            );
-            (running, total, ram_mb)
-        }
-        Ok(Err(err)) => {
-            debug!(error = %err, "Docker list_containers failed while engine is online");
-            (0, 0, 0.0)
-        }
-        Err(_) => {
-            debug!("Docker list_containers timed out");
-            (0, 0, 0.0)
-        }
-    };
+    let total_containers = u32::try_from(containers.len()).unwrap_or(u32::MAX);
+    let container_usage: Vec<ContainerUsage> = containers
+        .into_iter()
+        .filter(|c| c.state == ContainerState::Running)
+        .map(|c| ContainerUsage {
+            id: c.id,
+            ..ContainerUsage::default()
+        })
+        .collect();
 
     DockerTelemetryProbe {
         engine_online: true,
         disk_used_gb,
         reclaimable_mb,
-        running_containers,
+        running_containers: u32::try_from(container_usage.len()).unwrap_or(u32::MAX),
         total_containers,
-        containers_ram_mb,
+        container_usage,
         active_endpoint,
     }
 }
@@ -560,6 +559,7 @@ fn build_host_only_snapshot(
         active_endpoint: None,
         wsl_distro: None,
         containers_ram_mb: 0.0,
+        container_usage: Vec::new(),
     }
 }
 
@@ -691,24 +691,12 @@ async fn sample_with_probes<P: TelemetryProbes>(
         );
     }
 
-    let now = Instant::now();
-    let should_probe_wsl = wsl_cache.should_probe(now);
     let cpu_warmup = host.remaining_cpu_warmup();
-    let (docker_probe, wsl_mem_fresh, ()) = tokio::join!(
-        probes.probe_docker(disk_cache),
-        async {
-            if should_probe_wsl {
-                Some(probes.probe_wsl().await)
-            } else {
-                None
-            }
-        },
-        async move {
-            if !cpu_warmup.is_zero() {
-                tokio::time::sleep(cpu_warmup).await;
-            }
+    let (docker_probe, ()) = tokio::join!(probes.probe_docker(disk_cache), async move {
+        if !cpu_warmup.is_zero() {
+            tokio::time::sleep(cpu_warmup).await;
         }
-    );
+    });
 
     if !docker_probe.engine_online {
         wsl_cache.reset();
@@ -722,7 +710,10 @@ async fn sample_with_probes<P: TelemetryProbes>(
         );
     }
 
-    if let Some(fresh) = wsl_mem_fresh {
+    // Only after the engine answered: running a command in a stopped distro starts it, which would
+    // undo the user's `wsl --shutdown` every few seconds.
+    if wsl_cache.should_probe(Instant::now()) {
+        let fresh = probes.probe_wsl().await;
         wsl_cache.record(Instant::now(), fresh);
     }
     let wsl_mem = wsl_cache.cached();
@@ -748,7 +739,8 @@ async fn sample_with_probes<P: TelemetryProbes>(
         total_containers: docker_probe.total_containers,
         active_endpoint: docker_probe.active_endpoint,
         wsl_distro,
-        containers_ram_mb: docker_probe.containers_ram_mb,
+        containers_ram_mb: 0.0,
+        container_usage: docker_probe.container_usage,
     }
 }
 
@@ -805,6 +797,7 @@ impl TelemetryController {
             let mut host = HostMetricsSampler::new();
             let mut wsl_cache = WslProbeCache::new();
             let mut disk_cache = DiskUsageProbeCache::new();
+            let mut container_stats = ContainerStatsSampler::default();
             let mut interval = tokio::time::interval(Duration::from_secs(TELEMETRY_INTERVAL_SECS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -820,8 +813,10 @@ impl TelemetryController {
                             debug!("Main window closed; suspending telemetry loop");
                             break;
                         };
-                        if !window.is_visible().unwrap_or(false) {
-                            debug!("Main window hidden; pausing telemetry sample");
+                        if !window.is_visible().unwrap_or(false)
+                            || window.is_minimized().unwrap_or(false)
+                        {
+                            debug!("Main window hidden or minimized; pausing telemetry sample");
                             continue;
                         }
 
@@ -830,7 +825,7 @@ impl TelemetryController {
                         let active_alerts = state.telemetry.read().await.active_alerts;
                         let client = state.docker_client.read().await.clone();
 
-                        let snapshot = sample_with_host(
+                        let mut snapshot = sample_with_host(
                             &mut host,
                             &mut wsl_cache,
                             &mut disk_cache,
@@ -840,6 +835,11 @@ impl TelemetryController {
                             active_alerts,
                         )
                         .await;
+                        snapshot.containers_ram_mb = round_one_decimal(
+                            container_stats
+                                .fill(client.as_ref(), &mut snapshot.container_usage)
+                                .await,
+                        );
 
                         {
                             let mut guard = state.telemetry.write().await;
@@ -1255,7 +1255,7 @@ Cached:           262144 kB
                     reclaimable_mb: 64.0,
                     running_containers: 1,
                     total_containers: 2,
-                    containers_ram_mb: 128.0,
+                    container_usage: Vec::new(),
                     active_endpoint: Some("//./pipe/keel_docker_engine".to_string()),
                 }
             } else {
@@ -1355,6 +1355,16 @@ Cached:           262144 kB
         assert_eq!(snap.running_containers, 0);
         assert_eq!(wsl_cache.cached(), None);
         assert_eq!(disk_cache.cached(), None);
+
+        // With the caches now empty a WSL reading is due, but it would start a stopped distro.
+        let params = SampleParams {
+            configured_wsl_memory_gb: 6,
+            active_alerts: 1,
+            skip_engine_probes: false,
+        };
+        sample_with_probes(&mut host, &mut wsl_cache, &mut disk_cache, params, &probes).await;
+        assert_eq!(probes.docker_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(probes.wsl_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

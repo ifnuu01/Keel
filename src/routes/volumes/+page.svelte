@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { AlertCircle, HardDrive, RefreshCw, ShieldAlert, X } from 'lucide-svelte';
 	import PageHeader from '$lib/components/layout/PageHeader.svelte';
+	import VolumeBackups from '$lib/components/volumes/VolumeBackups.svelte';
 	import EmptyState from '$lib/components/shared/EmptyState.svelte';
 	import SkeletonRows from '$lib/components/shared/SkeletonRows.svelte';
 	import type { VolumeSummary } from '$lib/ipc/contracts';
@@ -12,11 +13,14 @@
 		imagesVolumesStore
 	} from '$lib/stores/imagesVolumes.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
+	import { volumeBackupsStore } from '$lib/stores/volumeBackups.svelte';
 
 	let selectedNames = $state<string[]>([]);
 
 	onMount(() => {
-		void imagesVolumesStore.loadVolumes();
+		void imagesVolumesStore.loadVolumes().then(() => imagesVolumesStore.loadVolumeSizes());
+		void volumeBackupsStore.load();
+		return imagesVolumesStore.startDeltaListener('volumes');
 	});
 
 	const activeQuery = $derived(navStore.getPageFilter('volumes'));
@@ -323,17 +327,35 @@
 								</div>
 							</div>
 						</div>
-						<button
-							type="button"
-							disabled={!online}
-							onclick={(e) => {
-								e.stopPropagation();
-								void handleRemoveSingle(vol);
-							}}
-							class="k-btn {vol.inUse ? 'btn-calm opacity-75' : 'btn-danger'} px-3 py-1.5 text-[12.5px]"
-						>
-							Remove
-						</button>
+						<div class="flex items-center gap-2">
+							<button
+								type="button"
+								disabled={!online || volumeBackupsStore.transfer !== null}
+								onclick={(e) => {
+									e.stopPropagation();
+									void volumeBackupsStore.backup(vol.name);
+								}}
+								title={vol.inUse
+									? 'Save a copy. Containers using it are paused while it is copied.'
+									: 'Save a copy'}
+								class="k-btn btn-calm px-3 py-1.5 text-[12.5px]"
+							>
+								Back Up
+							</button>
+							<button
+								type="button"
+								disabled={!online}
+								onclick={(e) => {
+									e.stopPropagation();
+									void handleRemoveSingle(vol);
+								}}
+								class="k-btn {vol.inUse
+									? 'btn-calm opacity-75'
+									: 'btn-danger'} px-3 py-1.5 text-[12.5px]"
+							>
+								Remove
+							</button>
+						</div>
 					</div>
 				{/each}
 			{:else}
@@ -382,4 +404,6 @@
 			</EmptyState>
 		</div>
 	{/if}
+
+	<VolumeBackups />
 </div>

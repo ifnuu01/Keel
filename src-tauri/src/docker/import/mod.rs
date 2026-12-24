@@ -37,7 +37,7 @@ pub use types::{
     DOCKER_IMPORT_PROGRESS_EVENT,
 };
 
-const HELPER_VOLUME_MOUNT_PATH: &str = "/keel_import_vol";
+pub(crate) const HELPER_VOLUME_MOUNT_PATH: &str = "/keel_import_vol";
 const PROGRESS_EMIT_INTERVAL_MS: u64 = 200;
 const STREAM_CHANNEL_CAPACITY: usize = 16;
 
@@ -708,58 +708,12 @@ where
     let src_cname = format!("keel-import-src-{suffix}");
     let dst_cname = format!("keel-import-dst-{suffix}");
 
-    let src_cfg = Config {
-        image: Some(src_helper_image.to_string()),
-        cmd: Some(vec![String::from("true")]),
-        host_config: Some(HostConfig {
-            binds: Some(vec![format!("{volume_name}:{HELPER_VOLUME_MOUNT_PATH}:ro")]),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let dst_cfg = Config {
-        image: Some(dst_helper_image.to_string()),
-        cmd: Some(vec![String::from("true")]),
-        host_config: Some(HostConfig {
-            binds: Some(vec![format!("{volume_name}:{HELPER_VOLUME_MOUNT_PATH}:rw")]),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-
-    source
-        .docker()
-        .create_container(
-            Some(CreateContainerOptions {
-                name: src_cname.as_str(),
-                platform: None,
-            }),
-            src_cfg,
-        )
-        .await
-        .map_err(|err| {
-            map_bollard_error(
-                &format!("create source helper container for volume '{volume_name}'"),
-                err,
-            )
-        })?;
-
-    if let Err(err) = keel
-        .docker()
-        .create_container(
-            Some(CreateContainerOptions {
-                name: dst_cname.as_str(),
-                platform: None,
-            }),
-            dst_cfg,
-        )
-        .await
+    create_volume_helper_container(source, &src_cname, src_helper_image, volume_name, true).await?;
+    if let Err(err) =
+        create_volume_helper_container(keel, &dst_cname, dst_helper_image, volume_name, false).await
     {
         cleanup_helper_container(source, &src_cname).await;
-        return Err(map_bollard_error(
-            &format!("create destination helper container for volume '{volume_name}'"),
-            err,
-        ));
+        return Err(err);
     }
 
     let transfer_res = perform_volume_pipe_transfer(
@@ -849,14 +803,54 @@ where
     Ok(final_bytes)
 }
 
-async fn cleanup_helper_container(client: &DockerClient, name: &str) {
+/// Creates the never-started container through which the archive API reaches `volume`.
+pub(crate) async fn create_volume_helper_container(
+    client: &DockerClient,
+    name: &str,
+    image: &str,
+    volume: &str,
+    read_only: bool,
+) -> KeelResult<()> {
+    let access = if read_only { "ro" } else { "rw" };
+    let config = Config {
+        image: Some(image.to_string()),
+        cmd: Some(vec![String::from("true")]),
+        host_config: Some(HostConfig {
+            binds: Some(vec![format!(
+                "{volume}:{HELPER_VOLUME_MOUNT_PATH}:{access}"
+            )]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    client
+        .docker()
+        .create_container(
+            Some(CreateContainerOptions {
+                name,
+                platform: None,
+            }),
+            config,
+        )
+        .await
+        .map(drop)
+        .map_err(|err| {
+            map_bollard_error(
+                &format!("create helper container for volume '{volume}'"),
+                err,
+            )
+        })
+}
+
+pub(crate) async fn cleanup_helper_container(client: &DockerClient, name: &str) {
     let _ = client
         .docker()
         .remove_container(
             name,
             Some(RemoveContainerOptions {
                 force: true,
-                v: false,
+                // Drops anonymous volumes the helper image declares; the named one is kept.
+                v: true,
                 ..Default::default()
             }),
         )
@@ -864,19 +858,19 @@ async fn cleanup_helper_container(client: &DockerClient, name: &str) {
 }
 
 /// Ensure a minimal helper image exists on `client` for stopped-container volume archive access.
-async fn ensure_helper_image(client: &DockerClient) -> KeelResult<String> {
+pub(crate) async fn ensure_helper_image(client: &DockerClient) -> KeelResult<String> {
     if let Ok(images) = client
         .docker()
         .list_images(Some(ListImagesOptions::<String>::default()))
         .await
     {
-        for candidate in ["alpine:latest", "alpine", "busybox:latest", "busybox"] {
-            if images.iter().any(|img| {
-                img.repo_tags
-                    .iter()
-                    .any(|t| t == candidate || t.starts_with(candidate))
-            }) {
-                return Ok(candidate.to_string());
+        for prefix in ["alpine:", "busybox:"] {
+            let tag = images
+                .iter()
+                .flat_map(|img| &img.repo_tags)
+                .find(|tag| tag.starts_with(prefix));
+            if let Some(tag) = tag {
+                return Ok(tag.clone());
             }
         }
         // Any locally tagged image works because the helper container is never started.

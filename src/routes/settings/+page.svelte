@@ -207,6 +207,7 @@
 	let registriesSectionEl = $state<HTMLElement | null>(null);
 	let diagnosticsReport = $state<DiagnosticsReport | null>(null);
 	let runningDiagnostics = $state<boolean>(false);
+	let exportingDiagnostics = $state<boolean>(false);
 	let fixingDiagnosticId = $state<string | null>(null);
 
 	// Import from Docker Desktop (TKT-KEEL-85)
@@ -955,6 +956,27 @@
 				title: 'Could not copy report to clipboard',
 				detail: normalized.detail ?? normalized.message
 			});
+		}
+	}
+
+	async function handleExportDiagnostics(): Promise<void> {
+		if (exportingDiagnostics) return;
+		exportingDiagnostics = true;
+		try {
+			navStore.pushToast({
+				tone: 'success',
+				title: 'Diagnostics saved to Downloads',
+				detail: await keelClient.exportDiagnostics()
+			});
+		} catch (err: unknown) {
+			const normalized = normalizeKeelError(err);
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Could not export diagnostics',
+				detail: normalized.detail ?? normalized.message
+			});
+		} finally {
+			exportingDiagnostics = false;
 		}
 	}
 
@@ -2477,6 +2499,15 @@
 							Copy Report
 						</button>
 					{/if}
+					<button
+						type="button"
+						disabled={exportingDiagnostics}
+						title="Save the Doctor report and recent logs as one text file, without passwords"
+						onclick={() => void handleExportDiagnostics()}
+						class="k-btn btn-calm h-8 px-3 text-[12px]"
+					>
+						{exportingDiagnostics ? 'Exporting...' : 'Export File'}
+					</button>
 					<button
 						type="button"
 						disabled={runningDiagnostics}

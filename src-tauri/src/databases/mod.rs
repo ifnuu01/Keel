@@ -3,6 +3,7 @@ pub mod discovery;
 pub mod import;
 pub mod libsql_http;
 pub mod mongo_ops;
+mod read_only;
 pub mod schema_crud;
 pub mod secrets;
 pub mod sql_console;
@@ -30,7 +31,7 @@ use crate::docker::{
 pub use commands::*;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -152,6 +153,7 @@ pub struct DatabaseManager {
     active_pools: RwLock<HashMap<String, Arc<ActiveDbPool>>>,
     active_tunnels: StdMutex<HashMap<String, DbContainerTunnel>>,
     reconnect_lock: tokio::sync::Mutex<()>,
+    read_only_keys: RwLock<HashSet<String>>,
     pub sql_sessions: SqlSessionRegistry,
     pub sql_history: SqlHistoryStore,
     pub import_cancels: ImportCancelRegistry,
@@ -173,7 +175,11 @@ impl DatabaseManager {
     }
 
     pub fn with_secret_store(data_dir: String, secret_store: DbSecretStore) -> Self {
-        let loaded = load_manual_profiles_from_disk(&data_dir);
+        let read_only_keys = read_only::load_keys(&data_dir);
+        let mut loaded = load_manual_profiles_from_disk(&data_dir);
+        for profile in &mut loaded {
+            profile.read_only = read_only_keys.contains(&read_only::stable_key(profile));
+        }
         let sql_history = SqlHistoryStore::new(&data_dir);
         Self {
             data_dir,
@@ -184,6 +190,7 @@ impl DatabaseManager {
             active_pools: RwLock::new(HashMap::new()),
             active_tunnels: StdMutex::new(HashMap::new()),
             reconnect_lock: tokio::sync::Mutex::new(()),
+            read_only_keys: RwLock::new(read_only_keys),
             sql_sessions: SqlSessionRegistry::new(),
             sql_history,
             import_cancels: ImportCancelRegistry::new(),
@@ -227,9 +234,11 @@ impl DatabaseManager {
         discovered: Vec<DiscoveredConnection>,
     ) -> Vec<DbConnectionProfile> {
         let mut profiles = Vec::with_capacity(discovered.len());
+        let read_only_keys = self.read_only_keys.read().await.clone();
         let mut secrets = self.secrets.write().await;
 
-        for item in discovered {
+        for mut item in discovered {
+            item.profile.read_only = read_only_keys.contains(&read_only::stable_key(&item.profile));
             if let Some(pw) = item.secret_password {
                 if !pw.is_empty() {
                     secrets.insert(item.profile.id.clone(), SecretString::from(pw));
@@ -335,6 +344,7 @@ impl DatabaseManager {
             }
         };
 
+        let read_only = self.read_only_keys.read().await.contains(&id);
         let profile = DbConnectionProfile {
             id: id.clone(),
             name,
@@ -349,6 +359,7 @@ impl DatabaseManager {
             has_password,
             ssl_mode,
             ca_cert_path,
+            read_only,
         };
 
         let profiles_snapshot = {
@@ -443,6 +454,78 @@ impl DatabaseManager {
             .iter()
             .find(|p| p.id == connection_id)
             .cloned()
+    }
+
+    /// Turns read-only mode on or off and remembers it, also when a container is recreated.
+    ///
+    /// An active connection is reopened, because its sessions carry the old setting.
+    pub async fn set_read_only(
+        &self,
+        connection_id: &str,
+        read_only: bool,
+        docker_client: Option<&DockerClient>,
+    ) -> KeelResult<DbConnectionProfile> {
+        let mut profile = self.require_profile(connection_id).await?;
+        let key = read_only::stable_key(&profile);
+        {
+            let mut keys = self.read_only_keys.write().await;
+            let mut next = keys.clone();
+            if read_only {
+                next.insert(key);
+            } else {
+                next.remove(&key);
+            }
+            read_only::save_keys(&self.data_dir, &next)?;
+            *keys = next;
+        }
+        for profiles in [&self.discovered_profiles, &self.manual_profiles] {
+            if let Some(item) = profiles
+                .write()
+                .await
+                .iter_mut()
+                .find(|p| p.id == connection_id)
+            {
+                item.read_only = read_only;
+            }
+        }
+        profile.read_only = read_only;
+        info!(id = %profile.id, read_only, "Changed read-only mode of a database connection");
+
+        let connected = self.active_pools.read().await.contains_key(connection_id);
+        if connected {
+            return self.connect_with_client(connection_id, docker_client).await;
+        }
+        Ok(profile)
+    }
+
+    /// Fails when the connection is read-only. Every command that changes data calls this.
+    pub async fn ensure_writable(&self, connection_id: &str, action: &str) -> KeelResult<()> {
+        if self.require_profile(connection_id).await?.read_only {
+            return Err(read_only::blocked(action));
+        }
+        Ok(())
+    }
+
+    /// Fails when a read-only connection would run anything but reads.
+    pub async fn ensure_console_input_allowed(
+        &self,
+        connection_id: &str,
+        sql: &str,
+    ) -> KeelResult<()> {
+        let profile = self.require_profile(connection_id).await?;
+        if !profile.read_only {
+            return Ok(());
+        }
+        read_only::check_console_input(profile.engine, sql)
+    }
+
+    async fn require_profile(&self, connection_id: &str) -> KeelResult<DbConnectionProfile> {
+        self.find_profile(connection_id).await.ok_or_else(|| {
+            KeelError::new(
+                "DB_NOT_FOUND",
+                format!("Database connection '{connection_id}' was not found."),
+            )
+        })
     }
 
     /// Connects to a database profile and caches its pool handle.
@@ -1113,6 +1196,81 @@ mod tests {
         let store_check = DbSecretStore::with_backend(shared_backend);
         assert!(store_check.get_secret(&saved_id).await?.is_none());
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_only_blocks_changes_and_survives_a_restart(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = std::env::temp_dir().join(format!("keel-db-readonly-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir)?;
+        let data_dir = temp_dir.to_string_lossy().into_owned();
+        let db_str = temp_dir.join("ro.sqlite").to_string_lossy().into_owned();
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&format!("sqlite://{db_str}"))?
+            .create_if_missing(true);
+        let setup = sqlx::SqlitePool::connect_with(options).await?;
+        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .execute(&setup)
+            .await?;
+        setup.close().await;
+
+        let secrets = || DbSecretStore::with_backend(Arc::new(InMemorySecretStore::default()));
+        let manager = DatabaseManager::with_secret_store(data_dir.clone(), secrets());
+        let input = ManualConnectionInput {
+            id: None,
+            name: "Read only".to_string(),
+            engine: DbEngine::Sqlite,
+            host: String::new(),
+            port: 0,
+            database: db_str,
+            username: String::new(),
+            password: None,
+            ssl_mode: SslMode::Disable,
+            ca_cert_path: None,
+        };
+        let id = manager.save_manual_connection(input.clone()).await?.id;
+        manager.connect(&id).await?;
+        assert!(manager.set_read_only(&id, true, None).await?.read_only);
+
+        let blocked = manager.ensure_writable(&id, "insert row").await;
+        assert_eq!(blocked.err().map(|e| e.code), Some("DB_READ_ONLY".into()));
+        let insert = "INSERT INTO t (id) VALUES (1)";
+        assert!(manager
+            .ensure_console_input_allowed(&id, insert)
+            .await
+            .is_err());
+        assert!(manager
+            .ensure_console_input_allowed(&id, "SELECT * FROM t")
+            .await
+            .is_ok());
+        // The reopened session refuses the write by itself too.
+        let pool = manager.get_pool(&id).await?;
+        let ActiveDbPool::Sqlite(sqlite) = pool.as_ref() else {
+            return Err("expected SQLite".into());
+        };
+        assert!(sqlx::query(insert).execute(sqlite).await.is_err());
+
+        // Editing the connection must not switch the protection off.
+        let edited = ManualConnectionInput {
+            id: Some(id.clone()),
+            ..input
+        };
+        assert!(manager.save_manual_connection(edited).await?.read_only);
+        drop(pool);
+        manager.disconnect(&id).await?;
+
+        let restarted = DatabaseManager::with_secret_store(data_dir, secrets());
+        assert!(restarted.ensure_writable(&id, "insert row").await.is_err());
+        restarted.set_read_only(&id, false, None).await?;
+        restarted.connect(&id).await?;
+        assert!(restarted.ensure_writable(&id, "insert row").await.is_ok());
+        let pool = restarted.get_pool(&id).await?;
+        if let ActiveDbPool::Sqlite(sqlite) = pool.as_ref() {
+            sqlx::query(insert).execute(sqlite).await?;
+        }
+        drop(pool);
+        restarted.disconnect(&id).await?;
         let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(())
     }

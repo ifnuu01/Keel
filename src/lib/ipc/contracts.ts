@@ -128,6 +128,21 @@ export interface VolumeSummary {
 	sizeBytes: number | null;
 	inUse: boolean;
 	createdAt: string | null;
+	/** Names of the containers that mount it, running or not. */
+	usedBy?: string[];
+}
+
+export interface VolumeBackup {
+	fileName: string;
+	volumeName: string;
+	/** Unix seconds. */
+	createdAt: number;
+	sizeBytes: number;
+}
+
+export interface VolumeBackupList {
+	folder: string;
+	backups: VolumeBackup[];
 }
 
 export type BuildStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -205,6 +220,14 @@ export function isEngineResync(event: DockerDeltaEvent): boolean {
 // Telemetry Snapshot
 // ============================================================================
 
+/** Live use of one running container; a value is null until it has been measured. */
+export interface ContainerUsage {
+	id: string;
+	cpuPct: number | null;
+	memoryMb: number | null;
+	memoryLimitMb: number | null;
+}
+
 export interface TelemetrySnapshot {
 	engineOnline: boolean;
 	keelRamMb: number;
@@ -220,6 +243,7 @@ export interface TelemetrySnapshot {
 	activeEndpoint?: string | null;
 	wslDistro?: string | null;
 	containersRamMb?: number;
+	containerUsage?: ContainerUsage[];
 }
 
 // ============================================================================
@@ -380,6 +404,7 @@ export interface DbConnectionProfile {
 	hasPassword: boolean;
 	sslMode: SslMode;
 	caCertPath: string | null;
+	readOnly?: boolean;
 }
 
 export interface DbHealthStatus {

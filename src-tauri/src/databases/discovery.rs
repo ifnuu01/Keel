@@ -334,6 +334,7 @@ pub fn extract_connection_from_container(detail: &ContainerDetail) -> Option<Dis
             has_password,
             ssl_mode: SslMode::Prefer,
             ca_cert_path: None,
+            read_only: false,
         },
         secret_password,
     })

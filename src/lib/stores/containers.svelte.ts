@@ -11,6 +11,7 @@ import {
 	type RecreateResult
 } from '$lib/ipc/client';
 import { isEngineResync } from '$lib/ipc/contracts';
+import { debounceWithMaxWait } from '$lib/utils/debounce';
 import type {
 	ContainerDetail,
 	ContainerState,
@@ -482,7 +483,6 @@ class ContainersStore {
 	private busyKeys = $state<Record<string, boolean>>({});
 	private previewDetails: Record<string, ContainerDetail> = createDemoDetails();
 	private initialized = false;
-	private deltaDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 	selectedContainer = $derived<ContainerSummary | null>(
 		this.containers.find((c) => c.id === this.selectedId) ?? null
@@ -748,16 +748,12 @@ class ContainersStore {
 		if (!isTauriRuntime()) return () => {};
 		let active = true;
 		let unlisten: UnlistenFn | null = null;
+		const reload = debounceWithMaxWait(() => void this.refresh(true), 180, 1000);
 
 		void listen<DockerDeltaEvent>('docker:delta-event', (event) => {
 			if (!active) return;
 			if (event.payload.entityType !== 'container' && !isEngineResync(event.payload)) return;
-			if (this.deltaDebounceTimer) {
-				clearTimeout(this.deltaDebounceTimer);
-			}
-			this.deltaDebounceTimer = setTimeout(() => {
-				void this.refresh(true);
-			}, 180);
+			reload.call();
 		}).then((fn) => {
 			if (active) {
 				unlisten = fn;
@@ -768,10 +764,7 @@ class ContainersStore {
 
 		return () => {
 			active = false;
-			if (this.deltaDebounceTimer) {
-				clearTimeout(this.deltaDebounceTimer);
-				this.deltaDebounceTimer = null;
-			}
+			reload.cancel();
 			unlisten?.();
 		};
 	}
