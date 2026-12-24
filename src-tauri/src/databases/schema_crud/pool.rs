@@ -8,6 +8,7 @@ use redis::{Client as RedisClient, TlsCertificates};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::Executor as _;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -187,6 +188,7 @@ pub async fn connect_pool(
     password: Option<&str>,
 ) -> KeelResult<ActiveDbPool> {
     let timeout = Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS);
+    let read_only = profile.read_only;
     let pw = password.unwrap_or_default();
     let ca_pem = if profile.engine == DbEngine::Sqlite {
         None
@@ -231,6 +233,15 @@ pub async fn connect_pool(
                 PgPoolOptions::new()
                     .max_connections(8)
                     .acquire_timeout(timeout)
+                    .after_connect(move |conn, _| {
+                        Box::pin(async move {
+                            if read_only {
+                                conn.execute("SET default_transaction_read_only = on")
+                                    .await?;
+                            }
+                            Ok(())
+                        })
+                    })
                     .connect_with(opts),
             )
             .await;
@@ -293,6 +304,14 @@ pub async fn connect_pool(
                 MySqlPoolOptions::new()
                     .max_connections(8)
                     .acquire_timeout(timeout)
+                    .after_connect(move |conn, _| {
+                        Box::pin(async move {
+                            if read_only {
+                                conn.execute("SET SESSION TRANSACTION READ ONLY").await?;
+                            }
+                            Ok(())
+                        })
+                    })
                     .connect_with(opts),
             )
             .await;
@@ -341,7 +360,7 @@ pub async fn connect_pool(
                 format!("sqlite://{db_path}")
             };
 
-            let opts = SqliteConnectOptions::from_str(&conn_str)
+            let mut opts = SqliteConnectOptions::from_str(&conn_str)
                 .map_err(|err| {
                     KeelError::with_detail(
                         "DB_INVALID_CONFIG",
@@ -350,6 +369,9 @@ pub async fn connect_pool(
                     )
                 })?
                 .create_if_missing(false);
+            if read_only {
+                opts = opts.pragma("query_only", "ON");
+            }
 
             let pool_res = tokio::time::timeout(
                 timeout,
@@ -857,6 +879,7 @@ mod tests {
                 has_password: false,
                 ssl_mode: SslMode::Disable,
                 ca_cert_path: None,
+                read_only: false,
             };
             let err = connect_pool(&profile, None)
                 .await

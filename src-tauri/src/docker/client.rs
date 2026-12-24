@@ -243,10 +243,7 @@ impl DockerClientConfig {
             }
         };
 
-        let bridge_url = active_bridge_url
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .unwrap_or(WSL_BRIDGE_URL);
+        let active_bridge_url = active_bridge_url.map(str::trim).filter(|u| !u.is_empty());
 
         match self.engine_mode {
             EngineMode::KeelIsolated => {
@@ -257,7 +254,11 @@ impl DockerClientConfig {
                     push_unique(self.pipe_path.clone());
                 }
                 push_unique(DEFAULT_KEEL_PIPE.to_string());
-                push_unique(bridge_url.to_string());
+                // The bridge lives in this process. Without it nothing of Keel's listens on its
+                // port, and in mirrored mode a dead port costs a full timeout at every launch.
+                if let Some(bridge_url) = active_bridge_url {
+                    push_unique(bridge_url.to_string());
+                }
             }
             EngineMode::Auto => {
                 if self.pipe_path != DEFAULT_KEEL_PIPE {
@@ -271,7 +272,7 @@ impl DockerClientConfig {
                 push_unique(DOCKER_ENGINE_ALIAS_PIPE.to_string());
                 push_unique(DOCKER_DESKTOP_LINUX_PIPE.to_string());
                 push_unique(DEFAULT_KEEL_PIPE.to_string());
-                push_unique(bridge_url.to_string());
+                push_unique(active_bridge_url.unwrap_or(WSL_BRIDGE_URL).to_string());
             }
         }
 
@@ -786,10 +787,7 @@ mod tests {
             Some("http://localhost:2375"),
         ] {
             let endpoints = cfg.candidate_endpoints_with_docker_host(docker_host);
-            assert_eq!(
-                endpoints,
-                vec!["//./pipe/keel_docker_engine", "http://127.0.0.1:23750"]
-            );
+            assert_eq!(endpoints, vec!["//./pipe/keel_docker_engine"]);
             assert!(!endpoints.iter().any(|e| is_docker_desktop_endpoint(e)));
         }
 
@@ -799,7 +797,7 @@ mod tests {
             .with_engine_mode(EngineMode::KeelIsolated);
         assert_eq!(
             contaminated.candidate_endpoints_with_docker_host(Some(DOCKER_DESKTOP_LINUX_PIPE)),
-            vec!["//./pipe/keel_docker_engine", "http://127.0.0.1:23750"]
+            vec!["//./pipe/keel_docker_engine"]
         );
     }
 

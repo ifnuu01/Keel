@@ -23,7 +23,7 @@ use keel_lib::databases::import::{
 use keel_lib::databases::schema_crud::{
     delete_rows_bulk, execute_create_table, execute_drop_table, execute_truncate_table,
     export_table_csv, insert_row, inspect_table_structure, list_tables, query_rows,
-    quote_ident_mysql, quote_ident_pg, update_row, DbRowQueryRequest, SortDirection,
+    quote_ident_mysql, quote_ident_pg, update_row, ActiveDbPool, DbRowQueryRequest, SortDirection,
 };
 use keel_lib::databases::secrets::{
     parse_connection_uri, redact_connection_uri, redact_secret_text,
@@ -1805,4 +1805,63 @@ async fn live_mysql_grid_shows_stored_values_of_every_type() -> TestResult {
         Ok(())
     })
     .await?
+}
+
+/// A read-only connection refuses writes in Keel, and its session refuses what gets past that.
+async fn assert_read_only_connection(uri: &str, hidden_write: &str) -> TestResult {
+    let dir = TempDirGuard::new("keel-it-readonly")?;
+    let mgr = new_test_manager(dir.path());
+    let profile = register_and_connect_uri(&mgr, "Live read-only", uri).await?;
+    let table = unique_ident("ro");
+    let run = |sql: String| {
+        let request = sql_req("a", &profile.id, None, &sql);
+        execute_sql_in_tab(&mgr, request)
+    };
+    let created = run(format!(
+        "CREATE TABLE {table} (id int); INSERT INTO {table} VALUES (1)"
+    ));
+    assert_eq!(created.await?.error, None);
+
+    mgr.set_read_only(&profile.id, true, None).await?;
+    let blocked = run(format!("INSERT INTO {table} VALUES (2)")).await;
+    assert_eq!(blocked.err().map(|e| e.code), Some("DB_READ_ONLY".into()));
+    let read = run(format!("SELECT count(*) FROM {table}")).await?;
+    assert_eq!(read.rows, vec![vec![DbCellValue::Int(1)]]);
+
+    let pool = mgr.get_pool(&profile.id).await?;
+    let sql = hidden_write.replace("{table}", &table);
+    let refused = match pool.as_ref() {
+        ActiveDbPool::Postgres(pg) => sqlx::query(&sql).execute(pg).await.is_err(),
+        ActiveDbPool::Mysql(my) => sqlx::query(&sql).execute(my).await.is_err(),
+        _ => return Err("expected a SQL server".into()),
+    };
+    assert!(refused, "the session itself must be read-only");
+    drop(pool);
+
+    mgr.set_read_only(&profile.id, false, None).await?;
+    let mut drop_table = sql_req("a", &profile.id, None, &format!("DROP TABLE {table}"));
+    drop_table.confirmed_destructive = true;
+    assert_eq!(execute_sql_in_tab(&mgr, drop_table).await?.error, None);
+    mgr.disconnect(&profile.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_postgres_read_only_connection_refuses_writes() -> TestResult {
+    let hidden = "DO $$ BEGIN INSERT INTO {table} VALUES (3); END $$";
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        assert_read_only_connection(&pg_test_url(), hidden),
+    )
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "needs live database; run with scripts/quality-gate.ps1 -Live"]
+async fn live_mysql_read_only_connection_refuses_writes() -> TestResult {
+    let hidden = "INSERT INTO {table} VALUES (3)";
+    let url = mysql_test_url();
+    let check = assert_read_only_connection(&url, hidden);
+    tokio::time::timeout(TEST_TIMEOUT, check).await?
 }

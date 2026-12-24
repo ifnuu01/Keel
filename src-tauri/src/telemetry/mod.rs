@@ -1,3 +1,4 @@
+mod container_stats;
 pub mod sampler;
 
 pub use sampler::{

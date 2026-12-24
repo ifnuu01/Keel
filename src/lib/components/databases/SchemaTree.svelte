@@ -22,7 +22,9 @@
 
 	const hasDb = $derived(Boolean(activeDbName && activeDbName.trim().length > 0));
 	const isMongodb = $derived(dbStore.activeConnection?.engine === 'mongodb');
-	const canTableDdl = $derived(supportsTableDdl(dbStore.activeConnection?.engine));
+	const canTableDdl = $derived(
+		supportsTableDdl(dbStore.activeConnection?.engine) && !dbStore.isReadOnly
+	);
 	const visibleTables = $derived.by(() => {
 		const q = dbStore.schemaSearch.trim().toLowerCase();
 		if (!q) return dbStore.tables;

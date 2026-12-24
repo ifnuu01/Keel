@@ -354,7 +354,10 @@ class DatabasesStore {
 		return false;
 	});
 
-	canMutateSelectedTable = $derived<boolean>(Boolean(this.rowPage?.hasPrimaryKey));
+	isReadOnly = $derived<boolean>(this.activeConnection?.readOnly ?? false);
+	canMutateSelectedTable = $derived<boolean>(
+		Boolean(this.rowPage?.hasPrimaryKey) && !this.isReadOnly
+	);
 
 	showRightInspector = $derived<boolean>(
 		this.studioTab === 'tables' &&
@@ -807,6 +810,27 @@ class DatabasesStore {
 				detail: err.message
 			});
 			return false;
+		}
+	}
+
+	async setReadOnly(conn: DbConnectionProfile, readOnly: boolean): Promise<void> {
+		try {
+			const updated = await keelClient.dbSetReadOnly(conn.id, readOnly);
+			this.connections = this.connections.map((c) =>
+				c.id === conn.id ? { ...c, readOnly: updated.readOnly } : c
+			);
+			navStore.pushToast({
+				tone: 'info',
+				title: readOnly ? `'${conn.name}' is now read-only` : `'${conn.name}' can be changed again`,
+				detail: readOnly ? 'Keel blocks every change through this connection.' : undefined
+			});
+		} catch (rawErr: unknown) {
+			navStore.pushToast({
+				tone: 'danger',
+				title: 'Could not change read-only mode',
+				detail: normalizeKeelError(rawErr).message
+			});
+			await this.refreshConnections(false);
 		}
 	}
 

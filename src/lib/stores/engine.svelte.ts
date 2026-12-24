@@ -6,7 +6,7 @@ import {
 	type EngineLifecycleState,
 	type EngineStatus
 } from '$lib/ipc/client';
-import type { TelemetrySnapshot } from '$lib/ipc/contracts';
+import type { ContainerUsage, TelemetrySnapshot } from '$lib/ipc/contracts';
 import { navStore } from './navigation.svelte';
 
 function isTauriRuntime(): boolean {
@@ -64,6 +64,21 @@ const PREVIEW_DEFAULT_SNAPSHOT: TelemetrySnapshot = {
 
 const usePreviewDefaults = isMockMode() || !isTauriRuntime();
 
+/** `1.8% · 212 MB`, leaving out what has not been measured yet. */
+export function formatContainerUsage(usage: ContainerUsage | null): string {
+	if (!usage) return '';
+	const parts: string[] = [];
+	if (usage.cpuPct !== null) parts.push(`${usage.cpuPct.toFixed(1)}%`);
+	if (usage.memoryMb !== null) {
+		parts.push(
+			usage.memoryMb >= 1024
+				? `${(usage.memoryMb / 1024).toFixed(1)} GB`
+				: `${Math.round(usage.memoryMb)} MB`
+		);
+	}
+	return parts.join(' · ');
+}
+
 class EngineStore {
 	telemetry = $state<TelemetrySnapshot>(
 		usePreviewDefaults ? { ...PREVIEW_DEFAULT_SNAPSHOT } : { ...OFFLINE_ZERO_SNAPSHOT }
@@ -88,6 +103,13 @@ class EngineStore {
 	activeEndpoint = $derived<string | null>(this.telemetry.activeEndpoint ?? null);
 	wslDistro = $derived<string | null>(this.telemetry.wslDistro ?? null);
 	containersRamMb = $derived<number>(this.telemetry.containersRamMb ?? 0);
+	private usageById = $derived(
+		new Map((this.telemetry.containerUsage ?? []).map((usage) => [usage.id, usage]))
+	);
+
+	containerUsage(id: string): ContainerUsage | null {
+		return this.usageById.get(id) ?? null;
+	}
 
 	applySnapshot(snap: TelemetrySnapshot): void {
 		this.telemetry = snap;

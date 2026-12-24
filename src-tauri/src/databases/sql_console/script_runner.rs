@@ -208,6 +208,10 @@ pub async fn run_sql_script_in_tab(
         ));
     }
 
+    manager
+        .ensure_console_input_allowed(&request.connection_id, &request.sql)
+        .await?;
+
     let existing = manager.sql_sessions.get_session(&tab_id).await;
     let initial_db = match (&existing, normalize_optional_db(request.db_name.clone())) {
         (_, Some(explicit)) => Some(explicit),

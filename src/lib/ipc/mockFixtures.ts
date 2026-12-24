@@ -17,6 +17,7 @@ import type {
 	NetworkSummary,
 	RegistryProfile,
 	TelemetrySnapshot,
+	VolumeBackup,
 	VolumeSummary,
 	WslStatus
 } from './contracts';
@@ -54,6 +55,7 @@ export interface MockState {
 	containers: ContainerDetail[];
 	images: ImageSummary[];
 	volumes: VolumeSummary[];
+	volumeBackups: VolumeBackup[];
 	builds: BuildRecord[];
 	buildLogs: Record<string, string[]>;
 	buildkitCache: BuildKitCacheEntry[];
@@ -297,6 +299,7 @@ export function createPopulatedMockState(): MockState {
 			mountpoint: '/var/lib/docker/volumes/acme_pgdata/_data',
 			sizeBytes: 420 * mb,
 			inUse: true,
+			usedBy: ['acme-postgres'],
 			createdAt: '2026-11-28T09:00:00Z'
 		},
 		{
@@ -305,6 +308,7 @@ export function createPopulatedMockState(): MockState {
 			mountpoint: '/var/lib/docker/volumes/turso_sqld_data/_data',
 			sizeBytes: 28 * mb,
 			inUse: true,
+			usedBy: ['turso-local'],
 			createdAt: '2026-12-01T10:00:00Z'
 		},
 		{
@@ -830,7 +834,12 @@ export function createPopulatedMockState(): MockState {
 			totalContainers: 5,
 			activeEndpoint: '//./pipe/keel_docker_engine',
 			wslDistro: 'keel-wsl',
-			containersRamMb: 486
+			containersRamMb: 486,
+			containerUsage: [
+				{ id: 'a8f31c90b21d', cpuPct: 1.8, memoryMb: 212, memoryLimitMb: 4096 },
+				{ id: '4e902bd17a8c', cpuPct: 0.4, memoryMb: 186, memoryLimitMb: 4096 },
+				{ id: 'f21088a6c402', cpuPct: null, memoryMb: 88, memoryLimitMb: 4096 }
+			]
 		},
 		wslStatus: {
 			wslInstalled: true,
@@ -888,6 +897,14 @@ export function createPopulatedMockState(): MockState {
 		containers,
 		images,
 		volumes,
+		volumeBackups: [
+			{
+				fileName: 'acme_pgdata_20261202-090000.tar.gz',
+				volumeName: 'acme_pgdata',
+				createdAt: 1796202000,
+				sizeBytes: 96 * mb
+			}
+		],
 		builds,
 		buildLogs,
 		buildkitCache,
@@ -945,6 +962,7 @@ export function createEmptyMockState(): MockState {
 		containers: [],
 		images: [],
 		volumes: [],
+		volumeBackups: [],
 		builds: [],
 		buildLogs: {},
 		buildkitCache: [],

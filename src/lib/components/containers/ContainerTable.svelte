@@ -14,7 +14,7 @@
 	import SkeletonRows from '$lib/components/shared/SkeletonRows.svelte';
 	import type { ContainerState, ContainerSummary } from '$lib/ipc/contracts';
 	import { containersStore } from '$lib/stores/containers.svelte';
-	import { engineStore } from '$lib/stores/engine.svelte';
+	import { engineStore, formatContainerUsage } from '$lib/stores/engine.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
 
 	const visibleCount = $derived(containersStore.filteredContainers.length);
@@ -233,6 +233,7 @@
 							{@const rowBusy = containersStore.isBusy(ctr.id)}
 							{@const portDisplay = formatPortsText(ctr)}
 							{@const isRun = ctr.state === 'running'}
+							{@const usageText = formatContainerUsage(engineStore.containerUsage(ctr.id))}
 							{@const isPaused = ctr.state === 'paused'}
 							<div
 								role="button"
@@ -288,6 +289,9 @@
 													>
 														{portDisplay}
 													</span>
+												{/if}
+												{#if isRun && usageText}
+													<span title="CPU and memory in use now">{usageText}</span>
 												{/if}
 											</div>
 										</div>

@@ -26,6 +26,7 @@ import {
 	type RegistryLoginInput
 } from './client';
 import type {
+	VolumeBackup,
 	AppConfig,
 	BuildRecord,
 	ContainerDetail,
@@ -662,6 +663,51 @@ function handleCommand(cmd: string, args: Record<string, unknown> = {}): unknown
 		}
 		case 'list_volumes':
 			return state.volumes;
+		case 'list_volume_backups':
+			return { folder: 'C:\\Users\\you\\Keel Backups', backups: state.volumeBackups };
+		case 'backup_volume': {
+			const volumeName = String(args.volume);
+			const createdAt = Math.floor(Date.now() / 1000);
+			const backup: VolumeBackup = {
+				fileName: `${volumeName}_${createdAt}.tar.gz`,
+				volumeName,
+				createdAt,
+				sizeBytes: 12 * 1024 * 1024
+			};
+			state.volumeBackups = [backup, ...state.volumeBackups];
+			return backup;
+		}
+		case 'restore_volume_backup': {
+			const name = String(args.volume);
+			if (state.volumes.some((v) => v.name === name)) {
+				throw {
+					code: 'VOLUME_EXISTS',
+					message: `Volume '${name}' already exists`,
+					detail: 'Keel never overwrites a volume.'
+				};
+			}
+			state.volumes = [
+				...state.volumes,
+				{
+					name,
+					driver: 'local',
+					mountpoint: `/var/lib/docker/volumes/${name}/_data`,
+					sizeBytes: null,
+					inUse: false,
+					createdAt: new Date().toISOString()
+				}
+			];
+			return null;
+		}
+		case 'cancel_volume_transfer':
+			return true;
+		case 'delete_volume_backup':
+			state.volumeBackups = state.volumeBackups.filter((b) => b.fileName !== args.fileName);
+			return null;
+		case 'open_volume_backup_folder':
+			return null;
+		case 'export_diagnostics':
+			return 'C:\\Users\\you\\Downloads\\keel-diagnostics.txt';
 		case 'remove_volume': {
 			const name = String(args.name ?? '');
 			state.volumes = state.volumes.filter((v) => v.name !== name);
@@ -845,6 +891,14 @@ function handleCommand(cmd: string, args: Record<string, unknown> = {}): unknown
 		// Databases & SQL Console
 		case 'db_list_connections':
 			return state.db.connections;
+		case 'db_set_read_only': {
+			const idx = state.db.connections.findIndex((c) => c.id === args.connectionId);
+			const current = state.db.connections[idx];
+			if (!current) throw { code: 'DB_NOT_FOUND', message: 'Connection not found' };
+			const updated = { ...current, readOnly: args.readOnly === true };
+			state.db.connections[idx] = updated;
+			return updated;
+		}
 		case 'db_save_manual_connection': {
 			const input = args.input as ManualConnectionInput;
 			const existingIdx = input.id
@@ -868,7 +922,8 @@ function handleCommand(cmd: string, args: Record<string, unknown> = {}): unknown
 				containerRunning: true,
 				hasPassword,
 				sslMode: input.engine === 'sqlite' ? 'disable' : (input.sslMode ?? 'prefer'),
-				caCertPath: input.engine === 'sqlite' ? null : (input.caCertPath ?? null)
+				caCertPath: input.engine === 'sqlite' ? null : (input.caCertPath ?? null),
+				readOnly: existing?.readOnly ?? false
 			};
 			if (existingIdx >= 0) {
 				state.db.connections[existingIdx] = profile;

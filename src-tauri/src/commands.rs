@@ -466,9 +466,12 @@ pub async fn remove_image_tags(
 }
 
 #[tauri::command]
-pub async fn list_volumes(state: State<'_, AppState>) -> KeelResult<Vec<VolumeSummary>> {
+pub async fn list_volumes(
+    state: State<'_, AppState>,
+    with_sizes: Option<bool>,
+) -> KeelResult<Vec<VolumeSummary>> {
     let client = state.get_docker_client().await?;
-    docker::list_volumes(&client).await
+    docker::list_volumes(&client, with_sizes.unwrap_or(false)).await
 }
 
 #[tauri::command]

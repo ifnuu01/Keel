@@ -18,7 +18,7 @@
 		isNtfsBindMount,
 		isSensitiveEnvVar
 	} from '$lib/stores/containers.svelte';
-	import { engineStore } from '$lib/stores/engine.svelte';
+	import { engineStore, formatContainerUsage } from '$lib/stores/engine.svelte';
 	import { navStore } from '$lib/stores/navigation.svelte';
 
 	let editingName = $state<boolean>(false);
@@ -29,6 +29,9 @@
 
 	const summary = $derived(containersStore.selectedContainer);
 	const detail = $derived(containersStore.selectedDetail);
+	const usageText = $derived(
+		formatContainerUsage(summary ? engineStore.containerUsage(summary.id) : null)
+	);
 	const online = $derived(engineStore.engineOnline);
 	const busy = $derived(summary ? containersStore.isBusy(summary.id) : false);
 	const isDb = $derived(summary ? isDatabaseStudioContainer(summary) : false);
@@ -378,6 +381,13 @@
 							{summary.status}
 						</span>
 					</div>
+
+					{#if isRun && usageText}
+						<div class="flex items-center justify-between gap-4">
+							<span class="shrink-0 text-[var(--k-muted)]">CPU / memory</span>
+							<span class="truncate text-[var(--k-muted)] tabular-nums">{usageText}</span>
+						</div>
+					{/if}
 
 					<div class="flex items-center justify-between gap-4">
 						<span class="shrink-0 text-[var(--k-muted)]">Image</span>

@@ -9,6 +9,7 @@ pub mod mtls_relay;
 pub mod named_pipe_bridge;
 pub mod port_forward;
 pub mod registry_auth;
+pub mod volume_backup;
 pub mod wsl_bridge;
 
 pub use builds_networks::{

@@ -91,6 +91,7 @@
 
 	onMount(() => {
 		void imagesVolumesStore.loadImages();
+		return imagesVolumesStore.startDeltaListener('images');
 	});
 
 	const activeQuery = $derived(navStore.getPageFilter('images'));

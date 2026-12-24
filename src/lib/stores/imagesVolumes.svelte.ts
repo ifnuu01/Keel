@@ -11,7 +11,14 @@ import {
 	type PushProgressEvent,
 	type RegistryAuth
 } from '$lib/ipc/client';
-import type { ContainerSummary, ImageSummary, VolumeSummary } from '$lib/ipc/contracts';
+import {
+	isEngineResync,
+	type ContainerSummary,
+	type DockerDeltaEvent,
+	type ImageSummary,
+	type VolumeSummary
+} from '$lib/ipc/contracts';
+import { debounceWithMaxWait } from '$lib/utils/debounce';
 import { formatBytes } from './buildsNetworks.svelte';
 import { engineStore } from './engine.svelte';
 import { navStore } from './navigation.svelte';
@@ -1011,30 +1018,13 @@ class ImagesVolumesStore {
 		this.lastVolumesError = null;
 		try {
 			if (isTauriRuntime()) {
-				const [vols, containers] = await Promise.all([
-					keelClient.listVolumes(),
-					keelClient.listContainers(true).catch(() => [] as ContainerSummary[])
-				]);
-				const volMap: Record<string, string[]> = {};
-				if (vols.some((v) => v.inUse) && containers.length > 0) {
-					const details = await Promise.all(
-						containers.map((c) => keelClient.inspectContainer(c.id).catch(() => null))
-					);
-					for (const detail of details) {
-						if (!detail) continue;
-						for (const mount of detail.mounts) {
-							if (mount.mountType === 'volume' && mount.source) {
-								const list = volMap[mount.source] ?? [];
-								if (!list.includes(detail.summary.name)) {
-									list.push(detail.summary.name);
-									volMap[mount.source] = list;
-								}
-							}
-						}
-					}
-				}
-				this.volumes = vols;
-				this.volumeContainers = volMap;
+				const known = new Map(this.volumes.map((v) => [v.name, v.sizeBytes]));
+				const vols = await keelClient.listVolumes();
+				this.volumes = vols.map((v) => ({
+					...v,
+					sizeBytes: v.sizeBytes ?? known.get(v.name) ?? null
+				}));
+				this.volumeContainers = Object.fromEntries(vols.map((v) => [v.name, v.usedBy ?? []]));
 			} else if (!this.initializedVolumes) {
 				this.volumes = [...DEMO_VOLUMES];
 				this.volumeContainers = { ...DEMO_VOLUME_CONTAINERS };
@@ -1049,6 +1039,42 @@ class ImagesVolumesStore {
 			this.hasLoadedVolumes = true;
 			this.loadingVolumes = false;
 		}
+	}
+
+	/** Fills in the sizes afterwards: Docker needs time to measure them, the list does not wait. */
+	async loadVolumeSizes(): Promise<void> {
+		if (!isTauriRuntime() || !engineStore.engineOnline) return;
+		try {
+			const sizes = new Map(
+				(await keelClient.listVolumes(true)).map((v) => [v.name, v.sizeBytes])
+			);
+			this.volumes = this.volumes.map((v) => ({
+				...v,
+				sizeBytes: sizes.get(v.name) ?? v.sizeBytes
+			}));
+		} catch {
+			// The page shows '-' for an unknown size; the list itself reports engine errors.
+		}
+	}
+
+	/** Reloads the open page when images, volumes or the containers using them change. */
+	startDeltaListener(page: 'images' | 'volumes'): () => void {
+		if (!isTauriRuntime()) return () => {};
+		const entity = page === 'images' ? 'image' : 'volume';
+		const reload = debounceWithMaxWait(
+			() => void (page === 'images' ? this.loadImages(true) : this.loadVolumes(true)),
+			400,
+			2000
+		);
+		const unlisten = listen<DockerDeltaEvent>('docker:delta-event', ({ payload }) => {
+			if (payload.entityType === entity || payload.entityType === 'container' || isEngineResync(payload)) {
+				reload.call();
+			}
+		});
+		return () => {
+			reload.cancel();
+			void unlisten.then((stop) => stop());
+		};
 	}
 
 	async removeVolume(volume: VolumeSummary): Promise<boolean> {

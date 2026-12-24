@@ -671,6 +671,13 @@ async fn run_wsl_root_sh_timeout(
     }
 }
 
+/// The last lines `dockerd` wrote inside `distro`.
+pub async fn read_dockerd_log_tail(distro: &str) -> KeelResult<String> {
+    let script = "tail -n 400 /var/log/keel-dockerd.log";
+    let out = run_wsl_root_sh_timeout(distro, script, Duration::from_secs(8)).await?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Touches the `/run/keel-dockerd.stop` sentinel inside `distro` so the supervised `dockerd`
 /// loop exits cleanly instead of restarting during sleep/stop/terminate.
 pub async fn touch_dockerd_stop_sentinel(distro: &str) {
@@ -869,6 +876,8 @@ async fn wait_for_docker_sock(distro: &str, max_wait: Duration) -> KeelResult<()
 ///   so an invalid daemon configuration never spins CPU 100%,
 /// - resets `retries` and `delay` after `>= 30s` of stable uptime so sporadic crashes hours apart
 ///   do not permanently exhaust `max_retries`,
+/// - trims `/var/log/keel-dockerd.log` to its last 1 MB once it passes 5 MB, because nothing else
+///   ever rotates it,
 /// - first keeps Windows -> `127.0.0.1:<published port>` working in WSL2 mirrored mode, where
 ///   those connections arrive on `loopback0`. Docker's NAT rule would send them straight to the
 ///   container and the replies get lost; accepting them first leaves them to `docker-proxy`.
@@ -895,6 +904,10 @@ pub fn build_start_dockerd_script() -> &'static str {
         "  if pgrep -x dockerd >/dev/null 2>&1; then ",
         "    sleep 1; ",
         "    continue; ",
+        "  fi; ",
+        "  if [ -n \"$(find /var/log/keel-dockerd.log -size +5120k 2>/dev/null)\" ]; then ",
+        "    tail -c 1048576 /var/log/keel-dockerd.log >/var/log/keel-dockerd.log.1; ",
+        "    mv -f /var/log/keel-dockerd.log.1 /var/log/keel-dockerd.log; ",
         "  fi; ",
         "  start_ts=$(date +%s); ",
         "  dockerd </dev/null >>/var/log/keel-dockerd.log 2>&1; ",

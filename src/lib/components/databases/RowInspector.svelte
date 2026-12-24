@@ -329,7 +329,9 @@
 			<div
 				class="rounded-[7px] border border-[var(--k-border)] bg-[var(--k-paused-bg)] px-2.5 py-1.5 text-[11px] text-[var(--k-paused)]"
 			>
-				Read-only: table has no primary key.
+				{dbStore.isReadOnly
+					? 'Read-only: turned on for this connection.'
+					: 'Read-only: table has no primary key.'}
 			</div>
 		{/if}
 
@@ -337,7 +339,11 @@
 		<div class="flex flex-wrap items-center gap-1.5">
 			<button
 				type="button"
-				disabled={!dbStore.rowPage || !dbStore.originalRow || dbStore.savingRow || dbStore.deletingRow}
+				disabled={!dbStore.rowPage ||
+					!dbStore.originalRow ||
+					dbStore.isReadOnly ||
+					dbStore.savingRow ||
+					dbStore.deletingRow}
 				onclick={() => dbStore.duplicateSelectedRow()}
 				title="Clone this row into a new draft row (primary keys cleared)"
 				class="k-btn btn-calm h-7 px-2 text-[11px]"

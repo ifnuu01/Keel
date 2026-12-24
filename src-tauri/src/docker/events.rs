@@ -35,6 +35,17 @@ pub fn is_resync_event(event: &DockerDeltaEvent) -> bool {
     event.entity_type == RESYNC_ENTITY_TYPE && event.action == RESYNC_ACTION
 }
 
+/// Container events that change nothing Keel shows. A healthcheck alone fires three `exec_*`
+/// events per run, and each one used to reload the container list and the open container.
+fn is_unobservable_action(event: &DockerDeltaEvent) -> bool {
+    event.entity_type == "container"
+        && (event.action.starts_with("exec_")
+            || matches!(
+                event.action.as_str(),
+                "attach" | "detach" | "top" | "resize" | "copy" | "export" | "archive-path"
+            ))
+}
+
 fn resync_event() -> DockerDeltaEvent {
     DockerDeltaEvent {
         entity_type: RESYNC_ENTITY_TYPE.to_string(),
@@ -245,7 +256,9 @@ pub fn spawn_event_watcher_with_offline_hook(
                                 stream_had_event = true;
                                 consecutive_failures = 0;
                                 offline_notified = false;
-                                if let Some(delta) = normalize_docker_event(&msg) {
+                                if let Some(delta) = normalize_docker_event(&msg)
+                                    .filter(|delta| !is_unobservable_action(delta))
+                                {
                                     debug!(
                                         entity_type = %delta.entity_type,
                                         action = %delta.action,
@@ -342,6 +355,30 @@ pub fn spawn_event_watcher_with_offline_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn healthcheck_exec_events_are_dropped_but_health_changes_are_kept() {
+        let event = |entity_type: &str, action: &str| DockerDeltaEvent {
+            entity_type: entity_type.to_string(),
+            action: action.to_string(),
+            entity_id: "c1".to_string(),
+            timestamp: 0,
+        };
+        for action in ["exec_create", "exec_start", "exec_die", "top", "attach"] {
+            assert!(
+                is_unobservable_action(&event("container", action)),
+                "{action}"
+            );
+        }
+        for action in ["start", "die", "health_status", "rename", "update"] {
+            assert!(
+                !is_unobservable_action(&event("container", action)),
+                "{action}"
+            );
+        }
+        assert!(!is_unobservable_action(&event("image", "top")));
+        assert!(!is_unobservable_action(&resync_event()));
+    }
     use bollard::models::EventActor;
     use std::collections::HashMap;
 

@@ -31,6 +31,8 @@
 - **~45 MB Idle App & Automatic Resource Control**: Built with Rust, Tauri v2, and native WebView2 (`~45 MB` idle app RAM, unloading WebView on tray close) with hardware-tiered `.wslconfig` memory caps (`2 GB` - `8 GB`), `autoMemoryReclaim`, configurable Idle Sleep, and 1-click `Compact VHDX`.
 - **Dev Radar Port Conflict Scanner**: Scans Windows PIDs, WSL2 listeners, and Docker container port bindings side-by-side to catch silent localhost collisions (`:5433`, `:3000`) and remap ports cleanly.
 - **Built-in 7-Engine Database Studio**: Auto-discovers running database containers or manual hosts for **PostgreSQL**, **MySQL**, **MariaDB**, **SQLite**, **Turso / libSQL**, **MongoDB**, and **Redis** (`db0` - `db15`), with table browser, multi-tab SQL/mongosh console, `EXPLAIN` plan viewer, and bulk CSV/SQL import.
+- **Volume Backup & Restore**: Saves any volume as a `.tar.gz` in `Keel Backups` in your user folder, pausing its containers only while it is copied, and restores it into a new volume without ever overwriting one.
+- **Read-Only Database Connections**: One click blocks every change through a connection, in the table browser, the SQL console and imports.
 - **Bounded 1,000-Line Logs & Inline PTY Shell**: Streams high-volume container logs smoothly in a bounded ring buffer at 50ms ticks alongside an interactive `sh`/`bash` container shell.
 
 ## Documentation

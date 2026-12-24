@@ -369,6 +369,9 @@ pub struct VolumeSummary {
     pub size_bytes: Option<u64>,
     pub in_use: bool,
     pub created_at: Option<String>,
+    /// Names of the containers that mount it, running or not.
+    #[serde(default)]
+    pub used_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +490,20 @@ pub struct TelemetrySnapshot {
     pub wsl_distro: Option<String>,
     #[serde(default)]
     pub containers_ram_mb: f64,
+    /// One entry per running container; metrics are `None` until they have been read.
+    #[serde(default)]
+    pub container_usage: Vec<ContainerUsage>,
+}
+
+/// CPU and memory use of one running container.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerUsage {
+    pub id: String,
+    /// 100 means one full CPU core.
+    pub cpu_pct: Option<f64>,
+    pub memory_mb: Option<f64>,
+    pub memory_limit_mb: Option<f64>,
 }
 
 // ============================================================================
@@ -773,6 +790,9 @@ pub struct DbConnectionProfile {
     pub ssl_mode: SslMode,
     #[serde(default)]
     pub ca_cert_path: Option<String>,
+    /// Keel refuses every change through this connection.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Event/status payload emitted when a database pool health check triggers reconnect or fails.
@@ -1205,6 +1225,12 @@ mod tests {
             active_endpoint: Some("//./pipe/docker_engine".to_string()),
             wsl_distro: Some("keel-wsl".to_string()),
             containers_ram_mb: 192.5,
+            container_usage: vec![ContainerUsage {
+                id: "abc".to_string(),
+                cpu_pct: Some(1.5),
+                memory_mb: Some(192.5),
+                memory_limit_mb: Some(1024.0),
+            }],
         };
         let value = serde_json::to_value(&snap).expect("serialize TelemetrySnapshot");
         assert_eq!(value["engineOnline"], true);
