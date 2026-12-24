@@ -36,7 +36,7 @@
 				<rect x="195" y="58" width="430" height="14" rx="7" fill="currentColor" opacity="0.22" />
 
 				<text x="0" y="106" fill="currentColor" font-size="12" font-weight="600">Windows setup installer size (MB)</text>
-				<text x="0" y="131" fill="currentColor" opacity="0.72" font-size="11.5">Keel Setup (4.97 MB)</text>
+				<text x="0" y="131" fill="currentColor" opacity="0.72" font-size="11.5">Keel Setup (5.97 MB)</text>
 				<rect x="195" y="119" width="16" height="14" rx="7" fill="currentColor" />
 				<text x="0" y="156" fill="currentColor" opacity="0.72" font-size="11.5">Docker Desktop (~500 MB+)</text>
 				<rect x="195" y="144" width="340" height="14" rx="7" fill="currentColor" opacity="0.22" />
@@ -136,16 +136,15 @@
 					<li>Hardware virtualization enabled in BIOS/UEFI with WSL2 support.</li>
 					<li>Microsoft Edge WebView2 Runtime (pre-installed on Windows 11 and modern Windows 10).</li>
 				</ul>
-				<h2 id="installer-formats">Installer formats (v0.1.1)</h2>
+				<h2 id="installer-formats">Installer formats (v0.1.5)</h2>
 				<div class="docs-table-wrap">
 					<table class="docs-table">
 						<thead>
 							<tr><th>Package</th><th>Size</th><th>Recommended for</th></tr>
 						</thead>
 						<tbody>
-							<tr><td><code>Keel_0.1.1_x64-setup.exe</code></td><td>4.97 MB</td><td>Fast per-user Windows installation</td></tr>
-							<tr><td><code>Keel_0.1.1_x64_en-US.msi</code></td><td>7.18 MB</td><td>Managed enterprise or MSI deployments</td></tr>
-							<tr><td><code>keel.exe</code></td><td>13.4 MB</td><td>Portable direct execution without installer</td></tr>
+							<tr><td><code>Keel_0.1.5_x64-setup.exe</code></td><td>5.97 MB</td><td>Fast per-user Windows installation</td></tr>
+							<tr><td><code>Keel_0.1.5_x64_en-US.msi</code></td><td>8.81 MB</td><td>Managed enterprise or MSI deployments</td></tr>
 						</tbody>
 					</table>
 				</div>
